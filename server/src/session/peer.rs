@@ -640,8 +640,8 @@ struct State {
     send_errors: u64,
     /// The client's candidates, by address: what kind of path the media take.
     remote_kinds: HashMap<SocketAddr, CandidateKind>,
-    /// The client's side of the pair the media go on, as last told (`Signal::Path`).
-    path: Option<SocketAddr>,
+    /// The pair the media go on, as last told (`Signal::Path`).
+    path: Option<Path>,
 }
 
 async fn run(
@@ -911,16 +911,21 @@ impl State {
                 }
             }
             Event::MediaData(data) => self.media(data),
-            // The pair the media go on, which str0m names by its addresses alone.
+            // The pair the media go on, which str0m names by its addresses alone. Told again
+            // when its address changes, or its kind: the client's candidate at that address may
+            // come after the checks found it (trickle ICE, RFC 8838).
             Event::PeerStats(stats) => {
-                if let Some(pair) = stats.selected_candidate_pair
-                    && self.path != Some(pair.remote.addr)
-                {
+                if let Some(pair) = stats.selected_candidate_pair {
                     let remote = pair.remote.addr;
-                    self.path = Some(remote);
-                    let kind = path_kind(&self.remote_kinds, remote);
-                    info!(%kind, %remote, "media path");
-                    let _ = self.signals.send(Signal::Path(Path { kind, remote }));
+                    let path = Path {
+                        kind: path_kind(&self.remote_kinds, remote),
+                        remote,
+                    };
+                    if self.path != Some(path) {
+                        self.path = Some(path);
+                        info!(kind = %path.kind, %remote, "media path");
+                        let _ = self.signals.send(Signal::Path(path));
+                    }
                 }
             }
             Event::MediaEgressStats(stats) => debug!(
