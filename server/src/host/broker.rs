@@ -18,8 +18,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow};
 use qdw_protocol::broker::v1::broker_client::BrokerClient;
 use qdw_protocol::broker::v1::{
-    BrokerMessage, Close, Connect, ConnectFailed, Hello, HostMessage, Inventory, RelayMessage, Vm,
-    broker_message, connect_failed, host_message, relay_message,
+    BrokerMessage, Close, Connect, ConnectFailed, Hello, HostMessage, Inventory, Path,
+    RelayMessage, Vm, broker_message, connect_failed, host_message, relay_message,
 };
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -348,6 +348,20 @@ impl Relayed {
         to_broker
             .send(RelayMessage {
                 message: Some(relay_message::Message::Data(bytes)),
+            })
+            .await
+            .map_err(|_| anyhow!("the broker ended the connection"))
+    }
+
+    /// Tells the broker the way the session's media go.
+    pub async fn path(&mut self, path: Path) -> Result<()> {
+        let to_broker = self
+            .to_broker
+            .as_ref()
+            .ok_or_else(|| anyhow!("the session ended"))?;
+        to_broker
+            .send(RelayMessage {
+                message: Some(relay_message::Message::Path(path)),
             })
             .await
             .map_err(|_| anyhow!("the broker ended the connection"))

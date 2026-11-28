@@ -21,6 +21,10 @@ What each release brings. The packages are on the
   ameleo-display-protocol 0.3); it may ask for control too, asked again. New messages: `Waiting`,
   `ControlRequest`, `Control`, `Ended CONSENT_STOPPED`.
 
+- **The media's path told to the broker:** a host behind a broker says which way each
+  session's media go, once its ICE agent chose the pair and whenever it changes: the client's
+  own address, its NAT's (STUN, or found by the checks), or a TURN relay's (broker.proto's
+  `RelayMessage.path`). The broker records what each connection costs.
 - **One UDP port for every session** (`[listen] udp_port`, 3478 advised): a router or a
   firewall forwards that port alone to the host, whatever the number of sessions, rather than a
   range of one port per session (`udp_ports`, still there). The server sorts each datagram to
