@@ -35,8 +35,18 @@ pub enum Signal {
     },
     /// A new estimate of the bandwidth to the client, in kbit/s.
     Estimate(u32),
+    /// The candidate pair the media go on, when it is chosen and whenever it changes.
+    Path(Path),
     /// The connection failed or ended; the session is over.
     Closed,
+}
+
+/// The candidate pair a session's media go on, by its client's side: the kind of the client's
+/// candidate, and its address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Path {
+    pub kind: str0m::CandidateKind,
+    pub remote: std::net::SocketAddr,
 }
 
 /// The data channels of a session.

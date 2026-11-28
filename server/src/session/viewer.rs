@@ -14,7 +14,7 @@ use qdw_protocol::v1::{
 };
 
 use super::shared::{Request, Shared};
-use super::signalling::{Rights, Socket, close, receive, refuse, send};
+use super::signalling::{Rights, Socket, close, receive, refuse, report_path, send};
 use crate::guest::cameras::{CamerasFollow, ViewerCameras};
 use crate::guest::clipboard::{ViewerClipboard, ViewerFollow};
 use crate::guest::consent::{Granted, Kind, Refused};
@@ -629,6 +629,7 @@ async fn run(
                     }
                 }
                 Some(Signal::Open(Channel::Input | Channel::Drive | Channel::Printer | Channel::Camera)) => {}
+                Some(Signal::Path(path)) => report_path(socket, path).await?,
                 Some(Signal::Estimate(estimate)) => {
                     // The user's bandwidth sets the bitrate of the video, which all viewers
                     // share: a shadow client on a slower connection gets what it can.

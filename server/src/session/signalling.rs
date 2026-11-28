@@ -13,10 +13,12 @@ use tracing::{Instrument, debug, info, warn};
 use qdw_protocol::Message;
 use qdw_protocol::v1::{ClientMessage, Error, ServerMessage, client_message, server_message};
 
+use super::transport::Path;
 use super::viewer::{Departure, viewer};
 use crate::config::Auth;
 use crate::guest::agent;
 use crate::vms::Vms;
+use str0m::CandidateKind;
 
 /// What a client may do beyond using or watching the VM, and who it is, for the guest's user.
 #[derive(Default)]
@@ -395,6 +397,27 @@ pub(crate) async fn refuse(socket: &mut Socket, message: &str) {
     let message = message.to_owned();
     let _ = send(socket, server_message::Message::Error(Error { message })).await;
     close(socket, axum::extract::ws::close_code::NORMAL).await;
+}
+
+/// Tells the broker, when one relays the session, the way its media go; the client's own
+/// WebSocket has no use for it.
+pub(crate) async fn report_path(socket: &mut Socket, path: Path) -> Result<()> {
+    use qdw_protocol::broker::v1::path::Kind;
+    let Socket::Relayed(relayed) = socket else {
+        return Ok(());
+    };
+    let kind = match path.kind {
+        CandidateKind::Host => Kind::Host,
+        CandidateKind::ServerReflexive => Kind::ServerReflexive,
+        CandidateKind::PeerReflexive => Kind::PeerReflexive,
+        CandidateKind::Relayed => Kind::Relayed,
+    };
+    relayed
+        .path(qdw_protocol::broker::v1::Path {
+            kind: kind.into(),
+            remote_address: path.remote.to_string(),
+        })
+        .await
 }
 
 /// One message to the client, as a binary WebSocket message.

@@ -29,7 +29,7 @@ use str0m::media::{
     Direction, Frequency, KeyframeRequestKind, MediaData, MediaKind, MediaTime, Mid,
 };
 use str0m::net::{Protocol, Receive};
-use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
+use str0m::{Candidate, CandidateKind, Event, IceConnectionState, Input, Output, Rtc};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
@@ -41,7 +41,7 @@ use crate::network::mux::{Datagram, Registration};
 use crate::network::stun;
 use crate::session::audio::Mic;
 use crate::session::transport::{
-    Bitrates, Channel, MAX_SCREENS, Signal, SoundViewers, Start, VideoViewers, Viewer, leave,
+    Bitrates, Channel, MAX_SCREENS, Path, Signal, SoundViewers, Start, VideoViewers, Viewer, leave,
 };
 use qdw_audio::OpusFrame;
 use qdw_video::encode::EncodedFrame;
@@ -358,6 +358,8 @@ impl Peer {
             cameras: HashMap::new(),
             disconnected: None,
             send_errors: 0,
+            remote_kinds: HashMap::new(),
+            path: None,
         };
         let task = tokio::spawn(async move {
             let ended = run(state, commands, incoming).await;
@@ -636,6 +638,10 @@ struct State {
     /// Since when the ICE checks fail.
     disconnected: Option<Instant>,
     send_errors: u64,
+    /// The client's candidates, by address: what kind of path the media take.
+    remote_kinds: HashMap<SocketAddr, CandidateKind>,
+    /// The client's side of the pair the media go on, as last told (`Signal::Path`).
+    path: Option<SocketAddr>,
 }
 
 async fn run(
@@ -788,6 +794,12 @@ impl State {
                 }
             }
             Command::Answer(sdp) => {
+                // The candidates in it, by address, to name the path the media take.
+                for line in sdp.lines().filter(|line| line.starts_with("a=candidate:")) {
+                    if let Ok(candidate) = Candidate::from_sdp_string(&line[2..]) {
+                        self.remote_kinds.insert(candidate.addr(), candidate.kind());
+                    }
+                }
                 let answer = SdpAnswer::from_sdp_string(&sdp).context("parsing the answer")?;
                 let pending = self.pending.take().context("an answer without an offer")?;
                 self.rtc
@@ -797,7 +809,10 @@ impl State {
             }
             Command::Candidate(candidate) => {
                 match Candidate::from_sdp_string(candidate.trim_start_matches("a=")) {
-                    Ok(candidate) => self.rtc.add_remote_candidate(candidate),
+                    Ok(candidate) => {
+                        self.remote_kinds.insert(candidate.addr(), candidate.kind());
+                        self.rtc.add_remote_candidate(candidate);
+                    }
                     // An mDNS name (.local) of a browser: the client's checks find it as a
                     // peer reflexive candidate.
                     Err(e) => debug!(candidate, error = %e, "remote candidate not taken"),
@@ -896,6 +911,18 @@ impl State {
                 }
             }
             Event::MediaData(data) => self.media(data),
+            // The pair the media go on, which str0m names by its addresses alone.
+            Event::PeerStats(stats) => {
+                if let Some(pair) = stats.selected_candidate_pair
+                    && self.path != Some(pair.remote.addr)
+                {
+                    let remote = pair.remote.addr;
+                    self.path = Some(remote);
+                    let kind = path_kind(&self.remote_kinds, remote);
+                    info!(%kind, %remote, "media path");
+                    let _ = self.signals.send(Signal::Path(Path { kind, remote }));
+                }
+            }
             Event::MediaEgressStats(stats) => debug!(
                 mid = %stats.mid,
                 packets = stats.packets,
@@ -1015,6 +1042,15 @@ fn nal_units(stream: &[u8]) -> impl Iterator<Item = &[u8]> {
         .map(move |(start, end)| &stream[start..end])
 }
 
+/// The kind of the client's candidate at `remote`: one its candidates did not list is one its
+/// checks revealed, peer reflexive (RFC 8445 7.3.1.3).
+fn path_kind(kinds: &HashMap<SocketAddr, CandidateKind>, remote: SocketAddr) -> CandidateKind {
+    kinds
+        .get(&remote)
+        .copied()
+        .unwrap_or(CandidateKind::PeerReflexive)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1113,7 +1149,7 @@ mod tests {
 
     /// A client that is another str0m peer, on this host: the offer it takes, the connection,
     /// the data channels both ways, the video and the sound it receives, the keyframe the
-    /// session asks for at the start, the bandwidth estimate.
+    /// session asks for at the start, the bandwidth estimate, the path the media take.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_client_connects() {
         let viewers = VideoViewers::default();
@@ -1201,9 +1237,10 @@ mod tests {
         let mut echoed = false;
         let mut sent_to_client = false;
         let mut estimated = false;
+        let mut path = None;
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline
-            && !(video > 5 && sound > 5 && echoed && sent_to_client && estimated)
+            && !(video > 5 && sound > 5 && echoed && sent_to_client && estimated && path.is_some())
         {
             let timeout = loop {
                 match client.poll_output().unwrap() {
@@ -1253,6 +1290,7 @@ mod tests {
                         assert!((1000..=4000).contains(&kbps), "{kbps}");
                         estimated = true;
                     }
+                    Signal::Path(told) => path = Some(told),
                     Signal::Closed => panic!("closed"),
                     _ => {}
                 }
@@ -1280,10 +1318,30 @@ mod tests {
             "{video} frames, {sound} sound frames"
         );
         assert!(sent_to_client && estimated);
+        // Straight to the client's own address, which its candidate said.
+        assert_eq!(
+            path,
+            Some(Path {
+                kind: CandidateKind::Host,
+                remote: local
+            })
+        );
         assert!(keyframes.load(Ordering::Relaxed) >= 1);
         drop(peer);
         assert!(viewers.lock().unwrap().is_empty() && audio_viewers.lock().unwrap().is_empty());
         feeder.join().unwrap();
+    }
+
+    /// A pair's client side the candidates listed takes their kind; another is peer reflexive.
+    #[test]
+    fn path_kinds() {
+        let relay: SocketAddr = "203.0.113.5:3478".parse().unwrap();
+        let kinds = HashMap::from([(relay, CandidateKind::Relayed)]);
+        assert_eq!(path_kind(&kinds, relay), CandidateKind::Relayed);
+        assert_eq!(
+            path_kind(&kinds, "198.51.100.7:51000".parse().unwrap()),
+            CandidateKind::PeerReflexive
+        );
     }
 
     /// A str0m client of `peer`, on this host, from `offer`: the VP9 frames it receives in

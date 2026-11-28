@@ -139,6 +139,31 @@ message RelayMessage {
     bytes data = 2;
     // The host's last message: the session ends.
     Close close = 3;
+    // The host's: the way the session's media go, once its ICE agent chose it, and again
+    // whenever it changes. What the broker records of a connection's cost.
+    Path path = 4;
+  }
+}
+
+// The candidate pair the host's ICE agent sends the media on (RFC 8445 8.1.1), named by the
+// client's side of it: the host sends from its own port in every case.
+message Path {
+  Kind kind = 1;
+  // The client's side of the pair, "address:port": the client's own address, as its NAT
+  // maps it, or the relay's.
+  string remote_address = 2;
+  // The client's side, as its candidates said (RFC 8445 5.1.1).
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    // The client's own address: direct, on the same network.
+    HOST = 1;
+    // The client's address as a STUN server saw it: direct, through the client's NAT.
+    SERVER_REFLEXIVE = 2;
+    // An address the client sent from, that its candidates did not list: direct, through a
+    // NAT the client did not ask a STUN server about.
+    PEER_REFLEXIVE = 3;
+    // A TURN relay's address: the media go through the relay.
+    RELAYED = 4;
   }
 }
 
