@@ -144,13 +144,13 @@ resources. A Linux guest's driver expects to find them, and shows nothing more: 
 it is when it advertises No_Soft_Reset (PCIe power management), its `x-pcie-pm-no-soft-reset`
 property; QEMU gives the device that register only behind a PCIe port, not on the root bus,
 where libvirt places the video device by default. With libvirt, the video device on a free
-`pcie-root-port`'s bus, and the property:
+`pcie-root-port`'s bus, and the property (QEMU 9.1 or later; older versions refuse to start the VM with it):
 
 ```xml
 <domain type='kvm' xmlns:qemu='http://libvirt.org/schemas/domain/qemu/1.0'>
   ...
     <video>
-      <model type='virtio' heads='2' primary='yes' device='virtio-vga-gl'>
+      <model type='virtio' heads='2' primary='yes'>
         <acceleration accel3d='yes'/>
       </model>
       <alias name='ua-gpu'/>
