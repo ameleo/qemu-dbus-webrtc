@@ -62,6 +62,9 @@ LoadCredential=cert.pem:/etc/qemu-dbus-webrtc/tls/cert.pem
 LoadCredentialEncrypted=key.pem:/etc/qemu-dbus-webrtc/tls/key.pem.cred
 ```
 
+Also delete the original `key.pem` that was copied into `tls/` (`shred -u key.pem`), and any other
+copy in clear: sealing only protects the copy the service uses.
+
 **Renewing with certbot.** Copy the renewed files into place, then restart the service. A deploy
 hook does it: `/etc/letsencrypt/renewal-hooks/deploy/qemu-dbus-webrtc`, executable. Certbot runs
 it for every certificate it renews, so the hook only deploys the server's own (`vdi.example.com`
