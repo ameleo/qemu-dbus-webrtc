@@ -17,6 +17,7 @@ use super::transport::Path;
 use super::viewer::{Departure, viewer};
 use crate::config::Auth;
 use crate::guest::agent;
+use crate::host::audit;
 use crate::vms::Vms;
 use str0m::CandidateKind;
 
@@ -46,11 +47,15 @@ pub enum Admission<'a> {
     Local {
         auth: &'a Auth,
         checks: &'a tokio::sync::Semaphore,
+        /// The client's address, for the audit trail: the reverse proxy's when there is one.
+        peer: std::net::IpAddr,
     },
     /// The broker that relays the connection, which checked the user's sign-in and their
     /// access to the VM it names.
     Broker {
         user: String,
+        /// The user's stable identity, as the broker gives it, for the audit trail.
+        account: String,
         /// View-only, as the broker says; the client may ask it too.
         shadow: bool,
         /// The user may ask the VM's power actions, as the broker says.
@@ -80,9 +85,11 @@ pub async fn open(
     // The VMs the client may open: all without accounts, those of its account otherwise; the one
     // the broker names, for a connection it relays. And what else it may do, as its account or
     // the broker says (never without accounts): ask the VM's power actions, watch its session.
-    let (grant, rights) = match admission {
+    // Who, for the audit trail: the account, the client's address when the server sees it.
+    let (grant, rights, account, addr) = match admission {
         Admission::Broker {
             user,
+            account,
             shadow: view_only,
             power,
             may_shadow,
@@ -97,14 +104,24 @@ pub async fn open(
             (
                 crate::host::access::Grant::Only(vec![id.to_owned()]),
                 rights,
+                account,
+                None,
             )
         }
         Admission::Local {
-            auth: Auth::None, ..
-        } => (crate::host::access::Grant::All, Rights::default()),
+            auth: Auth::None,
+            peer,
+            ..
+        } => (
+            crate::host::access::Grant::All,
+            Rights::default(),
+            String::new(),
+            Some(peer),
+        ),
         Admission::Local {
             auth: Auth::Password(accounts),
             checks,
+            peer,
         } => {
             // No account given: the client asks for one, with no delay (nothing is guessed).
             if hello.user.is_empty() {
@@ -132,6 +149,7 @@ pub async fn open(
                 })
                 .await?
             };
+            audit::authenticated(&hello.user, Some(peer), granted.is_some());
             let Some(grant) = granted else {
                 info!(id, user = hello.user, "wrong user or password");
                 crate::metrics::metrics().auth_failures.inc();
@@ -146,13 +164,17 @@ pub async fn open(
                 may_shadow = grant.1.may_shadow,
                 "logged in"
             );
-            grant
+            let (grant, rights) = grant;
+            (grant, rights, hello.user.clone(), Some(peer))
         }
     };
+    // The client, in the audit trail from here: past its sign-in, if the server has accounts.
+    let mut audited = audit::Client::new(&account, id, addr);
     // Watching another's session takes the right to; the guest's user is asked later, once the
     // VM is attached.
     if shadow && !rights.may_shadow {
         info!(id, "shadow client refused: no right to watch");
+        audited.refused("shadow");
         refuse(&mut socket, "watching this VM's session is not allowed").await;
         return Ok(());
     }
@@ -178,6 +200,7 @@ pub async fn open(
     let uuid = match vms.uuid_of(id).await {
         Ok(Some(uuid)) => uuid,
         Ok(None) => {
+            audited.refused("vm");
             refuse(&mut socket, "no such VM on this host").await;
             return Ok(());
         }
@@ -187,21 +210,29 @@ pub async fn open(
         }
     };
     let uuid = uuid.as_str();
+    audited.found(uuid);
     // A VM the account may not open is one the client does not know of: the same answer as for
     // a VM the host does not run, and the VM is neither started nor attached to.
     if !granted(vms, &grant, uuid).await {
         info!(id, uuid, user = hello.user, "VM not granted to the user");
+        audited.refused("vm");
         refuse(&mut socket, "no such VM on this host").await;
         return Ok(());
     }
     // The VM now: started if it is off and its manager may, attached if need be.
     let attached = match vms.client(uuid).await {
         Ok(Some(client)) => Ok(client),
-        Ok(None) => Err("no such VM on this host".to_string()),
+        Ok(None) => {
+            audited.refused("vm");
+            Err("no such VM on this host".to_string())
+        }
         Err(e) => Err(format!("{e:#}")),
     };
     let mut client = match attached {
-        Ok(client) => client,
+        Ok(client) => {
+            audited.named(client.name());
+            client
+        }
         Err(message) => {
             warn!(uuid, error = message, "VM not attached");
             refuse(&mut socket, &message).await;
@@ -214,7 +245,7 @@ pub async fn open(
     // The user's session, then the guest told the user left: the server waits for both, should
     // it stop meanwhile.
     let departing = (!shadow).then(|| vms.departing());
-    let (ended, user) = viewer(socket, &client, codecs, shadow, rights, stopping)
+    let (ended, user) = viewer(socket, &client, codecs, shadow, rights, audited, stopping)
         .instrument(span.clone())
         .await;
     let departure = {

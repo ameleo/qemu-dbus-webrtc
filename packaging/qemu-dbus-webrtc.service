@@ -21,7 +21,10 @@ RestartSec=2s
 
 # Hardening: the server reads its configuration, talks to the VMs, the GPU and the network.
 NoNewPrivileges=yes
-CapabilityBoundingSet=
+# One capability: writing the users' sign-ins and sessions to the audit trail (CAP_AUDIT_WRITE,
+# as sshd and login), nothing else. Without it, the server runs without its audit events.
+CapabilityBoundingSet=CAP_AUDIT_WRITE
+AmbientCapabilities=CAP_AUDIT_WRITE
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes

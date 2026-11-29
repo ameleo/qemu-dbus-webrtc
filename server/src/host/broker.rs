@@ -314,9 +314,16 @@ async fn relay(
             return;
         }
     };
-    let user = connect
+    let (user, account) = connect
         .user
-        .map(|u| if u.name.is_empty() { u.id } else { u.name })
+        .map(|u| {
+            let name = if u.name.is_empty() {
+                u.id.clone()
+            } else {
+                u.name
+            };
+            (name, u.id)
+        })
         .unwrap_or_default();
     let socket = session::Socket::Relayed(Relayed {
         to_broker: Some(to_broker),
@@ -324,6 +331,7 @@ async fn relay(
     });
     let admission = session::Admission::Broker {
         user,
+        account,
         shadow: connect.shadow,
         power: connect.power,
         may_shadow: connect.may_shadow,

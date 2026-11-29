@@ -153,6 +153,7 @@ async fn upgrade(
         let admission = Admission::Local {
             auth: &auth,
             checks: &checks,
+            peer: peer.ip(),
         };
         if let Err(e) = open(Socket::direct(socket), &vms, admission, &id, stopping).await {
             warn!(%peer, id, error = %format!("{e:#}"), "viewer session ended");

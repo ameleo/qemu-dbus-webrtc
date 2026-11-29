@@ -58,6 +58,11 @@ impl Client {
         &self.attached.vm.shared
     }
 
+    /// The VM's name, as QEMU gives it.
+    pub fn name(&self) -> &str {
+        &self.attached.vm.name
+    }
+
     /// Where what is logged of the VM goes.
     pub fn span(&self) -> &tracing::Span {
         &self.attached.vm.span

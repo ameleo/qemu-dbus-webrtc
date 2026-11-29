@@ -5,4 +5,5 @@
 
 pub mod access;
 pub mod attestation;
+pub mod audit;
 pub mod broker;
