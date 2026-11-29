@@ -53,6 +53,13 @@ pub struct ScreenLabels {
     pub console: u32,
 }
 
+/// The attachment a VM's series are, and the screens whose series it is to forget with its own.
+struct Owner {
+    attachment: u64,
+    /// The screens of former attachments that ended after this one started.
+    left: std::collections::BTreeSet<u32>,
+}
+
 /// Every metric of the server.
 pub struct Metrics {
     registry: Registry,
@@ -77,8 +84,8 @@ pub struct Metrics {
     pub auth_wait: Histogram,
     pub unrouted: Counter,
     /// The attachment whose series each VM's are, by UUID: an older attachment that ends after
-    /// a newer one started leaves them.
-    owners: Mutex<HashMap<String, u64>>,
+    /// a newer one started leaves them to it.
+    owners: Mutex<HashMap<String, Owner>>,
     attachments: AtomicU64,
 }
 
@@ -256,10 +263,16 @@ impl Metrics {
     /// The VM `uuid`'s series are now the attachment's this returns (see `claim_vm`).
     fn claim(&self, uuid: &str) -> u64 {
         let attachment = self.attachments.fetch_add(1, Ordering::Relaxed) + 1;
+        // A former attachment still running keeps the screens it leaves to this one.
         self.owners
             .lock()
             .unwrap()
-            .insert(uuid.to_owned(), attachment);
+            .entry(uuid.to_owned())
+            .and_modify(|owner| owner.attachment = attachment)
+            .or_insert(Owner {
+                attachment,
+                left: Default::default(),
+            });
         attachment
     }
 
@@ -268,11 +281,19 @@ impl Metrics {
     /// (and its series stay) or after (and makes them anew).
     fn forget(&self, uuid: &str, attachment: u64, consoles: &[u32]) {
         let mut owners = self.owners.lock().unwrap();
-        if owners.get(uuid) != Some(&attachment) {
+        let Some(owner) = owners.get_mut(uuid) else {
+            return;
+        };
+        // No longer its own: the newer attachment forgets these screens with its own, even if
+        // it fails before counting any.
+        if owner.attachment != attachment {
+            owner.left.extend(consoles);
             return;
         }
-        owners.remove(uuid);
-        for &console in consoles {
+        let Some(owner) = owners.remove(uuid) else {
+            return;
+        };
+        for console in owner.left.into_iter().chain(consoles.iter().copied()) {
             let screen = ScreenLabels {
                 vm: uuid.into(),
                 console,
@@ -448,6 +469,24 @@ mod tests {
                 .encode()
                 .contains("qdw_guest_agent_connected{vm=\"vm\"}")
         );
+        metrics.forget("vm", newer, &[]);
+        assert!(!metrics.encode().contains("vm=\"vm\""));
+    }
+
+    /// A newer attachment that fails before counting its screens still forgets those of the
+    /// former one, which left them to it.
+    #[test]
+    fn a_failed_attachment_forgets_what_it_was_left() {
+        let metrics = Metrics::new();
+        let screen = ScreenLabels {
+            vm: "vm".into(),
+            console: 1,
+        };
+        let former = metrics.claim("vm");
+        metrics.frames.get_or_create(&screen).inc();
+        let newer = metrics.claim("vm");
+        metrics.forget("vm", former, &[1]);
+        assert!(metrics.encode().contains("vm=\"vm\""));
         metrics.forget("vm", newer, &[]);
         assert!(!metrics.encode().contains("vm=\"vm\""));
     }
