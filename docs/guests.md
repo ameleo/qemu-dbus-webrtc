@@ -9,9 +9,11 @@ active", even for a text console
 ([QEMU #2520](https://gitlab.com/qemu-project/qemu/-/work_items/2520)).
 
 The fix is QEMU's `x-pcie-pm-no-soft-reset` property. It makes the device advertise
-No_Soft_Reset (PCIe power management), so QEMU keeps the device as it is. Two conditions:
+No_Soft_Reset (PCIe power management), so QEMU keeps the device as it is. Three conditions:
 
 - QEMU 9.1 or later. Older versions refuse to start the VM with the property.
+- A Linux 6.8 or later guest kernel. Earlier kernels reset the device themselves on resume,
+  whatever No_Soft_Reset says.
 - The video device must sit behind a PCIe port. QEMU only gives the device this register there,
   not on the root bus, where libvirt places the video device by default.
 

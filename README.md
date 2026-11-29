@@ -193,7 +193,8 @@ A host without GL needs `gl` off: see [docs/guests.md](docs/guests.md#a-host-wit
    $argon2id$v=19$m=65536,t=3,p=4$FSOapFmxi8EikVc18No5Kg$ZGe9yEuQ77mKg9YW3pisGRd/FCe39f7jiXFbEi5Hmvg
    ```
 
-4. Write a configuration file, `config.toml`:
+4. Write a configuration file, `config.toml`. Replace the `password` value with the output of
+   step 3:
 
    ```toml
    [listen]

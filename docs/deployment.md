@@ -11,13 +11,26 @@ Each release provides an RPM for Enterprise Linux 10 (Rocky, Alma, RHEL) on the
 | `libvirt` | libvirt-dbus |
 | `render` | The GPU |
 
-The configuration file is `/etc/qemu-dbus-webrtc/config.toml`.
+The configuration file is `/etc/qemu-dbus-webrtc/config.toml`. The RPM installs it from
+[config.example.toml](../config.example.toml), whose password hashes are placeholders: no account
+can sign in until you set one.
 
-```
-dnf install ./qemu-dbus-webrtc-<version>-1.el10.x86_64.rpm
-install -m 0600 cert.pem key.pem /etc/qemu-dbus-webrtc/tls/
-systemctl enable --now qemu-dbus-webrtc
-```
+1. Install the package and the certificate:
+
+   ```
+   dnf install ./qemu-dbus-webrtc-<version>-1.el10.x86_64.rpm
+   install -m 0600 cert.pem key.pem /etc/qemu-dbus-webrtc/tls/
+   ```
+
+2. Hash a password with `qemu-dbus-webrtc hash-password`, then edit
+   `/etc/qemu-dbus-webrtc/config.toml`: put the hash in an `[[account]]` entry and list the VMs
+   it may open (see [Accounts](configuration.md#accounts)).
+
+3. Start the service:
+
+   ```
+   systemctl enable --now qemu-dbus-webrtc
+   ```
 
 libvirt VMs need no further setup. For VMs reached through their QMP socket (Proxmox VE,
 `[[vm]] qmp`), the socket must be writable by the service user, as `connect()` requires write
