@@ -32,6 +32,7 @@ flowchart LR
 - [Display and monitors](#display-and-monitors)
 - [Control, shadowing and power](#control-shadowing-and-power)
 - [Devices over data channels](#devices-over-data-channels)
+- [Metrics](#metrics)
 
 ## Source layout
 
@@ -54,6 +55,7 @@ The server's modules:
 | `guest` | Features that go through the guest agent: clipboard, drives, printers, cameras, consent |
 | `network` | STUN, TURN credentials, the shared UDP port |
 | `host` | Accounts, the server's certificate, the connection broker and the host's attested certificate |
+| `metrics` | The metrics and their `/metrics` endpoint |
 
 The native client lives in a separate repository and implements the same protocol.
 
@@ -670,3 +672,23 @@ therefore need the native client.
 
 Generic USB redirection is not planned. The channels above cover what a desktop uses every day,
 and redirecting each USB transfer across the network suffers from its latency.
+
+## Metrics
+
+The server counts its metrics all the time, at the cost of a few atomic operations, and serves
+them at `/metrics` only with `[metrics] listen`. The endpoint is a separate plain HTTP listener,
+apart from the HTTPS pages, so it also works behind a broker. The OpenMetrics text comes from
+`prometheus-client`, the Prometheus project's Rust client. The list of metrics is in
+[docs/configuration.md](docs/configuration.md#metrics).
+
+| Source | Metrics | Updated |
+|---|---|---|
+| A guard held while the thing lasts: raised when made, lowered when dropped | VMs attached, sessions by role, media paths by kind, broker connection | at once |
+| The encoders' rate reports | Per screen: guest updates, frames encoded and dropped, bytes, encoding time | every 5 s |
+| str0m's statistics of each session | Bytes sent and received, NACKs, PLIs, round-trip time, bandwidth estimate | every 5 s |
+
+str0m reports totals since the session started. The server keeps each session's last totals and
+adds the difference to the host's counters, so the counters survive the sessions.
+
+Every `role` and `path` label exists from the start, at 0, so that a query or an alert finds a
+value before the first session.
