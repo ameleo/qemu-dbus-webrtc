@@ -234,8 +234,9 @@ Its HTTPS page and signaling answer before authentication. Put it behind a VPN, 
 proxy that only lets known users through. Behind a connection broker (`[broker]`), the host opens
 no inbound port at all.
 
-**Metrics.** `/metrics` (`[metrics] listen`) is plain HTTP without authentication. It shows
-which VMs are in use and how sessions reach them. Keep it on the loopback, or on an
+**Metrics.** `/metrics` (`[metrics] listen`) is plain HTTP without authentication. It exposes
+the UUIDs of the VMs in use, which the server otherwise never shows before authentication, and how
+sessions reach them. Keep it on the loopback, or on an
 administration network that only the monitoring system reaches. It is off by default.
 
 **Protections in place:**

@@ -683,12 +683,16 @@ apart from the HTTPS pages, so it also works behind a broker. The OpenMetrics te
 
 | Source | Metrics | Updated |
 |---|---|---|
-| A guard held while the thing lasts: raised when made, lowered when dropped | VMs attached, sessions by role, media paths by kind, broker connection | at once |
+| A guard held while the thing lasts: raised when made, lowered when dropped | VMs attached, sessions by role, media paths by kind, broker connection, guest agent | at once |
+| The sign-in and the shared UDP port | Refused sign-ins, wait for a password check, unrouted datagrams | at once |
 | The encoders' rate reports | Per screen: guest updates, frames encoded and dropped, bytes, encoding time | every 5 s |
 | str0m's statistics of each session | Bytes sent and received, NACKs, PLIs, round-trip time, bandwidth estimate | every 5 s |
 
 str0m reports totals since the session started. The server keeps each session's last totals and
 adds the difference to the host's counters, so the counters survive the sessions.
+
+When the server detaches from a VM, the end of its display loop removes the VM's series: the
+per-screen counters and its guest agent's gauge.
 
 Every `role` and `path` label exists from the start, at 0, so that a query or an alert finds a
 value before the first session.

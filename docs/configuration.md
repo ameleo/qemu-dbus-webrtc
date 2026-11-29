@@ -108,9 +108,10 @@ Prometheus reads, at `/metrics`:
 listen = "127.0.0.1:9464"
 ```
 
-The endpoint is plain HTTP without authentication. Keep it on the loopback, or on an
-administration network that only the monitoring system reaches. It is off by default, and also
-works behind a connection broker.
+The endpoint is plain HTTP without authentication, and it exposes the UUIDs of the VMs in use:
+the server otherwise shows its VMs to no one before they sign in. Keep it on the loopback, or on
+an administration network that only the monitoring system reaches. It is off by default, and
+also works behind a connection broker.
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
@@ -129,8 +130,15 @@ works behind a connection broker.
 | `qdw_round_trip_seconds` | histogram | | Round-trip time to the clients, sampled every 5 s per session |
 | `qdw_bandwidth_estimate_bits_per_second` | histogram | | Bandwidth estimate (GCC), sampled every 5 s per session |
 | `qdw_broker_connected` | gauge | | 1 while the host is connected to its broker |
+| `qdw_guest_agent_connected` | gauge | `vm` | 1 while the VM's guest agent is connected |
+| `qdw_auth_failures_total` | counter | | Sign-ins refused for a wrong user or password |
+| `qdw_auth_wait_seconds` | histogram | | Time a sign-in waited for its turn to check a password: Argon2 runs a few at once, so a long wait means a flood of sign-ins |
+| `qdw_unrouted_datagrams_total` | counter | | Datagrams on the shared UDP port (`udp_port`) that no session claimed, dropped: a scan or a flood shows here |
 
-The per-screen counters are updated every 5 s.
+The per-screen counters are updated every 5 s. The series of a VM (`vm` label) disappear when the
+server detaches from it, so that a VM no longer used is not named, and its counters start again
+at 0 if it comes back. Behind a connection broker, the broker signs users in: the `qdw_auth_*`
+metrics stay at 0.
 
 Examples in PromQL:
 
@@ -141,6 +149,8 @@ Examples in PromQL:
 rate(qdw_encode_seconds_total[1m]) / rate(qdw_encoded_frames_total[1m])
 # Share of frames dropped
 rate(qdw_dropped_frames_total[5m]) / (rate(qdw_dropped_frames_total[5m]) + rate(qdw_encoded_frames_total[5m]))
+# Password guessing: more than 10 refused sign-ins in 5 minutes
+increase(qdw_auth_failures_total[5m]) > 10
 ```
 
 ## When the server attaches

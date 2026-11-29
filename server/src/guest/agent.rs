@@ -38,7 +38,7 @@ pub struct Users {
 /// once the guest opens the agent's port, and bring the drives, printers and cameras back.
 /// Runs until the VM is detached; without an agent device on the VM, there is no clipboard, no
 /// drives, no printers and no cameras.
-pub async fn run(vm: zbus::Connection, users: Users) {
+pub async fn run(vm: zbus::Connection, users: Users, uuid: String) {
     let Users {
         link,
         mouse,
@@ -54,6 +54,7 @@ pub async fn run(vm: zbus::Connection, users: Users) {
             Ok(mut agent) => {
                 let connection = agent.connection.clone();
                 info!("guest agent connected");
+                let _counted = crate::metrics::guest_agent(&uuid);
                 // Detached however this ends, this task aborted included (the server detaches
                 // from the VM): what holds the connection lets it go, and QEMU takes the next.
                 link.send_replace(Some(connection.clone()));

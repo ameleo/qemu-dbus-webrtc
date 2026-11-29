@@ -221,7 +221,7 @@ async fn start_in(
     let mut listeners = Vec::new();
     // The graphic consoles: the guest's screens, by head.
     let mut graphic = Vec::new();
-    for id in ids {
+    for &id in &ids {
         let console = display::ConsoleProxy::builder(&vm_connection)
             .path(format!("/org/qemu/Display1/Console_{id}"))
             .build()
@@ -304,6 +304,7 @@ async fn start_in(
                 cameras: cameras.clone(),
                 consents: consents.clone(),
             },
+            vm_uuid.clone(),
         )
         .instrument(span.clone()),
     ));
@@ -354,8 +355,9 @@ async fn start_in(
         .build()
         .await?;
     let gone = Aborted(tokio::spawn(gone(peer).instrument(span.clone())));
-    // The VM in the screens' metrics.
+    // The VM in the screens' metrics, forgotten with them once detached.
     let metrics_uuid = vm_uuid.clone();
+    let metrics_consoles = ids.clone();
     let display_task = tokio::spawn(
         async move {
             let mut stop = stop_rx;
@@ -846,6 +848,7 @@ async fn start_in(
     for finished in finished {
         let _ = finished.await;
     }
+    crate::metrics::forget_vm(&metrics_uuid, &metrics_consoles);
     finished_tx.send_replace(true);
 
         }

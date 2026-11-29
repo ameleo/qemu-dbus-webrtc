@@ -330,12 +330,18 @@ async fn read(local: SocketAddr, socket: Arc<UdpSocket>, routes: Arc<Mutex<Route
         };
         // A session that does not keep up loses the datagram, as on the network: the others
         // do not wait for it.
-        if let Some(incoming) = incoming {
-            let _ = incoming.try_send(Datagram {
-                local,
-                source,
-                data: data.to_vec(),
-            });
+        match incoming {
+            Some(incoming) => {
+                let _ = incoming.try_send(Datagram {
+                    local,
+                    source,
+                    data: data.to_vec(),
+                });
+            }
+            // Nobody's: a scan, a flood, or what a session gone left behind.
+            None => {
+                crate::metrics::metrics().unrouted.inc();
+            }
         }
     }
 }
@@ -509,6 +515,23 @@ mod tests {
         let routes = mux.routes.lock().unwrap();
         assert!(!routes.fragments.contains_key(&fragment));
         assert!(routes.clients.is_empty() && routes.sessions.len() == 1);
+    }
+
+    /// A datagram that no session claimed is dropped, and counted.
+    #[tokio::test]
+    async fn an_unrouted_datagram_is_counted() {
+        let mux = Mux::new(0);
+        let [(local, _)] = mux.sockets(&LOOPBACK)[..] else {
+            panic!("no socket");
+        };
+        let (tx, mut incoming) = mpsc::channel(16);
+        let _session = mux.register(tx);
+        let before = crate::metrics::metrics().unrouted.get();
+        let stranger = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        stranger.send_to(&[0x80; 40], local).unwrap();
+        assert!(next(&mut incoming).await.is_none());
+        // Other tests count theirs too: at least this one.
+        assert!(crate::metrics::metrics().unrouted.get() > before);
     }
 
     /// A client that another session claimed (a check spoofed from its address, which that
