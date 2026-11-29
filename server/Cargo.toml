@@ -24,6 +24,7 @@ qdw-qemu.workspace = true
 qdw-video.workspace = true
 rustix = { workspace = true, features = ["fs", "net"] }
 ring.workspace = true
+prometheus-client.workspace = true
 rustls.workspace = true
 serde.workspace = true
 subtle.workspace = true

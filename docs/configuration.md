@@ -98,6 +98,51 @@ signs users in and checks their access.
 The host then needs no inbound port. Without accounts or a certificate of its own, it serves no
 page itself. See [ARCHITECTURE.md](../ARCHITECTURE.md#connection-broker).
 
+## Metrics
+
+With `[metrics] listen`, the server serves its metrics in the OpenMetrics text format, which
+Prometheus reads, at `/metrics`:
+
+```toml
+[metrics]
+listen = "127.0.0.1:9464"
+```
+
+The endpoint is plain HTTP without authentication. Keep it on the loopback, or on an
+administration network that only the monitoring system reaches. It is off by default, and also
+works behind a connection broker.
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `qdw_build_info` | info | `version`, `commit` | The server's version |
+| `qdw_vms_attached` | gauge | | VMs the server is attached to |
+| `qdw_sessions` | gauge | `role` (`user`, `shadow`) | Viewer sessions open |
+| `qdw_sessions_started_total` | counter | `role` | Viewer sessions started |
+| `qdw_media_paths` | gauge | `path` (`host`, `srflx`, `prflx`, `relay`) | Sessions whose media flow, by the kind of the client's candidate they go to; `relay` means through a TURN relay |
+| `qdw_guest_updates_total` | counter | `vm`, `console` | Display updates from the guest |
+| `qdw_encoded_frames_total` | counter | `vm`, `console` | Frames encoded |
+| `qdw_dropped_frames_total` | counter | `vm`, `console` | Frames skipped because the encoder was ahead of its bitrate |
+| `qdw_encoded_bytes_total` | counter | `vm`, `console` | Bytes out of the encoder |
+| `qdw_encode_seconds_total` | counter | `vm`, `console` | Encoding time summed over the frames: divide by `qdw_encoded_frames_total` for the mean |
+| `qdw_sent_bytes_total`, `qdw_received_bytes_total` | counter | | Bytes to and from the clients over WebRTC |
+| `qdw_nacks_total`, `qdw_plis_total` | counter | | Retransmission (NACK) and keyframe (PLI) requests from the clients |
+| `qdw_round_trip_seconds` | histogram | | Round-trip time to the clients, sampled every 5 s per session |
+| `qdw_bandwidth_estimate_bits_per_second` | histogram | | Bandwidth estimate (GCC), sampled every 5 s per session |
+| `qdw_broker_connected` | gauge | | 1 while the host is connected to its broker |
+
+The per-screen counters are updated every 5 s.
+
+Examples in PromQL:
+
+```
+# Encoded bitrate of each screen, in bit/s
+8 * rate(qdw_encoded_bytes_total[1m])
+# Mean encoding time, in seconds
+rate(qdw_encode_seconds_total[1m]) / rate(qdw_encoded_frames_total[1m])
+# Share of frames dropped
+rate(qdw_dropped_frames_total[5m]) / (rate(qdw_dropped_frames_total[5m]) + rate(qdw_encoded_frames_total[5m]))
+```
+
 ## When the server attaches
 
 The server attaches to a VM when its first client connects. It detaches 5 s after the last client

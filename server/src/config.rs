@@ -62,6 +62,15 @@ struct File {
     account: Vec<AccountFile>,
     turn: Vec<TurnFile>,
     broker: Option<BrokerFile>,
+    metrics: MetricsFile,
+}
+
+/// The server's metrics, in OpenMetrics (see `metrics`).
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct MetricsFile {
+    /// Where to serve them, in plain HTTP: not served when absent.
+    listen: Option<SocketAddr>,
 }
 
 /// The connection broker the host reaches (see `broker`).
@@ -286,6 +295,8 @@ pub struct Config {
     pub broker: Option<crate::host::broker::Settings>,
     /// How the host gets its certificate from the broker's ACME server, if it does.
     pub attestation: Option<crate::host::attestation::Settings>,
+    /// Where to serve the metrics, if anywhere.
+    pub metrics: Option<SocketAddr>,
 }
 
 /// The settings from the configuration file, if `--config` names one, then from the other
@@ -585,6 +596,7 @@ pub fn parse(args: Vec<String>) -> Result<Config> {
         providers,
         broker,
         attestation,
+        metrics: file.metrics.listen,
     })
 }
 

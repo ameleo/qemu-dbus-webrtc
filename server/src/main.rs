@@ -9,6 +9,7 @@
 mod config;
 mod guest;
 mod host;
+mod metrics;
 mod network;
 mod session;
 mod tools;
@@ -83,6 +84,9 @@ async fn main() -> Result<()> {
         info!("a broker: the host serves its VMs through it only");
         None
     };
+    if let Some(address) = config.metrics {
+        metrics::serve(address).await?;
+    }
     let vms = vms::Vms::new(config.providers, config.vm);
     info!(providers = ?vms.providers(), "finding the VMs");
     if let Some(settings) = config.broker {
