@@ -101,7 +101,7 @@ RENEWED_LINEAGE=/etc/letsencrypt/live/vdi.example.com /etc/letsencrypt/renewal-h
 
 The service logs to the journal, which hands each line on to syslog (rsyslog on Enterprise
 Linux, in `/var/log/messages`). Each line carries its syslog priority: `err` for an error,
-`warning` for a warning, `info` for the rest. A line keeps its context in its text (`vm=`,
+`warning` for a warning, `info` for information, and `debug` for debugging and tracing. A line keeps its context in its text (`vm=`,
 `user=`, `peer=`...), so that a remote syslog server or a SIEM that receives only the message
 still has it.
 
