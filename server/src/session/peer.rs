@@ -360,6 +360,10 @@ impl Peer {
             send_errors: 0,
             remote_kinds: HashMap::new(),
             path: None,
+            path_counted: None,
+            sent: 0,
+            received: 0,
+            feedback: HashMap::new(),
         };
         let task = tokio::spawn(async move {
             let ended = run(state, commands, incoming).await;
@@ -642,6 +646,13 @@ struct State {
     remote_kinds: HashMap<SocketAddr, CandidateKind>,
     /// The pair the media go on, as last told (`Signal::Path`).
     path: Option<Path>,
+    /// Its kind, counted in the metrics while it lasts.
+    path_counted: Option<crate::metrics::Held>,
+    /// The bytes sent and received, and each track's NACKs and PLIs, at the last statistics:
+    /// what came since goes to the metrics.
+    sent: u64,
+    received: u64,
+    feedback: HashMap<Mid, (u64, u64)>,
 }
 
 async fn run(
@@ -915,6 +926,21 @@ impl State {
             // when its address changes, or its kind: the client's candidate at that address may
             // come after the checks found it (trickle ICE, RFC 8838).
             Event::PeerStats(stats) => {
+                let metrics = crate::metrics::metrics();
+                // Totals since the session started: what came since the last ones.
+                metrics
+                    .sent_bytes
+                    .inc_by(stats.peer_bytes_tx.saturating_sub(self.sent));
+                metrics
+                    .received_bytes
+                    .inc_by(stats.peer_bytes_rx.saturating_sub(self.received));
+                (self.sent, self.received) = (stats.peer_bytes_tx, stats.peer_bytes_rx);
+                if let Some(rtt) = stats.rtt {
+                    metrics.round_trip.observe(rtt.as_secs_f64());
+                }
+                if let Some(estimate) = stats.bwe_tx {
+                    metrics.bandwidth_estimate.observe(estimate.as_f64());
+                }
                 if let Some(pair) = stats.selected_candidate_pair {
                     let remote = pair.remote.addr;
                     let path = Path {
@@ -922,22 +948,35 @@ impl State {
                         remote,
                     };
                     if self.path != Some(path) {
+                        if self.path.map(|p| p.kind) != Some(path.kind) {
+                            // The old kind uncounted before the new one is.
+                            self.path_counted = None;
+                            self.path_counted =
+                                Some(crate::metrics::media_path(&path.kind.to_string()));
+                        }
                         self.path = Some(path);
                         info!(kind = %path.kind, %remote, "media path");
                         let _ = self.signals.send(Signal::Path(path));
                     }
                 }
             }
-            Event::MediaEgressStats(stats) => debug!(
-                mid = %stats.mid,
-                packets = stats.packets,
-                nacks = stats.nacks,
-                plis = stats.plis,
-                lost = stats.remote.as_ref().map(|r| r.packets_lost),
-                fraction_lost = stats.loss,
-                round_trip = ?stats.rtt,
-                "client reception"
-            ),
+            Event::MediaEgressStats(stats) => {
+                let metrics = crate::metrics::metrics();
+                let last = self.feedback.entry(stats.mid).or_default();
+                metrics.nacks.inc_by(stats.nacks.saturating_sub(last.0));
+                metrics.plis.inc_by(stats.plis.saturating_sub(last.1));
+                *last = (stats.nacks, stats.plis);
+                debug!(
+                    mid = %stats.mid,
+                    packets = stats.packets,
+                    nacks = stats.nacks,
+                    plis = stats.plis,
+                    lost = stats.remote.as_ref().map(|r| r.packets_lost),
+                    fraction_lost = stats.loss,
+                    round_trip = ?stats.rtt,
+                    "client reception"
+                )
+            }
             Event::Closed => {
                 info!("the client closed its peer connection");
                 self.rtc.disconnect();

@@ -153,6 +153,7 @@ async fn connected(
         host_id = settings.host_id,
         "connected to the broker"
     );
+    let _connected = crate::metrics::broker_connected();
     let mut check = tokio::time::interval(INVENTORY_INTERVAL);
     check.tick().await;
     loop {

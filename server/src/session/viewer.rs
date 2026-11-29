@@ -163,6 +163,7 @@ pub(crate) async fn viewer(
         false => Some(shared.user.take_over().await),
     };
     info!(shadow, "viewer session");
+    let _counted = crate::metrics::session(shadow);
     let (clipboard, clip) = shared.clipboard.viewer();
     let (drives, drives_follow) = shared.drives.viewer();
     let (printers, printers_follow) = shared.printers.viewer();

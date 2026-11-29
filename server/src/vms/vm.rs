@@ -143,6 +143,8 @@ pub struct Vm {
     /// Turns true once the display loop is over, its encoders finished.
     finished: tokio::sync::watch::Receiver<bool>,
     agent: Aborted,
+    /// Counted in the metrics while attached.
+    _attached: crate::metrics::Held,
 }
 
 impl Vm {
@@ -352,6 +354,8 @@ async fn start_in(
         .build()
         .await?;
     let gone = Aborted(tokio::spawn(gone(peer).instrument(span.clone())));
+    // The VM in the screens' metrics.
+    let metrics_uuid = vm_uuid.clone();
     let display_task = tokio::spawn(
         async move {
             let mut stop = stop_rx;
@@ -500,7 +504,7 @@ async fn start_in(
                 if let Some(estimated) = estimated {
                     info!(estimated_kbit_per_second = estimated, video_kbit_per_second = settings.bitrate, "bitrate");
                 }
-                report_rates(&encoders, &mut updates, since.elapsed());
+                report_rates(&metrics_uuid, &encoders, &mut updates, since.elapsed());
                 since = Instant::now();
                 continue;
             }
@@ -855,6 +859,7 @@ async fn start_in(
         finished: finished_rx,
         display: display_task,
         agent: agent_task,
+        _attached: crate::metrics::vm_attached(),
     })
 }
 
@@ -1049,8 +1054,10 @@ fn scanout(
     }
 }
 
-/// Log the rates of each active console over the last `elapsed`.
+/// Log the rates of each active console over the last `elapsed`, and count them in the VM
+/// `uuid`'s metrics.
 fn report_rates(
+    uuid: &str,
     encoders: &HashMap<u32, Encoder>,
     updates: &mut HashMap<u32, u32>,
     elapsed: Duration,
@@ -1062,6 +1069,32 @@ fn report_rates(
         if guest == 0 && produced.frames == 0 && produced.dropped == 0 {
             continue;
         }
+        let metrics = crate::metrics::metrics();
+        let screen = crate::metrics::ScreenLabels {
+            vm: uuid.to_owned(),
+            console,
+        };
+        metrics
+            .guest_updates
+            .get_or_create(&screen)
+            .inc_by(u64::from(guest));
+        metrics
+            .frames
+            .get_or_create(&screen)
+            .inc_by(produced.frames);
+        metrics
+            .dropped_frames
+            .get_or_create(&screen)
+            .inc_by(produced.dropped);
+        metrics
+            .encoded_bytes
+            .get_or_create(&screen)
+            .inc_by(produced.bytes);
+        // The mean over the frames, times the frames: their sum.
+        metrics
+            .encode_time
+            .get_or_create(&screen)
+            .inc_by(produced.latency.as_secs_f64() * produced.frames as f64);
         let ms = |d: Duration| format!("{:.1}", d.as_secs_f64() * 1000.0);
         info!(
             console,

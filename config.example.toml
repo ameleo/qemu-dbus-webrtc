@@ -92,6 +92,12 @@ key = "/etc/qemu-dbus-webrtc/tls/key.pem"
 # tpm = "device:/dev/tpmrm0"
 # state_dir = "/var/lib/qemu-dbus-webrtc/broker"
 
+# Metrics in the OpenMetrics text format (Prometheus), at /metrics on this address, in plain
+# HTTP and without authentication: keep it on the loopback or an administration network. Not
+# served when absent. Allowed with [broker].
+# [metrics]
+# listen = "127.0.0.1:9464"
+
 [video]
 # Video encoding, for all VMs.
 # av1, vp9 or hevc (`qemu-dbus-webrtc --codecs` lists what the GPUs encode). Default: av1, or
