@@ -54,6 +54,10 @@ What each release brings. The packages are on the
 
 ### Fixed
 
+- **A session that lost its client to another session on the shared UDP port** takes it back at
+  its next answered connectivity check. Before, once another session had claimed the client's
+  address (after a check spoofed from it, or when that session ended), the client's datagrams
+  never came back to its own session.
 - A session broken by its VM stopping (shut down from the guest) before the server saw the VM
   stop ended as a failure of the server, which the page retries: it started the VM again. It now
   ends normally.

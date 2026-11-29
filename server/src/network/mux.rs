@@ -250,7 +250,19 @@ impl Registration {
                 routes.transactions.insert(id, (self.id, now));
             }
             Some((stun::Class::Indication | stun::Class::Error, _)) => {}
-            Some((stun::Class::Success, _)) | None => {
+            // The answer to a check whose integrity held: the client is this session's, even
+            // if another session claimed its address meanwhile (a check spoofed from that
+            // address, which the other session answered). Every answer claims it again, so
+            // that the client's next check takes its datagrams back.
+            Some((stun::Class::Success, _)) => {
+                self.claimed.insert((local, client));
+                self.routes
+                    .lock()
+                    .unwrap()
+                    .clients
+                    .insert((local, client), self.id);
+            }
+            None => {
                 if self.claimed.insert((local, client)) {
                     self.routes
                         .lock()
@@ -497,5 +509,31 @@ mod tests {
         let routes = mux.routes.lock().unwrap();
         assert!(!routes.fragments.contains_key(&fragment));
         assert!(routes.clients.is_empty() && routes.sessions.len() == 1);
+    }
+
+    /// A client that another session claimed (a check spoofed from its address, which that
+    /// session answered) comes back to its own session at its next answered check.
+    #[tokio::test]
+    async fn an_answered_check_claims_the_client_back() {
+        let mux = Mux::new(0);
+        let [(local, _)] = mux.sockets(&LOOPBACK)[..] else {
+            panic!("no socket");
+        };
+        let (a_tx, mut a) = mpsc::channel(16);
+        let (b_tx, mut b) = mpsc::channel(16);
+        let mut a_reg = mux.register(a_tx);
+        let mut b_reg = mux.register(b_tx);
+        let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let address = client.local_addr().unwrap();
+
+        a_reg.sent(local, address, &success([1; 12]));
+        b_reg.sent(local, address, &success([2; 12]));
+        client.send_to(&[0x80; 40], local).unwrap();
+        assert!(next(&mut b).await.is_some());
+
+        a_reg.sent(local, address, &success([3; 12]));
+        client.send_to(&[0x80; 40], local).unwrap();
+        assert_eq!(next(&mut a).await.as_deref(), Some(&[0x80; 40][..]));
+        assert!(next(&mut b).await.is_none());
     }
 }
