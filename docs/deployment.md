@@ -1,0 +1,98 @@
+# Running as a systemd service (Enterprise Linux 10)
+
+Each release provides an RPM for Enterprise Linux 10 (Rocky, Alma, RHEL) on the
+[releases page](https://github.com/ameleo/qemu-dbus-webrtc/releases). It installs the
+`qemu-dbus-webrtc` service, with systemd sandboxing. The service runs as a dedicated
+`qemu-dbus-webrtc` user in these groups:
+
+| Group | For |
+|---|---|
+| `qemu` | VM QMP sockets and display buses |
+| `libvirt` | libvirt-dbus |
+| `render` | The GPU |
+
+The configuration file is `/etc/qemu-dbus-webrtc/config.toml`. The RPM installs it from
+[config.example.toml](../config.example.toml), whose password hashes are placeholders. The
+service refuses to start until each one is a real hash or removed.
+
+1. Install the package and the certificate:
+
+   ```
+   dnf install ./qemu-dbus-webrtc-<version>-1.el10.x86_64.rpm
+   install -m 0600 cert.pem key.pem /etc/qemu-dbus-webrtc/tls/
+   ```
+
+2. Hash a password with `qemu-dbus-webrtc hash-password`, then edit
+   `/etc/qemu-dbus-webrtc/config.toml`. It has two placeholder `password` values, in `[auth]`
+   and in the `alice` `[[account]]` entry. Replace each with a real hash, or remove the entry,
+   and list the VMs each account may open (see [Accounts](configuration.md#accounts)).
+
+3. Start the service:
+
+   ```
+   systemctl enable --now qemu-dbus-webrtc
+   ```
+
+libvirt VMs need no further setup. For VMs reached through their QMP socket (Proxmox VE,
+`[[vm]] qmp`), the socket must be writable by the service user, as `connect()` requires write
+access.
+
+## Certificate
+
+The certificate and private key stay readable by root only. systemd passes them to the service
+(`LoadCredential=`). The service picks up a renewed certificate on
+`systemctl restart qemu-dbus-webrtc`. Connected clients reconnect by themselves after the
+restart, to a guest session locked as on any departure.
+
+**Sealing the key to the TPM.** With a TPM 2.0, the key can be sealed to the machine, so that a
+copy of the disk or a backup does not expose it:
+
+```
+systemd-creds encrypt --with-key=tpm2 --name=key.pem /etc/qemu-dbus-webrtc/tls/key.pem /etc/qemu-dbus-webrtc/tls/key.pem.cred
+shred -u /etc/qemu-dbus-webrtc/tls/key.pem
+systemctl edit qemu-dbus-webrtc
+```
+
+with this drop-in:
+
+```
+[Service]
+LoadCredential=
+LoadCredential=cert.pem:/etc/qemu-dbus-webrtc/tls/cert.pem
+LoadCredentialEncrypted=key.pem:/etc/qemu-dbus-webrtc/tls/key.pem.cred
+```
+
+Also delete the original `key.pem` that was copied into `tls/` (`shred -u key.pem`), and any other
+copy in clear: sealing only protects the copy the service uses.
+
+**Renewing with certbot.** Copy the renewed files into place, then restart the service. A deploy
+hook does it: `/etc/letsencrypt/renewal-hooks/deploy/qemu-dbus-webrtc`, executable. Certbot runs
+it for every certificate it renews, so the hook only deploys the server's own (`vdi.example.com`
+here):
+
+```
+#!/bin/sh
+set -e
+[ "$RENEWED_LINEAGE" = /etc/letsencrypt/live/vdi.example.com ] || exit 0
+install -m 0600 "$RENEWED_LINEAGE/fullchain.pem" /etc/qemu-dbus-webrtc/tls/cert.pem
+install -m 0600 "$RENEWED_LINEAGE/privkey.pem" /etc/qemu-dbus-webrtc/tls/key.pem
+systemctl restart qemu-dbus-webrtc
+```
+
+With the key sealed to the TPM, the hook seals the new key instead of copying it:
+
+```
+systemd-creds encrypt --with-key=tpm2 --name=key.pem "$RENEWED_LINEAGE/privkey.pem" /etc/qemu-dbus-webrtc/tls/key.pem.cred
+```
+
+Certbot still keeps its own copy of the key in clear under `/etc/letsencrypt/`, which a disk
+copy or backup holds. Sealing then only protects the key the service uses.
+
+Certbot runs a deploy hook once, right after the renewal. If the hook fails (see
+`/var/log/letsencrypt/letsencrypt.log`), certbot does not run it again before the next renewal,
+and the server keeps its old certificate, which may expire first. Once the cause is fixed, run
+the hook by hand:
+
+```
+RENEWED_LINEAGE=/etc/letsencrypt/live/vdi.example.com /etc/letsencrypt/renewal-hooks/deploy/qemu-dbus-webrtc
+```

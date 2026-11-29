@@ -13,13 +13,13 @@
 method = "password"
 # An account that may open every VM. Optional with [[account]] entries.
 user = "admin"
-password = "$argon2id$v=19$m=19456,t=2,p=1$..."
+password = "$argon2id$v=19$m=65536,t=3,p=4$..."
 
 # Accounts, each with the VMs it may open: by UUID or name (libvirt domain, Proxmox VM ID or
 # name), or "*" for all of them. A VM that no account names is open to none.
 [[account]]
 user = "alice"
-password = "$argon2id$v=19$m=19456,t=2,p=1$..."
+password = "$argon2id$v=19$m=65536,t=3,p=4$..."
 vms = ["win11-alice", "b8ff54ee-77f5-43dd-aa19-de8eaed5eb75"]
 # It may also reset these VMs from the console's toolbar, for a guest that no longer answers
 # (through libvirt, or QEMU's QMP socket). Default: false.

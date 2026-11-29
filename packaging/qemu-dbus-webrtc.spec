@@ -69,7 +69,7 @@ install -d -m 0700 %{buildroot}%{_sysconfdir}/qemu-dbus-webrtc/tls
 
 %files
 %license LICENSE
-%doc README.md ARCHITECTURE.md config.example.toml
+%doc README.md ARCHITECTURE.md config.example.toml docs
 %{_bindir}/qemu-dbus-webrtc
 %{_unitdir}/qemu-dbus-webrtc.service
 %{_sysusersdir}/qemu-dbus-webrtc.conf
