@@ -6,8 +6,10 @@
 //! when the configuration names an address. The endpoint is plain HTTP without authentication:
 //! the administrator chooses where it listens (the loopback, an administration network).
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
 
 use anyhow::{Context, Result};
 use axum::http::header::CONTENT_TYPE;
@@ -51,6 +53,13 @@ pub struct ScreenLabels {
     pub console: u32,
 }
 
+/// The attachment a VM's series are, and the screens whose series it is to forget with its own.
+struct Owner {
+    attachment: u64,
+    /// The screens of former attachments that ended after this one started.
+    left: std::collections::BTreeSet<u32>,
+}
+
 /// Every metric of the server.
 pub struct Metrics {
     registry: Registry,
@@ -74,6 +83,10 @@ pub struct Metrics {
     pub auth_failures: Counter,
     pub auth_wait: Histogram,
     pub unrouted: Counter,
+    /// The attachment whose series each VM's are, by UUID: an older attachment that ends after
+    /// a newer one started leaves them to it.
+    owners: Mutex<HashMap<String, Owner>>,
+    attachments: AtomicU64,
 }
 
 /// The server's metrics.
@@ -118,6 +131,8 @@ impl Metrics {
             // 1 ms to about 16 s.
             auth_wait: Histogram::new(exponential_buckets(0.001, 2.0, 15)),
             unrouted: Counter::default(),
+            owners: Mutex::default(),
+            attachments: AtomicU64::new(0),
         };
         let r = &mut registry;
         r.register(
@@ -245,9 +260,43 @@ impl Metrics {
         }
     }
 
-    /// Forget the series of the VM `uuid` and its `consoles` (see `forget_vm`).
-    fn forget(&self, uuid: &str, consoles: &[u32]) {
-        for &console in consoles {
+    /// The VM `uuid`'s series are now the attachment's this returns (see `claim_vm`).
+    fn claim(&self, uuid: &str) -> u64 {
+        let attachment = self.attachments.fetch_add(1, Ordering::Relaxed) + 1;
+        // A former attachment still running keeps the screens it leaves to this one.
+        self.owners
+            .lock()
+            .unwrap()
+            .entry(uuid.to_owned())
+            .and_modify(|owner| owner.attachment = attachment)
+            .or_insert(Owner {
+                attachment,
+                left: Default::default(),
+            });
+        attachment
+    }
+
+    /// Forget the series of the VM `uuid` and its `consoles`, if they are still `attachment`'s
+    /// (see `forget_vm`). Under the owners' lock: a newer attachment claims the VM either before
+    /// (and its series stay) or after (and makes them anew).
+    fn forget(&self, uuid: &str, attachment: u64, consoles: &[u32]) {
+        let mut owners = self.owners.lock().unwrap();
+        let left = match owners.get_mut(uuid) {
+            // No longer its own: the newer attachment forgets these screens with its own, even
+            // if it fails before counting any.
+            Some(owner) if owner.attachment != attachment => {
+                owner.left.extend(consoles);
+                return;
+            }
+            Some(_) => owners
+                .remove(uuid)
+                .map(|owner| owner.left)
+                .unwrap_or_default(),
+            // A newer attachment came and went first: no attachment holds the VM any more, and
+            // these screens are nobody's.
+            None => Default::default(),
+        };
+        for console in left.into_iter().chain(consoles.iter().copied()) {
             let screen = ScreenLabels {
                 vm: uuid.into(),
                 console,
@@ -301,8 +350,17 @@ pub fn guest_agent(uuid: &str) -> Held {
 /// Forget the series of the VM `uuid` and its `consoles`, once the server detached from it: a
 /// VM no longer used is not named to whoever reads the metrics, and a host whose VMs come and
 /// go does not keep their series for ever. Its counters start again at 0 if it comes back.
-pub fn forget_vm(uuid: &str, consoles: &[u32]) {
-    metrics().forget(uuid, consoles);
+///
+/// Only `attachment`'s, from `claim_vm`: a VM attached again before its former attachment ended
+/// (its display loop finishes its encoders after the VM stopped, and the server detaches from an
+/// idle VM before its loop has ended) keeps the series of its new attachment.
+pub fn forget_vm(uuid: &str, attachment: u64, consoles: &[u32]) {
+    metrics().forget(uuid, attachment, consoles);
+}
+
+/// An attachment to the VM `uuid` starts: the VM's series are now its own, until `forget_vm`.
+pub fn claim_vm(uuid: &str) -> u64 {
+    metrics().claim(uuid)
 }
 
 /// The host connected to its broker, while this lasts.
@@ -389,13 +447,68 @@ mod tests {
         };
         metrics.frames.get_or_create(&screen("gone")).inc();
         metrics.frames.get_or_create(&screen("kept")).inc();
+        let gone = metrics.claim("gone");
+        let _ = metrics.claim("kept");
         let _ = metrics
             .guest_agents
             .get_or_create(&VmLabels { vm: "gone".into() });
-        metrics.forget("gone", &[0, 1]);
+        metrics.forget("gone", gone, &[0, 1]);
         let text = metrics.encode();
         assert!(!text.contains("vm=\"gone\""), "{text}");
         assert!(text.contains("vm=\"kept\""), "{text}");
+    }
+
+    /// An attachment that ends after the VM was attached again leaves the new one's series.
+    #[test]
+    fn a_former_attachment_leaves_the_new_one() {
+        let metrics = Metrics::new();
+        let labels = VmLabels { vm: "vm".into() };
+        let former = metrics.claim("vm");
+        let newer = metrics.claim("vm");
+        let _ = metrics.guest_agents.get_or_create(&labels);
+        metrics.forget("vm", former, &[]);
+        assert!(
+            metrics
+                .encode()
+                .contains("qdw_guest_agent_connected{vm=\"vm\"}")
+        );
+        metrics.forget("vm", newer, &[]);
+        assert!(!metrics.encode().contains("vm=\"vm\""));
+    }
+
+    /// A newer attachment that ends first leaves no owner: the former one forgets its screens.
+    #[test]
+    fn the_last_to_end_forgets() {
+        let metrics = Metrics::new();
+        let screen = ScreenLabels {
+            vm: "vm".into(),
+            console: 0,
+        };
+        let former = metrics.claim("vm");
+        metrics.frames.get_or_create(&screen).inc();
+        let newer = metrics.claim("vm");
+        metrics.forget("vm", newer, &[]);
+        assert!(metrics.encode().contains("vm=\"vm\""));
+        metrics.forget("vm", former, &[0]);
+        assert!(!metrics.encode().contains("vm=\"vm\""));
+    }
+
+    /// A newer attachment that fails before counting its screens still forgets those of the
+    /// former one, which left them to it.
+    #[test]
+    fn a_failed_attachment_forgets_what_it_was_left() {
+        let metrics = Metrics::new();
+        let screen = ScreenLabels {
+            vm: "vm".into(),
+            console: 1,
+        };
+        let former = metrics.claim("vm");
+        metrics.frames.get_or_create(&screen).inc();
+        let newer = metrics.claim("vm");
+        metrics.forget("vm", former, &[1]);
+        assert!(metrics.encode().contains("vm=\"vm\""));
+        metrics.forget("vm", newer, &[]);
+        assert!(!metrics.encode().contains("vm=\"vm\""));
     }
 
     #[test]

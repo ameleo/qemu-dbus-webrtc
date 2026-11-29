@@ -187,14 +187,25 @@ pub async fn start(
     stopped: Arc<tokio::sync::Notify>,
 ) -> Result<Vm> {
     let span = info_span!("vm", name = tracing::field::Empty);
-    let started = start_in(attach, uuid, config, power, stopped, span.clone())
-        .instrument(span)
-        .await;
+    let uuid = uuid.to_ascii_lowercase();
+    // The VM's series are this attachment's, until it ends.
+    let attachment = crate::metrics::claim_vm(&uuid);
+    let started = start_in(
+        attach,
+        &uuid,
+        attachment,
+        config,
+        power,
+        stopped,
+        span.clone(),
+    )
+    .instrument(span)
+    .await;
     // Attached only in part: what it started is stopped, and the series it may have made (its
     // guest agent's) go with it, as at the end of the display loop it never reached. No screen
     // has been counted yet: the display loop counts them.
     if started.is_err() {
-        crate::metrics::forget_vm(&uuid.to_ascii_lowercase(), &[]);
+        crate::metrics::forget_vm(&uuid, attachment, &[]);
     }
     started
 }
@@ -202,6 +213,7 @@ pub async fn start(
 async fn start_in(
     attach: &Attach,
     uuid: &str,
+    attachment: u64,
     config: &VmConfig,
     power: Option<crate::vms::power::Control>,
     stopped: Arc<tokio::sync::Notify>,
@@ -855,7 +867,7 @@ async fn start_in(
     for finished in finished {
         let _ = finished.await;
     }
-    crate::metrics::forget_vm(&metrics_uuid, &metrics_consoles);
+    crate::metrics::forget_vm(&metrics_uuid, attachment, &metrics_consoles);
     finished_tx.send_replace(true);
 
         }

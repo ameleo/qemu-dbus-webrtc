@@ -692,7 +692,10 @@ str0m reports totals since the session started. The server keeps each session's 
 adds the difference to the host's counters, so the counters survive the sessions.
 
 When the server detaches from a VM, the end of its display loop removes the VM's series: the
-per-screen counters and its guest agent's gauge.
+per-screen counters and its guest agent's gauge. Each attachment claims the VM's series when it
+starts, and removes them only if they are still its own: a VM attached again before its former
+display loop ended (the loop finishes its encoders after the VM stopped) keeps the new
+attachment's series.
 
 Every `role` and `path` label exists from the start, at 0, so that a query or an alert finds a
 value before the first session.
