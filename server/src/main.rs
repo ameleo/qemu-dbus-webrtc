@@ -9,6 +9,7 @@
 mod config;
 mod guest;
 mod host;
+mod logs;
 mod metrics;
 mod network;
 mod session;
@@ -33,11 +34,7 @@ const DEPART_TIME: std::time::Duration = std::time::Duration::from_secs(15);
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .init();
+    logs::init();
     if std::env::args().nth(1).as_deref() == Some("--codecs") {
         print!("{}", gpus::report(&gpus::gpus()));
         return Ok(());
