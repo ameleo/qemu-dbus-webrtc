@@ -12,8 +12,8 @@ Each release provides an RPM for Enterprise Linux 10 (Rocky, Alma, RHEL) on the
 | `render` | The GPU |
 
 The configuration file is `/etc/qemu-dbus-webrtc/config.toml`. The RPM installs it from
-[config.example.toml](../config.example.toml), whose password hashes are placeholders: no account
-can sign in until you set one.
+[config.example.toml](../config.example.toml), whose password hashes are placeholders. The
+service refuses to start until each one is a real hash or removed.
 
 1. Install the package and the certificate:
 
@@ -23,8 +23,9 @@ can sign in until you set one.
    ```
 
 2. Hash a password with `qemu-dbus-webrtc hash-password`, then edit
-   `/etc/qemu-dbus-webrtc/config.toml`: put the hash in an `[[account]]` entry and list the VMs
-   it may open (see [Accounts](configuration.md#accounts)).
+   `/etc/qemu-dbus-webrtc/config.toml`. It has two placeholder `password` values, in `[auth]`
+   and in the `alice` `[[account]]` entry. Replace each with a real hash, or remove the entry,
+   and list the VMs each account may open (see [Accounts](configuration.md#accounts)).
 
 3. Start the service:
 
