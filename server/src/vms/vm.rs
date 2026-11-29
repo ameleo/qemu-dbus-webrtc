@@ -187,9 +187,16 @@ pub async fn start(
     stopped: Arc<tokio::sync::Notify>,
 ) -> Result<Vm> {
     let span = info_span!("vm", name = tracing::field::Empty);
-    start_in(attach, uuid, config, power, stopped, span.clone())
+    let started = start_in(attach, uuid, config, power, stopped, span.clone())
         .instrument(span)
-        .await
+        .await;
+    // Attached only in part: what it started is stopped, and the series it may have made (its
+    // guest agent's) go with it, as at the end of the display loop it never reached. No screen
+    // has been counted yet: the display loop counts them.
+    if started.is_err() {
+        crate::metrics::forget_vm(&uuid.to_ascii_lowercase(), &[]);
+    }
+    started
 }
 
 async fn start_in(
