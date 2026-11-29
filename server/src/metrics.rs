@@ -281,19 +281,22 @@ impl Metrics {
     /// (and its series stay) or after (and makes them anew).
     fn forget(&self, uuid: &str, attachment: u64, consoles: &[u32]) {
         let mut owners = self.owners.lock().unwrap();
-        let Some(owner) = owners.get_mut(uuid) else {
-            return;
+        let left = match owners.get_mut(uuid) {
+            // No longer its own: the newer attachment forgets these screens with its own, even
+            // if it fails before counting any.
+            Some(owner) if owner.attachment != attachment => {
+                owner.left.extend(consoles);
+                return;
+            }
+            Some(_) => owners
+                .remove(uuid)
+                .map(|owner| owner.left)
+                .unwrap_or_default(),
+            // A newer attachment came and went first: no attachment holds the VM any more, and
+            // these screens are nobody's.
+            None => Default::default(),
         };
-        // No longer its own: the newer attachment forgets these screens with its own, even if
-        // it fails before counting any.
-        if owner.attachment != attachment {
-            owner.left.extend(consoles);
-            return;
-        }
-        let Some(owner) = owners.remove(uuid) else {
-            return;
-        };
-        for console in owner.left.into_iter().chain(consoles.iter().copied()) {
+        for console in left.into_iter().chain(consoles.iter().copied()) {
             let screen = ScreenLabels {
                 vm: uuid.into(),
                 console,
@@ -470,6 +473,23 @@ mod tests {
                 .contains("qdw_guest_agent_connected{vm=\"vm\"}")
         );
         metrics.forget("vm", newer, &[]);
+        assert!(!metrics.encode().contains("vm=\"vm\""));
+    }
+
+    /// A newer attachment that ends first leaves no owner: the former one forgets its screens.
+    #[test]
+    fn the_last_to_end_forgets() {
+        let metrics = Metrics::new();
+        let screen = ScreenLabels {
+            vm: "vm".into(),
+            console: 0,
+        };
+        let former = metrics.claim("vm");
+        metrics.frames.get_or_create(&screen).inc();
+        let newer = metrics.claim("vm");
+        metrics.forget("vm", newer, &[]);
+        assert!(metrics.encode().contains("vm=\"vm\""));
+        metrics.forget("vm", former, &[0]);
         assert!(!metrics.encode().contains("vm=\"vm\""));
     }
 
