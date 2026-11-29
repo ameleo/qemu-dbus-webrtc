@@ -1,355 +1,672 @@
 # Architecture
 
 qemu-dbus-webrtc runs on the host, next to QEMU. It attaches to running VMs through QMP and
-QEMU's D-Bus display (`-display dbus`), encodes the guest display on the host GPU and streams it
-to clients over WebRTC. It does not manage the VM lifecycle: the VM manager (Proxmox VE,
-libvirt, plain QEMU) starts and stops VMs.
+QEMU's D-Bus display (`-display dbus`). It encodes the guest display on the host GPU and streams
+it to clients over WebRTC.
 
+The server does not manage the VM lifecycle. The VM manager (Proxmox VE, libvirt or plain QEMU)
+starts and stops VMs.
+
+```mermaid
+flowchart LR
+    client["Browser or native client"]
+    server["qemu-dbus-webrtc"]
+    qemu["QEMU"]
+    gpu["Host GPU (VA-API)"]
+    agent["Guest agent (optional)"]
+    client <-- "WebRTC: video, audio, data channels" --> server
+    client <-- "WebSocket: signaling" --> server
+    server <-- "D-Bus display, QMP" --> qemu
+    server -- "frames to encode" --> gpu
+    qemu <-- "D-Bus over a character device" --> agent
 ```
- browser ── WebRTC (video, audio, data channels) ── qemu-dbus-webrtc ── D-Bus / QMP ── QEMU
-                                                          │
-                                                          └── VA-API (host GPU encoder)
-```
 
-## Components
-
-- **VM discovery:** one server handles all VMs of its host, discovered by providers, one per VM
-  manager: libvirt through libvirt-dbus (all domains with a D-Bus display, running or not, by
-  UUID and name; the display bus of a running domain from its live definition; starting a
-  stopped domain when `[libvirt] start` allows it), Proxmox VE (QMP sockets and VM
-  configurations), and a static list. A VM's page is `/vm/<uuid>/` and its signaling endpoint
-  `/vm/<uuid>/signal`; the VM name can replace the UUID. The VM is only looked up once the
-  client has authenticated and announced the codecs it decodes, so the list of VMs is never
-  disclosed to anyone else. The server attaches to a VM when its first client connects, after
-  checking the VM's UUID, and detaches when the last client leaves: 5 s after a client that
-  said it leaves (enough to reload the page), a little over a minute after a lost connection
-  (the client may reconnect, then the guest is told its user left), and immediately when the VM
-  stops, which it detects by polling every second. A VM without clients costs nothing. On
-  shutdown, the server ends all sessions, tells the guests their users left, and detaches from
-  all VMs before exiting.
-- **Connectivity (ICE):** each session binds its own UDP sockets (in `udp_ports` when set), or
-  shares the host's sockets on one port (`udp_port`), and offers their host candidates,
-  `public_address` on them when set, and the address a STUN server sees each socket at
-  (server-reflexive, RFC 8489; Google's server by default). On the shared port, one task reads
-  each socket and hands each datagram to its session (`network/mux.rs`): a connectivity check
-  by its receiver's username fragment, which each session takes unique; the response to a
-  session's check by its transaction; anything else (DTLS, RTP) by the client address, which a
-  session claims once it answers a check from it (the check's integrity holds) or sends it
-  media, never on its checks alone, so that a client's answer naming another client's address
-  cannot take that client's datagrams. The
-  offer also gives the client the STUN server, for its own reflexive address, and the TURN
-  relays of `[[turn]]` (RFC 8656), with fixed credentials or credentials computed for the
-  session from a secret shared with the relay (the TURN REST API draft, as coturn's
-  `use-auth-secret`: valid for a day). The server runs no relay and needs no TURN client: a
-  relayed client's candidates are ordinary remote candidates to it. The client uses a relay
-  only when no direct pair works (`?relay` in the page's address forces it).
-- **Connection broker:** with `[broker]`, the host serves its VMs through the broker only,
-  and opens no port: the configuration refuses, beside it, whatever would open its own pages
-  (`[auth]`, `[[account]]`, `[listen]`'s address and certificate) or add a relay of
-  its own (`[[turn]]`). The host keeps a gRPC connection to the broker
-  (`qdw_protocol::broker`, `proto/broker.proto`), which it opens in mutual TLS, with the
-  certificate the broker's ACME server issued it (`attestation`: its key in the TPM, proven by
-  device-attest-01; renewed two thirds of the way through its validity, then connected again
-  with it), and opens again when it drops (1 s, doubled up to 30 s). On the `Control`
-  stream it sends its Hello, its inventory (every VM its providers see, with its UUID, sent again
-  when it changes, checked every 5 s) and its page; the broker sends `Connect` requests. For each,
-  the host calls `Relay`, which carries the user's signalling messages as its WebSocket would
-  (`web::Socket`), and serves it as one of its own clients, the broker's word standing for the
-  account (`web::Admission::Broker`): the VM it names only, view-only when it says. The host
-  ends a relayed session with a `Close` carrying the WebSocket status, then waits for the
-  broker to end the call, since dropping it would cancel the stream and lose the last messages.
-  Without accounts or a certificate, a host with a broker serves no page itself.
-- **Session termination:** the server always ends a session with a clean WebSocket close, so
-  that clients treat a clean close as a deliberate end (the native client closes its windows)
-  and a lost connection as a failure to recover from. An `Ended` message gives the reason when
-  there is one: another client took over the session, or the server is shutting down (and may
-  come back). Clients also close cleanly when they leave.
-- **QEMU attachment:** the D-Bus display (on a libvirt bus, or peer-to-peer through QMP) for
-  scanouts (DMA-BUF, `ScanoutDMABUF2`), cursor, keyboard, mouse, audio and clipboard.
-- **Video encoding:** the `qdw-hw-encoder` crate, without a media framework: VA-API on the GPU
-  (AV1, HEVC, VP9) and libvpx on the CPU (VP9, for hosts without a GPU encoder). On the GPU, the
-  guest framebuffer, a linear DMA-BUF, is imported as a VA surface and converted to YUV in
-  place. With virgl, it lives in GPU memory, which the CPU could only read over the bus at one
-  or two frames per second. A framebuffer in memory shared with QEMU is uploaded to the GPU
-  first. The crate writes the AV1 and HEVC headers itself (the VP9 driver writes its own), so
-  keyframes and bitrate changes apply on the next frame and the streams signal their color
-  description. Up to 60 fps per screen: the encoders measure the guest's frame rate and spread
-  the bitrate over it.
-- **Transport:** str0m (`session/peer.rs`), a Rust WebRTC implementation without a media framework,
-  with Google Congestion Control (GCC) driving the encoder bitrate. Each session has a task that
-  owns the str0m state and its UDP sockets (one host candidate per host address, loopback excluded).
-  str0m packetizes the frames, paces them at its GCC estimate (with probing), handles
-  retransmissions (NACK, RTX) and the SCTP data channels. The session decodes the microphone's Opus
-  with libopus and relays the client cameras' H.264.
-- **Per-viewer sessions:** each viewer has its own session, fed with the encoded frames of the
-  screens it watches, shared without copying: one encoder per screen, whatever the number of
-  viewers. A viewer that loses a frame requests a keyframe (PLI), which is forwarded to the
-  encoder.
-- **Pause:** a client whose window is hidden pauses its video (`control` data channel): it is
-  removed from the screen's viewers, and a screen without viewers is not encoded. Audio
-  continues. On resume, a keyframe restores the picture immediately.
-- **Signaling:** a WebSocket carrying the SDP offer and answer and the ICE candidates. The
-  client's hello carries a username and password (`[auth] method = "password"`, the default),
-  checked against the configuration's accounts (Argon2id hashes, one check whatever the user, so
-  that the time tells nothing), then whether the account may open the VM it asks for, by UUID or
-  name. Both happen before the server starts or attaches to the VM, whatever the VM manager; a
-  wrong password is answered after one second, and a VM the account may not open gets the same
-  answer as a VM the host does not run.
-  This protects access to the server; the guest still requires its own logon. Other methods are
-  planned: client certificates, FIDO security keys, broker tokens. The server never logs on to
-  Windows.
-- **Client protocol:** messages between the server and its clients are Protocol Buffers,
-  defined in `crates/protocol/proto/qdw.proto`. Clients in any language generate their code from
-  it; the browser page embeds a small hand-written codec for the few messages it needs. Device
-  channels reuse the RDP formats (see below).
+- [Source layout](#source-layout)
+- [VMs](#vms)
+- [Sessions](#sessions)
+- [Network](#network)
+- [Connection broker](#connection-broker)
+- [Video](#video)
+- [Codecs](#codecs)
+- [Audio](#audio)
+- [Display and monitors](#display-and-monitors)
+- [Control, shadowing and power](#control-shadowing-and-power)
+- [Devices over data channels](#devices-over-data-channels)
 
 ## Source layout
 
 | Directory | Crate | Role |
 |---|---|---|
-| `crates/protocol` | `qdw-protocol` | the `.proto` file and the generated Rust types |
+| `crates/protocol` | `qdw-protocol` | The `.proto` files and the generated Rust types |
 | `crates/qemu` | `qdw-qemu` | QEMU attachment: QMP, D-Bus display and audio, the guest agent |
-| `crates/video` | `qdw-video` | per-screen encoding on a dedicated thread, frame dropping, recording |
-| `crates/hw-encoder` | `qdw-hw-encoder` | VA-API encoding, with the codec headers written from their specifications |
+| `crates/video` | `qdw-video` | Per-screen encoding on a dedicated thread, frame dropping, recording |
+| `crates/hw-encoder` | `qdw-hw-encoder` | VA-API and libvpx encoding; AV1 and HEVC headers written from their specifications |
 | `crates/audio` | `qdw-audio` | Opus encoding of the guest audio, microphone decoding |
-| `crates/web` | `qdw-web` | the browser page, which the server and a broker serve |
-| `server` | `qemu-dbus-webrtc` | the server, in modules: `vms` (the VM managers, attaching to a VM, its display loop), `session` (the HTTPS server and signaling, each viewer's peer connection, input, screens' layout, sound), `guest` (what goes through the guest agent: clipboard, drives, printers, cameras), `network` (STUN, TURN), `host` (accounts, the server's certificate, the connection broker and the host's attested certificate to it) |
+| `crates/web` | `qdw-web` | The browser page, served by the server or by a broker |
+| `server` | `qemu-dbus-webrtc` | The server (modules below) |
+
+The server's modules:
+
+| Module | Role |
+|---|---|
+| `vms` | VM managers (libvirt, Proxmox VE, static list), attaching to a VM, the display loop |
+| `session` | HTTPS server and signaling, each viewer's peer connection, input, screen layout, sound |
+| `guest` | Features that go through the guest agent: clipboard, drives, printers, cameras, consent |
+| `network` | STUN, TURN credentials, the shared UDP port |
+| `host` | Accounts, the server's certificate, the connection broker and the host's attested certificate |
 
 The native client lives in a separate repository and implements the same protocol.
 
-## Clients
+## VMs
 
-Two clients, one protocol: the browser, and a native client based on libwebrtc, the WebRTC
-engine of Chromium and Safari. Both have the same transport behavior (congestion control
-feedback, retransmission, jitter buffer, SCTP data channels), so a problem seen with one is seen
-with the other. Bandwidth estimation runs on the sender side, in the server, whatever the
-client.
+### Discovery
 
-Each connection estimates its bandwidth with str0m's GCC implementation, from the client's
-transport-wide congestion control feedback, which also paces the packets and probes up to the
-maximum bitrate. The video bitrate is 85 % of the user's estimate minus the audio, between 4
-and 30 Mbit/s (`--bitrate` sets the maximum), starting at 10 Mbit/s, and is shared by all
-viewers. When an encoder runs ahead of its bitrate, a leaky-bucket frame dropper skips frames
-rather than letting the sender queue grow. Each client receives its own estimate on the
-`control` channel and, once per second, the server-side encoding latency of each screen
-(`EncodeLatency`), from which it computes the guest-to-display latency. Bitrate changes apply on
+One server handles all the VMs of its host. Providers find them, one per VM manager:
+
+| Provider | Finds |
+|---|---|
+| libvirt, through libvirt-dbus | All domains with a D-Bus display, running or not, by UUID and name. The display bus of a running domain comes from its live definition. A stopped domain can be started when `[libvirt] start` allows it. |
+| Proxmox VE | QMP sockets and VM configurations |
+| Static list | `[[vm]]` entries in the configuration |
+
+The server looks a VM up only after the client has authenticated and announced the codecs it
+decodes. The list of VMs is never disclosed to anyone else.
+
+### Attachment
+
+The server attaches to QEMU's D-Bus display, either on libvirt's bus or peer-to-peer through
+QMP. It receives:
+
+- scanouts, as DMA-BUFs (`ScanoutDMABUF2`) or shared memory;
+- the cursor;
+- audio playback and recording.
+
+It sends keyboard, mouse and clipboard events the same way.
+
+## Sessions
+
+### Client protocol
+
+Messages between the server and its clients are Protocol Buffers, defined in
+[`crates/protocol/proto/qdw.proto`](crates/protocol/proto/qdw.proto). Clients in any language
+can generate their code from it. The browser page embeds a small hand-written codec for the few
+messages it needs.
+
+Signaling runs over a WebSocket. It carries the client's hello, the SDP offer and answer, and the
+ICE candidates. The server makes the offer.
+
+### Opening a session
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant S as Server
+    participant Q as QEMU
+    C->>S: WebSocket to /vm/{uuid}/signal
+    C->>S: Hello (user, password, codecs it decodes)
+    Note over S: Check the password, then the account's access to the VM
+    alt Refused
+        S-->>C: Error, after 1 s
+    else Accepted
+        opt First client of this VM
+            S->>Q: Attach (QMP, D-Bus display), check the VM's UUID
+        end
+        S->>C: Offer (SDP)
+        C->>S: Answer (SDP)
+        C->>S: ICE candidates
+        S->>C: ICE candidates
+        Note over C,S: ICE, then DTLS
+        S->>C: Video and audio (RTP)
+        C->>S: Input, clipboard, devices (data channels)
+    end
+```
+
+A VM's page is `/vm/<uuid>/` and its signaling endpoint is `/vm/<uuid>/signal`. The VM name can
+replace the UUID.
+
+### Authentication
+
+With `[auth] method = "password"` (the default), the hello carries a username and password. The
+server checks them against the configured accounts (Argon2id hashes). It then checks that the
+account may open the requested VM.
+
+Both checks run before the server looks up, starts or attaches to the VM, whatever the VM
+manager. This keeps the list of VMs hidden from unauthenticated clients. To avoid leaking
+information:
+
+- The server runs one hash check whatever the user, so timing reveals nothing.
+- A wrong password is answered after one second.
+- A VM the account may not open gets the same answer as a VM the host does not run.
+
+This protects access to the server only. The guest still requires its own logon, and the server
+never logs on to Windows. Client certificates and FIDO security keys are planned.
+
+### Attaching and detaching
+
+The server attaches to a VM when its first client connects, after checking the VM's UUID. It
+detaches when the last client leaves. A VM without clients costs nothing.
+
+| Event | The server detaches |
+|---|---|
+| The last client leaves on purpose (`Leave`) | after 5 s, enough to reload the page |
+| The last client's connection is lost | after about a minute, so the client can reconnect |
+| The VM stops (polled every second) | at once |
+| The server shuts down | at once, after ending all sessions |
+
+### Ending a session
+
+The server always ends a session with a clean WebSocket close. Clients treat a clean close as a
+deliberate end (the native client closes its windows), and a lost connection as a failure to
+recover from. An `Ended` message gives the reason when there is one:
+
+- another client took over the session;
+- the server is shutting down (and may come back);
+- the user stopped a shadow session (see [Shadowing](#shadowing-with-consent)).
+
+Clients also close cleanly when they leave. A client that leaves on purpose (its disconnect
+button, its window closed) sends `Leave` first. A session that ends without `Leave` is a lost
+connection, which the client may restore.
+
+The server pings each client's WebSocket every 30 s. Signaling stays silent for long stretches,
+and a proxy, NAT or firewall on the way may drop a TCP connection it sees idle (nginx's stream
+proxy does after ten minutes, by default).
+
+## Network
+
+### ICE
+
+Each session offers:
+
+- host candidates for its UDP sockets (one per host address, loopback excluded), with
+  `public_address` added when set;
+- the address a STUN server sees for each socket (server-reflexive, RFC 8489; Google's server by
+  default);
+- the STUN server, so the client can find its own reflexive address;
+- the TURN relays of `[[turn]]` (RFC 8656), if any.
+
+The client uses a relay only when no direct pair works. `?relay` in the page's address forces it.
+
+### Sockets
+
+| Setting | Sockets |
+|---|---|
+| none | Each session binds its own UDP sockets on random ports |
+| `udp_ports = "40000-40099"` | Each session binds its own sockets in this range |
+| `udp_port = 3478` | All sessions share the host's sockets on one port |
+
+On the shared port, one task reads each socket and hands each datagram to its session
+(`network/mux.rs`):
+
+```mermaid
+flowchart TD
+    d["Datagram on the shared port"]
+    d --> stun{"STUN?"}
+    stun -- "Connectivity check" --> ufrag["Session that owns the receiver's username fragment"]
+    stun -- "Response to a session's check" --> tx["Session that sent the transaction"]
+    stun -- "no (DTLS, RTP)" --> addr["Session that claimed the client's address"]
+```
+
+Each session's username fragment is unique. A session claims a client address only once it
+answers a valid check from that address (the check's integrity holds) or sends media to it. A
+check alone never claims an address. This way, a client cannot take another client's datagrams by
+naming that client's address in its answer.
+
+### TURN
+
+The server runs no relay and needs no TURN client: a relayed client's candidates are ordinary
+remote candidates. Relay credentials are either fixed, or computed for each session from a
+secret shared with the relay (the TURN REST API draft, as coturn's `use-auth-secret`). Computed
+credentials are valid for a day.
+
+## Connection broker
+
+With `[broker]`, the host serves its VMs through the broker only, and opens no port. The
+configuration refuses anything that would open its own pages (`[auth]`, `[[account]]`,
+`[listen]`'s address and certificate) or add a relay of its own (`[[turn]]`).
+
+The host keeps a gRPC connection to the broker, in mutual TLS
+([`broker.proto`](crates/protocol/proto/broker.proto)):
+
+- **Certificate:** issued by the broker's ACME server. The key lives in the host's TPM, proven by
+  `device-attest-01`. The host renews it two thirds of the way through its validity, then
+  connects again with the new one.
+- **Reconnection:** when the connection drops, the host retries after 1 s, doubling up to 30 s.
+
+```mermaid
+sequenceDiagram
+    participant U as User's client
+    participant B as Broker
+    participant H as Host
+    participant Q as QEMU
+    H->>B: Control stream: Hello, Inventory, Page
+    loop Every 5 s, when the VMs change
+        H->>B: Inventory
+    end
+    U->>B: Sign in, open a VM
+    Note over B: Authenticate the user, check access
+    B->>H: Connect (VM, view-only, rights)
+    H->>B: Relay stream
+    H->>Q: Attach, if first client
+    U-)H: Signaling, relayed by the broker over Relay
+    U-)H: Media, direct or through a TURN relay
+    H->>B: Relay: Close (WebSocket status)
+    B-->>H: End of the Relay call
+```
+
+For each `Connect`, the host calls `Relay`. The broker carries the user's signaling messages over
+it, as a WebSocket would. The host serves the user as one of its own clients and trusts the
+broker's authorization (`web::Admission::Broker`): the user may open only the VM that `Connect`
+names, view-only when it says so.
+
+The host ends a relayed session with a `Close` that carries the WebSocket status. It then waits
+for the broker to end the call: dropping the call would cancel the stream and lose the last
+messages. Without accounts or a certificate, a host with a broker serves no page itself.
+
+## Video
+
+### Encoding
+
+The `qdw-hw-encoder` crate encodes without a media framework:
+
+- **GPU:** VA-API, in AV1, HEVC or VP9.
+- **CPU:** libvpx, in VP9, for hosts without a GPU encoder.
+
+On the GPU, the guest framebuffer is a linear DMA-BUF. The encoder imports it as a VA surface and
+converts it to YUV in place. With virgl, the framebuffer lives in GPU memory, which the CPU could
+only read at one or two frames per second. A framebuffer in memory shared with QEMU is uploaded to
+the GPU first.
+
+The crate writes the AV1 and HEVC headers itself (the VP9 driver writes its own). As a result,
+keyframe requests and bitrate changes apply on the next frame, and the streams signal their color
+description. Each screen runs at up to 60 fps. The encoders measure the guest's frame rate and
+spread the bitrate over it.
+
+### One encoder per screen
+
+Each screen has one encoder, whatever the number of viewers. Each viewer has its own session,
+fed with the encoded frames of the screens it watches, shared without copying. A viewer that
+loses a frame requests a keyframe (PLI), which is forwarded to the encoder.
+
+A client whose window is hidden pauses its video (`VideoPause` on the `control` data channel).
+It is removed from the screen's viewers, and a screen without viewers is not encoded. Audio
+continues. On resume, a keyframe restores the picture at once.
+
+### Transport and bitrate
+
+The transport is [str0m](https://github.com/algesten/str0m), a Rust WebRTC implementation
+(`session/peer.rs`). Each session has a task that owns the str0m state and its UDP sockets.
+str0m packetizes the frames, paces them, handles retransmissions (NACK, RTX) and runs the SCTP
+data channels.
+
+Bandwidth estimation runs on the server, whatever the client. Each connection estimates its
+bandwidth with str0m's Google Congestion Control (GCC), from the client's transport-wide
+congestion control feedback. GCC also paces the packets and probes up to the maximum bitrate.
+
+| Parameter | Value |
+|---|---|
+| Video bitrate | 85 % of the controlling client's estimate, minus the audio |
+| Minimum | 4 Mbit/s |
+| Start | 10 Mbit/s |
+| Maximum | 30 Mbit/s (`--bitrate`) |
+
+The bitrate is shared by all viewers. When an encoder runs ahead of its bitrate, a leaky-bucket
+frame dropper skips frames rather than letting the sender's queue grow. Bitrate changes apply on
 the next frame, without a keyframe.
 
-Decoding is where clients differ: the native client brings its own decoders and supports formats
-browsers may not (VP9 4:4:4). The codec is negotiated in SDP, from the best one the client
-supports down to VP9 4:2:0, which all current browsers decode. H.264 is not offered: the project
-targets current hardware, which the royalty-free codecs cover.
+Each client receives on the `control` channel:
 
-One client controls the session at a time, as with RDP: its keyboard and pointer, clipboard,
-microphone, drives and printers are connected to the guest, and the guest resolution follows its
-window. A new client takes over the session, and the previous one is ended with a reason.
+- its own bandwidth estimate;
+- once per second, each screen's encoding latency on the server (`EncodeLatency`), from which the
+  client computes the guest-to-display latency.
 
-Someone else may watch the session (a shadow client: `shadow` in its hello), and control it
-besides its user, only with the consent of the user signed in to the guest, given on their own
-desktop: the server asks through the guest agent (`fr.ameleo.Agent.Consent1`) and never decides
-for them. Neither the console's client nor anything the server knows of it stands for that user:
-the one connected may not be the one signed in, and the page is the most exposed part. The
-shadow client needs the right to (an account's `shadow = true`, or the broker's
-`Connect.may_shadow`); it is told it waits (`Waiting`) while the agent shows the request, which
-defaults to no and expires after 30 seconds, and is refused when the user says no, nobody is
-signed in, the session is locked, or no agent asks. Nothing of the guest reaches it before the
-user agrees. It then sees and hears the guest; it may ask for control (`ControlRequest`), which
-the agent asks the user in turn, and gets its answer (`Control`): granted, its keyboard and
-pointer act in the guest besides the user's, never its clipboard, drives, printers or cameras.
-While a consent lasts, the agent shows who watches or controls, with a way to stop; the user
-stopping, the session locking or its user changing ends it, and the server ends the shadow
-session (`Ended CONSENT_STOPPED`) or takes control back. Shadow clients are unlimited in number
-and do not depend on the console's user: a takeover or the user leaving does not end them.
+### Clients
 
-When the user leaves, the server tells the guest agent (`Agent1.Reset`), which lets go of what
-the client brought (clipboard, drives, printers, cameras) and locks the guest's session if a user
-is logged on: whether and how to lock is the agent's to decide, not the server's. A client that
-leaves on purpose (its disconnect button, its window closed) says so (`Leave`) before it closes
-the signalling; a session that ends without it is a lost connection, which the client may
-restore. The guest is told at once after a `Leave` or when the server stops, and a minute after
-a lost connection if no client took the session meanwhile; not when another client takes the
-session over, nor when the VM stops. Telling the guest and a client taking the session run one
-at a time, so that a Reset never lets go of what a client that just took the session brought.
-The server cannot tell one person from another: someone who takes the session within the minute
-after a lost connection finds it as the last user left it, as after a takeover. Without an agent,
-nothing is done.
+There are two clients and one protocol: the browser page, and a native client based on
+libwebrtc, the WebRTC engine of Chromium and Safari. Both share the same transport behavior
+(congestion control feedback, retransmission, jitter buffer, SCTP data channels), so a problem
+seen with one is seen with the other.
 
-The user may also reset the VM, for a guest that no longer answers, from the menu of the toolbar's
-power button (with leaving), when allowed to: an account's `power = true`, or the broker's
-`Connect.power` for the users it relays; never a shadow client, nor anyone without accounts. A
-guest that answers restarts or shuts down from its own menu, so the console offers nothing gentler,
-which would also need the guest to follow a request (the ACPI power button, which Windows' power
-settings may have it ignore, or the QEMU guest agent). The server asks the VM's manager: libvirt,
-when libvirt-dbus knows the domain; otherwise QEMU's QMP socket, when the server attaches through
-it (`system_reset`). A VM on a D-Bus bus that libvirt does not manage cannot be reset. The offer
-lists the actions the user may ask (`power_actions`); the client asks one (`Power`), which the
-server takes only if listed, and answers when the manager took it or failed (`PowerDone`; why it
-failed only in the server's log, as it may name the host's paths).
-
-The guest resolution follows the user's window: once the size has been stable for 300 ms, the
-server requests it from the guest (`SetUIInfo`, rounded to even values between 200 and 8192
-pixels). A request sent while the guest boots is lost, as its display driver restores the mode
-Windows remembered, so the server requests it again if the guest still shows another size 3 s
-later, up to three times. The guest keeps the resolution after the user leaves. Each guest screen
-is given the physical size of 96 dpi at its resolution, whatever the user's monitor: Windows then
-stays at 100 % scale, and only the client scales.
-
-With several monitors (native client), the client sends its monitor layout with each monitor's
-position (and the physical size it may send, unused). The guest gets one screen per monitor, in order, at
-its size and position (`SetUIInfo` with offsets), and its other screens are disabled: the guest
-desktop mirrors the client's layout, and the pointer moves between screens as on the client.
-Each guest screen (a graphic console per head, up to four) has its own encoder and video track,
-all with the same payload type and distinguished by their mid; the offer lists the screens
-first, in order. Audio shares the screens' media stream (msid), so the client keeps it in sync
-with the video, as video calls in the guest require. The bitrate is shared between the screens
-that are enabled and displayed by the client: a screen without guest updates for 2 s keeps
-500 kbit/s, and active screens share the rest in proportion to their area (all screens by area
-when none is active). A screen outside the client's layout is not encoded, even if the guest
-keeps it enabled (Windows' viogpu driver ignores disabled screens); it resumes with a keyframe
-when the client displays it again. The pointer goes through the guest agent (`Mouse1`), which
-places it on the head named by the client; the QEMU tablet only knows a single surface and
-serves the first screen when there is no agent. The cursor shape carries its screen, and the
-client draws it on that screen only. The browser page displays the first screen, or, in
-browsers with the Window Management API, each screen in its own window on its own monitor.
+Decoding is where clients differ. The native client brings its own decoders and supports formats
+browsers may not, such as VP9 4:4:4. The codec is negotiated in SDP, from the best one the client
+supports down to VP9 4:2:0, which all current browsers decode.
 
 ## Codecs
 
 | Codec | Chroma | Royalties | Use |
 |---|---|---|---|
-| AV1 | 4:2:0 | royalty-free license | default: most efficient at low bitrates |
-| VP9 | 4:4:4 (profile 1) or 4:2:0 (profile 0) | royalty-free license | 4:4:4 for text quality when bandwidth allows; 4:2:0 as the fallback all browsers decode |
-| HEVC (H.265) | 4:4:4 or 4:2:0 | patent pools | optional, disabled by default |
+| AV1 | 4:2:0 | royalty-free license | Default: most efficient at low bitrates |
+| VP9 | 4:4:4 (profile 1) or 4:2:0 (profile 0) | royalty-free license | 4:4:4 for sharp text when bandwidth allows; 4:2:0 as the fallback all browsers decode |
+| HEVC (H.265) | 4:4:4 or 4:2:0 | patent pools | Optional, disabled by default |
 
-4:2:0 subsampling keeps the luma, and therefore black-on-white text, at full resolution but
-halves the chroma resolution: colored text and thin colored lines blur. Measured on an Intel Arc
-A380 with a scrolling code editor at fixed quantizers, the chroma PSNR of every 4:2:0 codec
-plateaus around 43 dB regardless of bitrate, while 4:4:4 keeps improving; at low bitrates, AV1
-4:2:0 needs about 20 % fewer bits than VP9 4:4:4 for the same RGB quality. Hence AV1 when
-bandwidth is scarce and VP9 4:4:4 above that. Full chroma uses the codec's own 4:4:4 profile,
-encoded in hardware: Intel GPUs encode VP9 profile 1, but AV1 in 4:2:0 only.
+H.264 is not offered: the project targets current hardware, which the royalty-free codecs cover.
+
+### Why 4:4:4
+
+4:2:0 subsampling keeps the luma at full resolution but halves the chroma resolution.
+Black-on-white text stays sharp, but colored text and thin colored lines blur.
+
+Measured on an Intel Arc A380 with a scrolling code editor at fixed quantizers:
+
+- the chroma PSNR of every 4:2:0 codec plateaus around 43 dB, whatever the bitrate, while 4:4:4
+  keeps improving;
+- at low bitrates, AV1 4:2:0 needs about 20 % fewer bits than VP9 4:4:4 for the same RGB quality.
+
+Hence AV1 when bandwidth is scarce, and VP9 4:4:4 above that. Full chroma uses the codec's own
+4:4:4 profile, encoded in hardware. Intel GPUs encode VP9 profile 1, but AV1 in 4:2:0 only.
+
+### Color
 
 RGB is converted to YUV with the BT.601 matrix in limited range, which decoders assume when a
-stream does not signal otherwise. The AV1 and HEVC streams signal it (with BT.709 primaries and
-the sRGB transfer function, the desktop's), as does libvpx's VP9; Intel's VA driver leaves the
-color space of its VP9 streams unspecified (measured on the A380), which decoders treat as
-BT.601.
+stream does not say otherwise. The AV1 and HEVC streams signal it, with BT.709 primaries and the
+sRGB transfer function (the desktop's). So does libvpx's VP9. Intel's VA driver leaves the color
+space of its VP9 streams unspecified (measured on the A380), which decoders treat as BT.601.
 
-> **Patent royalties.** AV1 and VP9 come with royalty-free patent licenses (from the Alliance
-> for Open Media and Google); third-party pools also claim patents on them, mostly targeting
-> device makers. HEVC is covered by patents licensed through patent pools, whose terms can apply
-> to streaming services. HEVC is therefore disabled by default, and enabling it is the
-> deployer's decision. This project does not encode pictures itself: the host GPU's hardware
-> encoder does, through VA-API (the project writes the AV1 and HEVC headers that describe the
-> stream), or libvpx for VP9 on the CPU; decoding happens in the user's browser or operating
-> system. Whether a deployment needs a patent license depends on its use and jurisdiction; this
-> is not legal advice.
+### Patent royalties
 
-Audio is Opus at 128 kbit/s in 10 ms frames, encoded once for all viewers with libopus on a
-dedicated thread that emits a frame every 10 ms, filling gaps with silence to keep the stream
-flowing (a WebRTC sender needs audio flowing before it can make its offer). Guest samples are
-converted to 48 kHz stereo (rubato resamples other rates) and buffered 20 ms to absorb QEMU's
-jitter. Frames are timestamped by sample count rather than on arrival, and these timestamps
-become the RTP timestamps the receiver uses to place the samples. Browsers only play audio after
-a user interaction: the page starts muted and unmutes on the first click or key press.
+> AV1 and VP9 come with royalty-free patent licenses (from the Alliance for Open Media and
+> Google). Third-party pools also claim patents on them, mostly targeting device makers. HEVC is
+> covered by patents licensed through patent pools, whose terms can apply to streaming services.
+> HEVC is therefore disabled by default, and enabling it is the deployer's decision.
+>
+> This project does not encode pictures itself. The host GPU's hardware encoder does, through
+> VA-API (the project writes the AV1 and HEVC headers that describe the stream), or libvpx for
+> VP9 on the CPU. Decoding happens in the user's browser or operating system. Whether a
+> deployment needs a patent license depends on its use and jurisdiction. This is not legal
+> advice.
 
-The client's microphone comes back on the bidirectional audio track: the server decodes it and
+## Audio
+
+### Playback
+
+Guest audio is encoded once for all viewers:
+
+| Parameter | Value |
+|---|---|
+| Codec | Opus, with libopus, on a dedicated thread |
+| Bitrate | 128 kbit/s |
+| Frames | 10 ms |
+| Format | 48 kHz stereo (rubato resamples other rates) |
+| Buffer | 20 ms, to absorb QEMU's jitter |
+
+The encoder emits a frame every 10 ms and fills gaps with silence. A WebRTC sender needs audio
+flowing before it can make its offer. Frames are timestamped by sample count rather than on
+arrival, and these timestamps become the RTP timestamps the receiver uses to place the samples.
+
+Audio shares the screens' media stream (msid), so the client keeps it in sync with the video, as
+video calls in the guest require.
+
+Browsers only play audio after a user interaction. The page starts muted and unmutes on the first
+click or key press.
+
+### Microphone
+
+The client's microphone comes back on the bidirectional audio track. The server decodes it and
 feeds the guest's microphone through QEMU (`AudioInListener`). QEMU reads the samples from its
-main loop and waits for them, so the server keeps them ready in the guest's format, buffering
-at most 100 ms to bound the delay. One viewer speaks at a time: the one sending audio, until it
-has been silent for one second.
+main loop and waits for them, so the server keeps them ready in the guest's format. It buffers at
+most 100 ms to bound the delay. One viewer speaks at a time: the one sending audio, until it has
+been silent for one second.
 
-As for cameras, the client only opens its microphone while the guest records: QEMU reports when
-a guest application opens or closes it (`SetEnabled`), and the server notifies the user's client
-(`Microphone` on the control channel), waiting two seconds before reporting a stop, since
-applications often close and reopen the microphone within moments. The audio track stays
-negotiated throughout. In the browser page, a button grants microphone access (browsers require
-a click and a permission); the microphone then only opens while the guest records.
+The client opens its microphone only while the guest records:
+
+1. QEMU reports when a guest application opens or closes the microphone (`SetEnabled`).
+2. The server tells the user's client (`Microphone` on the `control` channel). It waits two
+   seconds before reporting a stop, since applications often close and reopen the microphone
+   within moments.
+3. The audio track stays negotiated throughout.
+
+In the browser page, a button grants microphone access (browsers require a click and a
+permission).
+
+## Display and monitors
+
+### Resolution
+
+The guest resolution follows the user's window:
+
+1. Once the window size has been stable for 300 ms, the server requests it from the guest
+   (`SetUIInfo`), rounded to even values between 200 and 8192 pixels.
+2. A request sent while the guest boots is lost, because its display driver restores the mode
+   Windows remembered. If the guest still shows another size 3 s later, the server requests it
+   again, up to three times.
+
+The guest keeps the resolution after the user leaves. Each guest screen gets the physical size
+of 96 dpi at its resolution, whatever the user's monitor. Windows then stays at 100 % scale, and
+only the client scales.
+
+### Several monitors
+
+The native client supports several monitors. It sends its monitor layout with each monitor's
+position. The guest gets one screen per monitor, in order, at its size and position (`SetUIInfo`
+with offsets), and its other screens are disabled. The guest desktop mirrors the client's layout,
+and the pointer moves between screens as on the client.
+
+Each guest screen (one graphic console per head, up to four) has its own encoder and video track.
+All tracks share the same payload type and are told apart by their mid. The offer lists the
+screens first, in order.
+
+The bitrate is shared between the screens the guest enables and the client displays:
+
+- a screen without guest updates for 2 s keeps 500 kbit/s;
+- active screens share the rest in proportion to their area;
+- when no screen is active, all screens share it by area.
+
+A screen outside the client's layout is not encoded, even if the guest keeps it enabled (Windows'
+viogpu driver ignores disabled screens). It resumes with a keyframe when the client displays it
+again.
+
+### Pointer
+
+The pointer goes through the guest agent (`Mouse1`), which places it on the head the client
+names. Without an agent, the QEMU tablet knows a single surface and serves the first screen only.
+
+The cursor is not part of the video: virtio-gpu renders it on its own plane. The server sends its
+shape, with its screen, to the client, which draws it as its own cursor on that screen only. The
+cursor therefore moves without the video's latency.
+
+The browser page displays the first screen. In browsers with the Window Management API (Chrome,
+Edge), it can show each screen in its own window on its own monitor.
+
+## Control, shadowing and power
+
+### One controlling client
+
+One client controls the session at a time, as with RDP. Its keyboard and pointer, clipboard,
+microphone, drives and printers are connected to the guest, and the guest resolution follows its
+window. A new client takes over the session, and the previous one is ended with a reason.
+
+### When the user leaves
+
+When the user leaves, the server tells the guest agent (`Agent1.Reset`). The agent releases what
+the client brought (clipboard, drives, printers, cameras) and locks the guest's session if a user
+is logged on. Whether and how to lock is the agent's decision, not the server's. Without an
+agent, nothing happens.
+
+| Event | The guest is told |
+|---|---|
+| The client sends `Leave` | at once |
+| The server stops | at once |
+| The connection is lost | after a minute, unless a client took the session meanwhile |
+| Another client takes over | no |
+| The VM stops | no |
+
+Telling the guest and a client taking the session run one at a time. A `Reset` therefore never
+releases what a client that just took the session brought.
+
+The server cannot tell one person from another. Someone who takes the session within the minute
+after a lost connection finds it as the last user left it, as after a takeover.
+
+### Shadowing with consent
+
+Someone else may watch the session (a shadow client, `shadow` in its hello), and control it
+alongside the user. This needs:
+
+- the right to shadow: an account's `shadow = true`, or the broker's `Connect.may_shadow`;
+- the consent of the user signed in to the guest, given on their own desktop.
+
+The server asks through the guest agent (`fr.ameleo.Agent.Consent1`) and never decides for the
+user. Nothing the console's client says stands for that user: the person connected may not be the
+one signed in, and the page is the most exposed part.
+
+```mermaid
+sequenceDiagram
+    participant Sh as Shadow client
+    participant S as Server
+    participant A as Guest agent
+    actor U as User in the guest
+    Sh->>S: Hello with shadow
+    S->>A: Ask for consent
+    S->>Sh: Waiting
+    A->>U: Request (defaults to no, expires after 30 s)
+    alt User agrees
+        U->>A: Yes
+        A->>S: Granted
+        S->>Sh: Video and audio
+        opt Control
+            Sh->>S: ControlRequest
+            S->>A: Ask for control
+            A->>U: Request
+            U->>A: Answer
+            A->>S: Answer
+            S->>Sh: Control (granted or refused)
+        end
+    else User refuses, nobody signed in, session locked, or no agent
+        S->>Sh: Error, refused
+    end
+```
+
+Nothing of the guest reaches the shadow client before the user agrees. With control granted, its
+keyboard and pointer act in the guest alongside the user's. It never gets the clipboard, drives,
+printers or cameras.
+
+While consent lasts, the agent shows who watches or controls, with a way to stop. Consent ends
+when the user stops it, the session locks, or the signed-in user changes. The server then ends
+the shadow session (`Ended` with `CONSENT_STOPPED`) or takes control back.
+
+Shadow clients are unlimited in number and independent of the user's session: a takeover or the
+user leaving does not end them.
+
+### Power
+
+A user may reset a VM whose guest no longer answers, from the toolbar's power menu. This needs an
+account's `power = true`, or the broker's `Connect.power`. Shadow clients and servers without
+accounts never get it.
+
+The console offers no gentler action. A guest that answers restarts or shuts down from its own
+menu. A gentler action would also depend on the guest following a request: the ACPI power button
+(which Windows' power settings may ignore) or the QEMU guest agent.
+
+The server asks the VM's manager:
+
+- libvirt, when libvirt-dbus knows the domain;
+- otherwise QEMU's QMP socket (`system_reset`), when the server attaches through it.
+
+A VM on a D-Bus bus that libvirt does not manage cannot be reset.
+
+The offer lists the actions the user may ask for (`power_actions`). The client asks for one
+(`Power`). The server accepts it only if listed, and answers once the manager acted or failed
+(`PowerDone`). The reason for a failure goes only to the server's log, as it may name the host's
+paths.
 
 ## Devices over data channels
 
 WebRTC carries video and audio natively, including the browser's camera and microphone
 (`getUserMedia`). Everything else goes on reliable, ordered data channels, one per function.
-Most carry a project format modeled on the matching Remote Desktop Protocol channel, whose
-semantics are specified and proven in production; only RDP channels without a patent listed in
-Microsoft's Open Specifications patent map serve as models. Smart cards and USB devices are
-emulated by QEMU instead, with their own protocols.
+
+Most channels carry a project format modeled on the matching Remote Desktop Protocol channel,
+whose semantics are specified and proven in production. Only RDP channels without a patent listed
+in Microsoft's Open Specifications patent map serve as models. For that reason, touch input does
+not use MS-RDPEI, which has a listed patent.
 
 | Function | Format | Data channel | Browser | Native client |
 |---|---|---|---|---|
-| Clipboard | project format, modeled on MS-RDPECLIP | `clipboard` | text, images (HTTPS) | full, files included |
+| Keyboard, mouse | project format, modeled on RDP | `input` | yes | yes |
+| Cursor shape | project format | `pointer` | yes | yes |
+| Monitor layout, resize | project format, modeled on MS-RDPEDISP | `control` | one monitor | several |
+| Clipboard | project format, modeled on MS-RDPECLIP | `clipboard` | text, images | full, files included |
 | Drives | project format, modeled on MS-RDPEFS | `drive` | no | full |
 | Printers | project format, modeled on MS-RDPEPC and MS-RDPEXPS | `printer` | no | full |
 | Cameras | project format, modeled on MS-RDPECAM; video on WebRTC tracks | `camera` | yes | full |
-| Monitor layout, resize | project format, modeled on MS-RDPEDISP | `control` | one monitor | several |
 | Smart cards | VSCard, to QEMU's `usb-ccid` | — | no | planned |
 | USB | usbredir, to QEMU's `usb-redir` | — | no | not planned |
-| Keyboard, mouse | project format, modeled on RDP | `input` | yes | yes |
-| Cursor shape | project format | `pointer` | yes | yes |
 
-Keyboard and mouse input follows RDP: keys are sent as scancodes, by position, and the guest
-applies its own layout; lock key state is synchronized when the client gains focus; all pressed
-keys are released when it loses focus, and by the server when a viewer disconnects; wheel
-movement is counted in 1/120 of a notch. The cursor is not part of the video (virtio-gpu renders
-it on its own plane): its shape is sent to the client, which uses it as its own cursor,
-independently of video latency.
+Clipboard, drives, printers and cameras need the optional guest agent, which provides what QEMU
+alone cannot: these devices as native Windows devices. It speaks D-Bus over a QEMU character
+device, and its contract is defined in
+[ameleo-display-protocol](https://github.com/ameleo/ameleo-display-protocol).
 
-Touch input does not use MS-RDPEI, which has a listed patent.
+### Keyboard and mouse
 
-The clipboard follows RDP's model: whoever copied last owns the clipboard and announces the
-formats it holds, and the data are only transferred on paste. In the guest, the guest agent owns
-the guest's clipboard. A browser page cannot monitor the local clipboard: it reads it when it gains
-focus and offers it to the guest if it changed. Browsers only expose the clipboard to pages
-served over HTTPS, which the server always uses.
+Input follows RDP:
 
-Drive redirection follows RDP: a client announces its drives, the guest agent mounts each one on
-a drive letter (with Dokany), and every file operation of a guest application is forwarded to
-the client as it happens, with Windows' own parameters and the client's NTSTATUS in return;
-none of the client's files are cached in the guest. The server rejects paths containing `..`
+- Keys are sent as scancodes, by position, and the guest applies its own layout.
+- Lock key state is synchronized when the client gains focus.
+- All pressed keys are released when the client loses focus, and by the server when a viewer
+  disconnects.
+- Wheel movement is counted in 1/120 of a notch.
+
+### Clipboard
+
+The clipboard follows RDP's model. Whoever copied last owns the clipboard and announces the
+formats it holds. The data move only on paste. In the guest, the guest agent owns the clipboard.
+
+A browser page cannot watch the local clipboard. It reads it when it gains focus, and offers it
+to the guest if it changed. Browsers only expose the clipboard to pages served over HTTPS, which
+the server always uses.
+
+### Drives
+
+Drive redirection follows RDP:
+
+1. The client announces its drives.
+2. The guest agent mounts each one on a drive letter, with Dokany.
+3. Every file operation of a guest application is forwarded to the client as it happens, with
+   Windows' own parameters. The client answers with an NTSTATUS.
+
+None of the client's files are cached in the guest. The server rejects paths containing `..`
 before forwarding them, and removes a viewer's drives when it disconnects. A read or write
-carries up to 1 MiB, fragmented across data channel messages.
+carries up to 1 MiB, split across data channel messages.
 
-Printer redirection follows RDP's Easy Print: a client announces its printers with their
-driver's PrintCapabilities and default PrintTicket (Print Schema XML, as returned by Windows'
-PrintTicket API), and the guest agent creates a matching virtual printer in its Print Support
-App, on Windows' inbox driver. A guest print job is sent to the client as it is printed, as
-OpenXPS with its PrintTicket, for the client's own driver, with a 1 MiB window ahead of the
-client's acknowledgments; the guest is told whether the client could print it. The driver's
-settings dialog opens on the client, and the guest keeps the user's choices. Capabilities,
-tickets and job data are fragmented like drive reads.
+### Printers
 
-Camera redirection follows RDP: the user's client announces its cameras with their H.264
-formats and controls (numbered as in MS-RDPECAM), and the guest agent exposes each one in the
-guest. The video itself is sent as WebRTC media: the offer reserves four receive-only H.264
-tracks for the cameras, which the client sets to send in its answer. When a guest application
-opens a camera, the server tells the client which track and format to use, and relays the H.264
-as received, without transcoding. The client keeps the camera resolution from the first frame
-(WebRTC would otherwise lower it while its bandwidth estimate ramps up, which the guest decoder,
-configured for the announced format, rejects).
+Printer redirection follows RDP's Easy Print:
 
-Smart cards and USB devices will not go through the guest agent: QEMU emulates the device itself
-(a `usb-ccid` reader with a `ccid-card-passthru` card, or a `usb-redir` device), so the guest
-uses its own drivers, from the logon screen on. The server will relay the device protocol (VSCard,
-usbredir) between a data channel and a QEMU character device. A browser reaches neither (it has
-no access to PC/SC, and WebUSB blocks most device classes), so both need the native client.
-Generic USB redirection is not planned: the channels above cover what a desktop uses every day,
+1. The client announces its printers, with their driver's PrintCapabilities and default
+   PrintTicket (Print Schema XML, as Windows' PrintTicket API returns them).
+2. The guest agent creates a matching virtual printer in its Print Support App, on Windows' inbox
+   driver.
+3. A guest print job goes to the client as it prints, as OpenXPS with its PrintTicket, for the
+   client's own driver. Up to 1 MiB may be in flight ahead of the client's acknowledgments.
+4. The guest is told whether the client could print the job.
+
+The driver's settings dialog opens on the client, and the guest keeps the user's choices.
+Capabilities, tickets and job data are split like drive reads.
+
+### Cameras
+
+Camera redirection follows RDP:
+
+1. The client announces its cameras with their H.264 formats and controls (numbered as in
+   MS-RDPECAM).
+2. The guest agent exposes each one in the guest.
+3. When a guest application opens a camera, the server tells the client which track and format
+   to use.
+4. The client sends H.264 on a WebRTC track. The server relays it as received, without
+   transcoding.
+
+The offer reserves four receive-only H.264 tracks for cameras, which the client turns to send in
+its answer. The client keeps the camera resolution from the first frame. Otherwise WebRTC would
+lower it while its bandwidth estimate ramps up, and the guest decoder, set up for the announced
+format, would reject the stream.
+
+### Smart cards and USB
+
+Smart cards and USB devices will not go through the guest agent. QEMU emulates the device itself
+(a `usb-ccid` reader with a `ccid-card-passthru` card, or a `usb-redir` device), so the guest uses
+its own drivers, from the logon screen on. The server will relay the device protocol (VSCard,
+usbredir) between a data channel and a QEMU character device.
+
+Browsers reach neither: they have no access to PC/SC, and WebUSB blocks most device classes. Both
+therefore need the native client.
+
+Generic USB redirection is not planned. The channels above cover what a desktop uses every day,
 and redirecting each USB transfer across the network suffers from its latency.
-
-In the guest, the optional guest agent (D-Bus over a QEMU character device, its contract defined
-in [ameleo-display-protocol](https://github.com/ameleo/ameleo-display-protocol)) provides what
-QEMU alone cannot: clipboard, printer, drive and camera redirection as native Windows devices.
-
-## Milestones
-
-Each milestone is validated on real hardware before the next one starts.
-
-1. **Attach:** QMP and D-Bus connection to a running VM, scanouts received, resolution changes
-   followed.
-2. **Encode:** VA-API AV1, VP9 (4:4:4 and 4:2:0) and HEVC; streams checked with a reference
-   decoder, frame rate measured.
-3. **Browser:** signaling and WebRTC video in Chrome and Firefox.
-4. **Input:** keyboard and mouse over the `input` data channel.
-5. **Audio:** Opus playback, then the microphone.
-6. **Network and display:** congestion control, pause and resume, multi-monitor, resize,
-   clipboard.
-7. **Devices:** drives, then the guest agent.
-8. **Deployment:** token authentication, packages, Proxmox VE integration.
