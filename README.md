@@ -64,6 +64,8 @@ especially welcome. To give feedback or contribute, see [CONTRIBUTING.md](CONTRI
 - **Audio** (Opus), and the microphone while a guest application records.
 - **Pause:** a hidden client window receives no video and costs no encoding. Audio continues.
 - **HTTPS only.** Browsers also require HTTPS for clipboard, microphone and camera access.
+- **Metrics** for Prometheus, in the OpenMetrics text format: sessions, media paths, encoding,
+  network (`[metrics] listen`, off by default).
 
 ### With the guest agent
 
@@ -232,6 +234,10 @@ Its HTTPS page and signaling answer before authentication. Put it behind a VPN, 
 proxy that only lets known users through. Behind a connection broker (`[broker]`), the host opens
 no inbound port at all.
 
+**Metrics.** `/metrics` (`[metrics] listen`) is plain HTTP without authentication. It shows
+which VMs are in use and how sessions reach them. Keep it on the loopback, or on an
+administration network that only the monitoring system reaches. It is off by default.
+
 **Protections in place:**
 
 - systemd sandboxing in the packaged service: no new privileges, no capabilities, read-only
@@ -251,7 +257,7 @@ no inbound port at all.
 
 | Document | Contents |
 |---|---|
-| [docs/configuration.md](docs/configuration.md) | Command-line options, accounts, network, TURN relay, connection broker, codecs |
+| [docs/configuration.md](docs/configuration.md) | Command-line options, accounts, network, TURN relay, connection broker, metrics, codecs |
 | [docs/deployment.md](docs/deployment.md) | The RPM and systemd service, certificates, TPM sealing, certbot renewal |
 | [docs/guests.md](docs/guests.md) | Guests that suspend themselves, a GPU in the guest, hosts without GL |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | How the server works, with sequence diagrams |
