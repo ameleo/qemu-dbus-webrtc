@@ -115,7 +115,11 @@ pub async fn open(
                 (accounts.clone(), hello.user.clone(), hello.password.clone());
             // Argon2 takes its time and memory: off the async threads, a few at once.
             let granted = {
+                let waited = std::time::Instant::now();
                 let _turn = checks.acquire().await?;
+                crate::metrics::metrics()
+                    .auth_wait
+                    .observe(waited.elapsed().as_secs_f64());
                 tokio::task::spawn_blocking(move || {
                     accounts.check(&user, &password).map(|a| {
                         let rights = Rights {
@@ -130,6 +134,7 @@ pub async fn open(
             };
             let Some(grant) = granted else {
                 info!(id, user = hello.user, "wrong user or password");
+                crate::metrics::metrics().auth_failures.inc();
                 tokio::time::sleep(REFUSAL_DELAY).await;
                 refuse(&mut socket, "wrong user or password").await;
                 return Ok(());

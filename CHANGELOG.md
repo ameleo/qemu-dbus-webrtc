@@ -10,7 +10,9 @@ What each release brings. The packages are on the
 - **Metrics** in the OpenMetrics text format (Prometheus), at `/metrics` on `[metrics] listen`,
   off by default: VMs attached, sessions by role and media path, per-screen encoding (guest
   updates, frames, dropped frames, bytes, encoding time), bytes to and from the clients, NACKs,
-  PLIs, round-trip time and bandwidth estimate, the broker connection.
+  PLIs, round-trip time and bandwidth estimate, the broker connection, the guest agent. For
+  security: refused sign-ins, the wait for a password check, and datagrams no session claimed on
+  the shared UDP port. A VM's series disappear when the server detaches from it.
 - **The guest told when its user leaves** (`Agent1.Reset`): its agent lets go of what the client
   brought and locks the guest's session. At once on a disconnect or a closed page, a minute after
   a lost connection the client has not restored, not on a takeover. Clients say they leave with

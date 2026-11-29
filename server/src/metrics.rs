@@ -38,6 +38,12 @@ pub struct PathLabels {
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct VmLabels {
+    /// The VM's UUID.
+    pub vm: String,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 pub struct ScreenLabels {
     /// The VM's UUID.
     pub vm: String,
@@ -64,6 +70,10 @@ pub struct Metrics {
     pub round_trip: Histogram,
     pub bandwidth_estimate: Histogram,
     pub broker_connected: Gauge,
+    guest_agents: Family<VmLabels, Gauge>,
+    pub auth_failures: Counter,
+    pub auth_wait: Histogram,
+    pub unrouted: Counter,
 }
 
 /// The server's metrics.
@@ -103,6 +113,11 @@ impl Metrics {
             // 250 kbit/s to about 64 Mbit/s.
             bandwidth_estimate: Histogram::new(exponential_buckets(250_000.0, 2.0, 9)),
             broker_connected: Gauge::default(),
+            guest_agents: Family::default(),
+            auth_failures: Counter::default(),
+            // 1 ms to about 16 s.
+            auth_wait: Histogram::new(exponential_buckets(0.001, 2.0, 15)),
+            unrouted: Counter::default(),
         };
         let r = &mut registry;
         r.register(
@@ -191,6 +206,27 @@ impl Metrics {
             "1 while the host is connected to its broker",
             metrics.broker_connected.clone(),
         );
+        r.register(
+            "guest_agent_connected",
+            "1 while the VM's guest agent is connected, by VM",
+            metrics.guest_agents.clone(),
+        );
+        r.register(
+            "auth_failures",
+            "Sign-ins refused for a wrong user or password",
+            metrics.auth_failures.clone(),
+        );
+        r.register_with_unit(
+            "auth_wait",
+            "Time a sign-in waited for its turn to check a password (Argon2, a few at once)",
+            Unit::Seconds,
+            metrics.auth_wait.clone(),
+        );
+        r.register(
+            "unrouted_datagrams",
+            "Datagrams on the shared UDP port that no session claimed, dropped",
+            metrics.unrouted.clone(),
+        );
         // Every role and path from the start, at 0: a query or an alert on them finds a value
         // before the first session.
         for role in ["user", "shadow"] {
@@ -207,6 +243,22 @@ impl Metrics {
             registry,
             ..metrics
         }
+    }
+
+    /// Forget the series of the VM `uuid` and its `consoles` (see `forget_vm`).
+    fn forget(&self, uuid: &str, consoles: &[u32]) {
+        for &console in consoles {
+            let screen = ScreenLabels {
+                vm: uuid.into(),
+                console,
+            };
+            self.guest_updates.remove(&screen);
+            self.frames.remove(&screen);
+            self.dropped_frames.remove(&screen);
+            self.encoded_bytes.remove(&screen);
+            self.encode_time.remove(&screen);
+        }
+        self.guest_agents.remove(&VmLabels { vm: uuid.into() });
     }
 
     /// The metrics in the OpenMetrics text format.
@@ -238,6 +290,19 @@ impl Drop for Held {
 /// A VM attached, while this lasts.
 pub fn vm_attached() -> Held {
     Held::new(metrics().vms_attached.clone())
+}
+
+/// The VM `uuid`'s guest agent connected, while this lasts.
+pub fn guest_agent(uuid: &str) -> Held {
+    let labels = VmLabels { vm: uuid.into() };
+    Held::new(metrics().guest_agents.get_or_create(&labels).clone())
+}
+
+/// Forget the series of the VM `uuid` and its `consoles`, once the server detached from it: a
+/// VM no longer used is not named to whoever reads the metrics, and a host whose VMs come and
+/// go does not keep their series for ever. Its counters start again at 0 if it comes back.
+pub fn forget_vm(uuid: &str, consoles: &[u32]) {
+    metrics().forget(uuid, consoles);
 }
 
 /// The host connected to its broker, while this lasts.
@@ -312,6 +377,25 @@ mod tests {
             assert!(text.contains(line), "{line} not in:\n{text}");
         }
         assert!(text.ends_with("# EOF\n"), "{text}");
+    }
+
+    /// A VM detached: its series go, the other VMs' stay.
+    #[test]
+    fn a_vm_forgotten() {
+        let metrics = Metrics::new();
+        let screen = |vm: &str| ScreenLabels {
+            vm: vm.into(),
+            console: 0,
+        };
+        metrics.frames.get_or_create(&screen("gone")).inc();
+        metrics.frames.get_or_create(&screen("kept")).inc();
+        let _ = metrics
+            .guest_agents
+            .get_or_create(&VmLabels { vm: "gone".into() });
+        metrics.forget("gone", &[0, 1]);
+        let text = metrics.encode();
+        assert!(!text.contains("vm=\"gone\""), "{text}");
+        assert!(text.contains("vm=\"kept\""), "{text}");
     }
 
     #[test]
