@@ -168,8 +168,9 @@ where libvirt places the video device by default. With libvirt, the video device
 ```
 
 Tried with a Fedora guest (GNOME, virtio-vga-gl) and QEMU 11.1: suspended, woken, its screen
-back. A Windows guest's driver (viogpudo) initializes the device anew when it wakes, and should
-not need it: not tried yet.
+back. A Windows guest's driver (viogpudo) initializes the device anew when it wakes, and does
+not need it: tried with Windows 11, its virtio-vga on the root bus, suspended and woken, its
+screen back.
 
 ## Usage
 
