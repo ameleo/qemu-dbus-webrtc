@@ -127,7 +127,7 @@ impl Metrics {
         );
         r.register(
             "guest_updates",
-            "Display updates from the guest, by screen",
+            "Update events from QEMU's D-Bus display, by screen",
             metrics.guest_updates.clone(),
         );
         r.register(
