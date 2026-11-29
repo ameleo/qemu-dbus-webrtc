@@ -96,9 +96,9 @@ key = "/etc/qemu-dbus-webrtc/tls/key.pem"
 # Video encoding, for all VMs.
 # av1, vp9 or hevc (`qemu-dbus-webrtc --codecs` lists what the GPUs encode). Default: av1, or
 # vp9 when encoding on the CPU.
-codec = "hevc"
+codec = "av1"
 # Chroma subsampling: 420 or 444 (VP9 and HEVC only). Default: 420.
-chroma = "444"
+chroma = "420"
 # Software encoding on the CPU (VP9). Default: false, or true when the host has no hardware
 # encoder.
 software = false

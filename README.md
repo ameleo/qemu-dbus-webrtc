@@ -109,7 +109,7 @@ The client protocol is defined in Protocol Buffers
 |---|---|---|
 | Host GPU encoding | Intel Arc A380 (VA-API) | Intel integrated GPUs, AMD GPUs |
 | CPU encoding | VP9 with libvpx | |
-| VM manager | libvirt (through libvirt-dbus) | Proxmox VE, plain QEMU |
+| VM manager | libvirt (through libvirt-dbus), plain QEMU (static list) | Proxmox VE |
 | QEMU | 11.1 | Older versions |
 | Host OS | Enterprise Linux 10 | Other distributions |
 | Guest | Windows 11, Fedora 44 (GNOME, KDE Plasma) | Other guests |

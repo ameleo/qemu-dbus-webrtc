@@ -621,7 +621,7 @@ mod tests {
     fn a_file_with_every_setting() {
         let file: File = toml::from_str(include_str!("../../config.example.toml")).unwrap();
         assert_eq!(file.listen.address, Some("0.0.0.0:8090".parse().unwrap()));
-        assert_eq!(file.video.codec.as_deref(), Some("hevc"));
+        assert_eq!(file.video.codec.as_deref(), Some("av1"));
         assert_eq!(file.bitrate.max, Some(30_000));
         assert_eq!(file.libvirt.enabled, Some(true));
         assert_eq!(file.vm.len(), 1);
