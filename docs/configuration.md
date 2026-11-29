@@ -1,0 +1,118 @@
+# Configuration
+
+Settings live in a TOML file, one per host (`--config <file>`). See
+[config.example.toml](../config.example.toml) for every setting.
+
+## Command-line options
+
+Command-line options override the file.
+
+| Option | Effect |
+|---|---|
+| `--codec av1\|vp9\|hevc` | Video codec |
+| `--chroma 420\|444` | Chroma subsampling (VP9 and HEVC) |
+| `--software` | Encode on the CPU (VP9) |
+| `--bitrate <kbit/s>` | Maximum bitrate |
+| `--listen <address:port>` | Listening address |
+| `--tls <cert.pem> <key.pem>` | Certificate and key, unless set in the file |
+| `--record <path prefix>` | Record each screen's stream to a file |
+| `--domain <name>`, `--dbus <address>`, `--qmp <socket>` | A static VM |
+| `--codecs` | List the codecs each GPU, and the CPU, can encode |
+| `hash-password` | Hash a password for the configuration |
+
+## Accounts
+
+Clients authenticate with an account before the server starts or attaches to a VM. Each
+`[[account]]` has:
+
+- a `user`;
+- a `password`, stored as an Argon2id hash;
+- the `vms` it may open, by UUID or name, or `"*"` for all;
+- optionally `power = true` (may reset the VM) and `shadow = true` (may shadow, with consent).
+
+`[auth] user` and `password` define one more account, for all VMs. A VM that no account names is
+open to none. When a client asks for a VM its account does not name, the server answers as if the
+host did not run that VM.
+
+Accounts protect access to the server. The guest still requires its own logon. For many users or
+hosts, use a [connection broker](#connection-broker).
+
+## Network
+
+Most of the time, no port needs forwarding beyond HTTPS. Each session asks a STUN server for its
+public address, the client does the same, and both sides open the way through their routers.
+
+| Situation | Setting |
+|---|---|
+| Default | STUN with Google's server (`stun` in `[listen]`) |
+| No third-party STUN | `stun = ""`: the server and its clients reveal their addresses to nobody |
+| STUN is not enough | Forward one UDP port, keeping its number, and set `udp_port = 3478` and `public_address` (the router's public address or a name for it) in `[listen]`. All sessions share that port. 3478 is often open in office firewalls. |
+| One port per session | `udp_ports = "40000-40099"` instead of `udp_port` |
+| Only TCP or TLS to port 443 gets out | A TURN relay (below) |
+
+## TURN relay
+
+For networks where no direct path works, clients can relay the media through a TURN server
+(`[[turn]]`). The server runs no relay itself: use coturn or a TURN service.
+
+- One relay serves all hosts.
+- The media stay encrypted end to end, so the relay cannot read them. But all the media go
+  through it: place it near the hosts, with enough bandwidth for the sessions it relays.
+- Clients use it only when no direct path works. Add `?relay` to the page's address to force it,
+  for testing.
+
+With a secret shared with the relay (coturn's `use-auth-secret`), each session gets its own
+credentials, valid for a day. The secret stays on the hosts.
+
+```toml
+[[turn]]
+urls = ["turns:turn.example.com:443?transport=tcp", "turn:turn.example.com:3478"]
+secret = "the static-auth-secret of coturn"
+```
+
+Credentials let a client relay to any address the relay allows, for a day. Restrict the relay to
+the hosts, or a signed-in user could reach the rest of the network through it. With coturn:
+
+```
+use-auth-secret
+static-auth-secret=<the same secret>
+realm=vdi.example.com
+# Relay only to the hosts (here 192.168.1.0/24), nowhere else.
+denied-peer-ip=0.0.0.0-255.255.255.255
+denied-peer-ip=::-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+allowed-peer-ip=192.168.1.0-192.168.1.255
+no-multicast-peers
+no-cli
+```
+
+The hosts can then stay on a private network for the media. Only the relay, and the page and
+signaling (through a reverse proxy), need to be reachable from the internet. With `stun = ""` on
+the hosts, outside clients always go through the relay.
+
+## Connection broker
+
+With `[broker]`, the host connects to a connection broker over gRPC in mutual TLS and keeps the
+connection open. It announces its VMs and serves the sessions the broker relays to it. The broker
+signs users in and checks their access.
+
+The host then needs no inbound port. Without accounts or a certificate of its own, it serves no
+page itself. See [ARCHITECTURE.md](../ARCHITECTURE.md#connection-broker).
+
+## When the server attaches
+
+The server attaches to a VM when its first client connects. It detaches 5 s after the last client
+leaves, or about a minute after a lost connection, so that the client can reconnect. See
+[ARCHITECTURE.md](../ARCHITECTURE.md#attaching-and-detaching).
+
+## Video codecs
+
+| Codec | Option | Chroma | Royalties | Best for | Decoders |
+|---|---|---|---|---|---|
+| AV1 | default | 4:2:0 | royalty-free | Low bitrates: about 20 % fewer bits than VP9 4:4:4 at equal quality | Chrome, Firefox |
+| VP9 | `--codec vp9 --chroma 444` | 4:4:4 | royalty-free | Sharp colored text and thin lines, given enough bandwidth | Chrome (software decoding), the native client; not Firefox |
+| VP9 | `--codec vp9` | 4:2:0 | royalty-free | Fallback | All current browsers |
+| HEVC | `--codec hevc` | 4:2:0 or 4:4:4 | patent pools; disabled by default | Licensed deployments | Clients with an HEVC decoder (not yet tested in browsers) |
+
+4:2:0 subsampling halves the chroma resolution. Black-on-white text stays sharp, but colored text
+and thin colored lines blur. In HEVC 4:4:4, the Arc A380 corrupts the colors of the top 8 rows.
+See [ARCHITECTURE.md](../ARCHITECTURE.md#codecs) for measurements and the patent situation.
