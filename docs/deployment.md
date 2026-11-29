@@ -96,3 +96,19 @@ the hook by hand:
 ```
 RENEWED_LINEAGE=/etc/letsencrypt/live/vdi.example.com /etc/letsencrypt/renewal-hooks/deploy/qemu-dbus-webrtc
 ```
+
+## Logs
+
+The service logs to the journal, which hands each line on to syslog (rsyslog on Enterprise
+Linux, in `/var/log/messages`). Each line carries its syslog priority: `err` for an error,
+`warning` for a warning, `info` for information, and `debug` for debugging and tracing. A line keeps its context in its text (`vm=`,
+`user=`, `peer=`...), so that a remote syslog server or a SIEM that receives only the message
+still has it.
+
+```
+journalctl -u qemu-dbus-webrtc -p warning     # warnings and errors only
+journalctl -u qemu-dbus-webrtc -g 'wrong user' # refused sign-ins
+```
+
+`RUST_LOG` sets the level (`info` by default), for example `RUST_LOG=debug` in a drop-in's
+`Environment=`. Run by hand in a terminal, the server prints the usual colored lines instead.

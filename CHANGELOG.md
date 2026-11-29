@@ -38,6 +38,10 @@ What each release brings. The packages are on the
 
 ### Changed
 
+- **Logs under systemd carry their syslog priority** (`<4>` for a warning, read by journald), so
+  that the journal and syslog tell warnings and errors from the rest, and have no colors or time
+  of their own. Each line keeps its fields in its text, for a syslog server that receives only
+  the message.
 - A VM whose last client ended its session without a `Leave` (a lost connection, or a client
   that does not send it yet) stays attached a minute, for the client to come back, rather than
   five seconds.
