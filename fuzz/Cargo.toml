@@ -1,0 +1,24 @@
+[package]
+name = "qemu-dbus-webrtc-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MPL-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+# stun.rs's `reflexive` draws its transaction ids with ring.
+ring = "0.17"
+
+# Not a member of the server's workspace: cargo-fuzz builds it on its own, with nightly.
+[workspace]
+
+[[bin]]
+name = "stun"
+path = "fuzz_targets/stun.rs"
+test = false
+doc = false
+bench = false
