@@ -21,6 +21,10 @@ What each release brings. The packages are on the
   ameleo-display-protocol 0.3); it may ask for control too, asked again. New messages: `Waiting`,
   `ControlRequest`, `Control`, `Ended CONSENT_STOPPED`.
 
+- **A guest's screen woken when its user connects:** a guest that turned its screen off while
+  idle (a locked session, after a minute or so) sends no frame, and the client, waiting for one,
+  had nothing to click on. When a user's session starts on a dark screen, the server presses
+  Shift for it, which types nothing.
 - **The media's path told to the broker:** a host behind a broker says which way each
   session's media go, once its ICE agent chose the pair and whenever it changes: the client's
   own address, its NAT's (STUN, or found by the checks), or a TURN relay's (broker.proto's

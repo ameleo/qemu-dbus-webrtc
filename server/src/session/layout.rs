@@ -100,6 +100,15 @@ impl Layout {
         self.wanted.subscribe()
     }
 
+    /// Whether the guest shows nothing on its first screen: off, as a guest turns it off when
+    /// idle (DPMS), or not yet on.
+    pub fn dark(&self) -> bool {
+        self.shown
+            .borrow()
+            .first()
+            .is_none_or(|&size| size == (0, 0))
+    }
+
     /// Guest screen `screen` shows at this size now.
     pub fn shown(&self, screen: usize, width: u32, height: u32) {
         self.shown.send_modify(|shown| {
@@ -204,6 +213,23 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Dark while the first screen shows nothing: before it is on, and once the guest turns
+    /// it off; the other screens do not count.
+    #[test]
+    fn dark_screens() {
+        let layout = Layout {
+            wanted: watch::channel(None).0,
+            shown: watch::channel(vec![(0, 0), (0, 0)]).0,
+        };
+        assert!(layout.dark());
+        layout.shown(0, 1718, 1304);
+        assert!(!layout.dark());
+        layout.shown(1, 0, 0);
+        assert!(!layout.dark());
+        layout.shown(0, 0, 0);
+        assert!(layout.dark());
+    }
 
     /// Whatever the monitor's physical size, the guest's screens are at 96 dpi, as QEMU computes
     /// it from the size given.

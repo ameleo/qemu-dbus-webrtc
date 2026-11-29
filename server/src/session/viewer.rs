@@ -163,6 +163,16 @@ pub(crate) async fn viewer(
         false => Some(shared.user.take_over().await),
     };
     info!(shadow, "viewer session");
+    // A guest that turned its screen off while idle (a locked session, after a minute or so)
+    // sends no frame: the client would wait for one, with nothing to click on. A key wakes it,
+    // as any input does; Shift, which types nothing. For the user's session only: a watcher
+    // acts on nothing of the guest's.
+    if !shadow && shared.layout.dark() {
+        info!("the guest's screen is off: a Shift to wake it");
+        if let Err(e) = wake(&shared.input).await {
+            warn!(error = %e, "the guest not woken");
+        }
+    }
     let (clipboard, clip) = shared.clipboard.viewer();
     let (drives, drives_follow) = shared.drives.viewer();
     let (printers, printers_follow) = shared.printers.viewer();
@@ -780,6 +790,15 @@ async fn run(
             },
         }
     }
+}
+
+/// The left Shift key's scancode (set 1), pressed and released.
+const SHIFT: u32 = 0x2A;
+
+/// Wakes a guest whose screen is off: Shift, pressed and released.
+async fn wake(input: &qdw_qemu::input::Input) -> anyhow::Result<()> {
+    input.key(SHIFT, true).await?;
+    input.key(SHIFT, false).await
 }
 
 #[cfg(test)]
