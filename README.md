@@ -134,6 +134,45 @@ while the server streamed the virtio-gpu display as usual. Not taken further:
 Without GL on the host, the VM's virtio-gpu needs `gl` off, and `blob` off before QEMU 11.2
 (without GL, QEMU 11.1 hands over file descriptor 0 for a blob resource instead of its memory).
 
+### A guest that sleeps
+
+A guest may suspend itself (S3) when idle, to save the host's energy. By default, QEMU resets
+its virtio devices when the guest wakes, and the reset destroys the virtio-gpu's display
+resources. A Linux guest's driver expects to find them, and shows nothing more: QEMU says
+"Display output is not active", even for a text console
+([QEMU #2520](https://gitlab.com/qemu-project/qemu/-/work_items/2520)). QEMU keeps the device as
+it is when it advertises No_Soft_Reset (PCIe power management), its `x-pcie-pm-no-soft-reset`
+property; QEMU gives the device that register only behind a PCIe port, not on the root bus,
+where libvirt places the video device by default. The property needs QEMU 9.1 or later: older
+versions refuse to start the VM with it. With libvirt, the video device on a free
+`pcie-root-port`'s bus, and the property:
+
+```xml
+<domain type='kvm' xmlns:qemu='http://libvirt.org/schemas/domain/qemu/1.0'>
+  ...
+    <video>
+      <model type='virtio' heads='2' primary='yes'>
+        <acceleration accel3d='yes'/>
+      </model>
+      <alias name='ua-gpu'/>
+      <address type='pci' domain='0x0000' bus='0x07' slot='0x00' function='0x0'/>
+    </video>
+  ...
+  <qemu:override>
+    <qemu:device alias='ua-gpu'>
+      <qemu:frontend>
+        <qemu:property name='x-pcie-pm-no-soft-reset' type='bool' value='true'/>
+      </qemu:frontend>
+    </qemu:device>
+  </qemu:override>
+</domain>
+```
+
+Tried with a Fedora guest (GNOME, virtio-vga-gl) and QEMU 11.1: suspended, woken, its screen
+back. A Windows guest's driver (viogpudo) initializes the device anew when it wakes, and does
+not need it: tried with Windows 11, its virtio-vga on the root bus, suspended and woken, its
+screen back.
+
 ## Usage
 
 Runtime dependencies: libva with the GPU's VA driver (Intel `iHD` or Mesa for AMD), libvpx,
