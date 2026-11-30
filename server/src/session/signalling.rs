@@ -138,21 +138,26 @@ pub async fn open(
                     .auth_wait
                     .observe(waited.elapsed().as_secs_f64());
                 tokio::task::spawn_blocking(move || {
-                    accounts.check(&user, &password).map(|a| {
+                    let granted = accounts.check(&user, &password).map(|a| {
                         let rights = Rights {
                             power: a.power,
                             may_shadow: a.shadow,
                             who: a.user.clone(),
                         };
                         (a.grant.clone(), rights)
-                    })
+                    });
+                    // Recorded with the check, which goes to its end even if the session is
+                    // dropped meanwhile (the server stopping).
+                    audit::authenticated(&user, Some(peer), granted.is_some());
+                    if granted.is_none() {
+                        crate::metrics::metrics().auth_failures.inc();
+                    }
+                    granted
                 })
                 .await?
             };
-            audit::authenticated(&hello.user, Some(peer), granted.is_some());
             let Some(grant) = granted else {
                 info!(id, user = hello.user, "wrong user or password");
-                crate::metrics::metrics().auth_failures.inc();
                 tokio::time::sleep(REFUSAL_DELAY).await;
                 refuse(&mut socket, "wrong user or password").await;
                 return Ok(());

@@ -111,10 +111,6 @@ pub(crate) async fn viewer(
     } else {
         None
     };
-    // In the audit trail once it may see the guest, and out when this is dropped, however the
-    // session ends.
-    let _audited = audited.session(shadow);
-
     // The video in 10 bits if this viewer and all the others decode it.
     let deep = codecs.iter().any(|c| shared.codec.deep_by(c));
     let (depth_id, ten_bits) = shared.depths.join(deep);
@@ -172,6 +168,9 @@ pub(crate) async fn viewer(
     };
     info!(shadow, "viewer session");
     let _counted = crate::metrics::session(shadow);
+    // In the audit trail once the session started (for a shadow client, once the guest's user
+    // agreed), and out when this is dropped, however it ends.
+    let _audited = audited.session(shadow);
     let (clipboard, clip) = shared.clipboard.viewer();
     let (drives, drives_follow) = shared.drives.viewer();
     let (printers, printers_follow) = shared.printers.viewer();
