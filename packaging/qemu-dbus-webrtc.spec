@@ -4,7 +4,7 @@
 # the CI's container has the network. The tarball's top directory is %{name}-%{version}.
 
 Name:           qemu-dbus-webrtc
-Version:        0.3.0
+Version:        0.4.0
 Release:        1%{?dist}
 Summary:        WebRTC console for QEMU virtual machines
 License:        MPL-2.0
@@ -80,6 +80,15 @@ install -d -m 0700 %{buildroot}%{_sysconfdir}/qemu-dbus-webrtc/tls
 %dir %attr(0700,root,root) %{_sysconfdir}/qemu-dbus-webrtc/tls
 
 %changelog
+* Mon Nov 30 2026 Mickaël Bourneuf <mickael.bourneuf@ameleo.fr> - 0.4.0-1
+- One UDP port for every session ([listen] udp_port)
+- Metrics in the OpenMetrics format, off by default ([metrics] listen)
+- Sign-ins and sessions in the Linux audit trail; the service takes CAP_AUDIT_WRITE
+- Logs with their syslog priority under systemd
+- Shadowing with the guest's user's consent; resetting the VM from the page
+- The guest agent told when its user leaves; the media's path told to the broker
+- The server's own ACME client removed: give it the certificate as files
+
 * Wed Nov 18 2026 Mickaël Bourneuf <mickael.bourneuf@ameleo.fr> - 0.3.0-1
 - Serving through a connection broker, the host connecting out
 - The host's certificate from the broker's ACME server, its key in the TPM

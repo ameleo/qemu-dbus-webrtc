@@ -3,7 +3,10 @@
 What each release brings. The packages are on the
 [releases page](https://github.com/ameleo/qemu-dbus-webrtc/releases).
 
-## Unreleased
+## 0.4.0 — 2026-11-30
+
+One UDP port for every session, metrics, the audit trail, consent before shadowing, resetting
+a VM from the page; the server's own ACME client removed.
 
 ### Added
 
