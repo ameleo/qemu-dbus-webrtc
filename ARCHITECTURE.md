@@ -143,6 +143,44 @@ information:
 This protects access to the server only. The guest still requires its own logon, and the server
 never logs on to Windows. Client certificates and FIDO security keys are planned.
 
+### Audit trail
+
+The server records its users' sign-ins and sessions in the Linux audit trail, as sshd and login
+record theirs (`host/audit.rs`). The messages follow libaudit's account messages: their fields
+(`op`, `acct`, `exe`, `hostname`, `addr`, `terminal`, `res`) in its order and encoding. Every
+record but `USER_AUTH` adds `vm` (the VM's name) and `uuid` (its UUID) after the account, both
+defined by the audit field dictionary, `?` when unknown.
+
+| Message | `op` | When |
+|---|---|---|
+| `USER_AUTH` | `password` | A password checked, accepted or refused |
+| `USER_ACCT` (`res=failed`) | `vm` | A client refused a VM: one the host does not run, or its account does not name |
+| | `shadow` | A client refused watching a session without the right to |
+| | `consent` | A shadow client the guest's side did not let watch: no agent to ask, or its user said no, did not answer, or could not (nobody signed in, the session locked) |
+| `USER_LOGIN` | `login`, `shadow` | A session starts: for a shadow client, once the guest's user agreed |
+| `USER_LOGOUT` | `login`, `shadow` | The session ends, however it ends: a guard sends it when dropped |
+
+`USER_ACCT` comes after the sign-in when the server has accounts. A shadow client that leaves
+before the guest's user answers is not refused: nothing is recorded. `vm` is the name the client
+asked for, or QEMU's once the VM is attached (unless the VM has none: QEMU's default "QEMU
+<version>" is not taken); `uuid` is known once the server looked the VM up, or when the client
+asked for it by UUID.
+
+One thread holds the audit socket (netlink) and sends the events in order, each acknowledged by
+the kernel, so that no session waits for it: the kernel may hold a sender while its backlog is
+full, up to its `backlog_wait_time` (60 s by default). Its queue holds 1024 events; past that,
+events are dropped and counted, and the count is logged once there is room again. When the server
+stops, the sessions still running end with its runtime, and it waits up to two seconds for the
+queue to empty; a thread the kernel holds can still delay the process's exit. Each kind of
+failure is logged once: no `CAP_AUDIT_WRITE` (`EPERM`), or another user namespace than the
+host's (`ECONNREFUSED`, a container with its own). With audit off in the kernel, the kernel takes
+the events and drops them.
+
+Values are cut at 256 bytes: the account the client signed in with, which it chooses (libaudit
+keeps 32 bytes, too few for an identity provider's), or the identity the broker gives
+(`<issuer>|<subject>`); `?` without accounts. The address is the client's as the server sees it:
+none behind a broker, the reverse proxy's behind one.
+
 ### Attaching and detaching
 
 The server attaches to a VM when its first client connects, after checking the VM's UUID. It

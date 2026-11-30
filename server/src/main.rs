@@ -32,8 +32,19 @@ const DETACH_TIME: std::time::Duration = std::time::Duration::from_secs(4);
 /// within a few seconds, and the agent has five to answer.
 const DEPART_TIME: std::time::Duration = std::time::Duration::from_secs(15);
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let served = runtime.block_on(serve());
+    // The sessions still running end with the runtime, their last audit events queued: sent
+    // before the process goes.
+    drop(runtime);
+    host::audit::flush();
+    served
+}
+
+async fn serve() -> Result<()> {
     logs::init();
     if std::env::args().nth(1).as_deref() == Some("--codecs") {
         print!("{}", gpus::report(&gpus::gpus()));
@@ -47,6 +58,8 @@ async fn main() -> Result<()> {
         return enroll(&args[1..]).await;
     }
     let mut config = config::parse_args()?;
+    // The users' sign-ins and sessions, in the audit trail.
+    host::audit::init();
     info!(
         version = env!("CARGO_PKG_VERSION"),
         commit = env!("QDW_COMMIT"),

@@ -241,7 +241,8 @@ administration network that only the monitoring system reaches. It is off by def
 
 **Protections in place:**
 
-- systemd sandboxing in the packaged service: no new privileges, no capabilities, read-only
+- systemd sandboxing in the packaged service: no new privileges, no capability but writing to
+  the audit trail, read-only
   system, system call filter, restricted address families
   ([qemu-dbus-webrtc.service](packaging/qemu-dbus-webrtc.service));
 - accounts with Argon2id password hashes (RFC 9106 parameters), checked before the server looks
@@ -250,7 +251,9 @@ administration network that only the monitoring system reaches. It is off by def
   a VM the account may not open as for a VM that does not exist;
 - HTTPS only; the private key readable by root only, handed to the service by systemd, and
   optionally sealed to the TPM;
-- shadowing only with the consent of the user signed in to the guest.
+- shadowing only with the consent of the user signed in to the guest;
+- sign-ins, refusals and sessions in the Linux audit trail (auditd), as sshd records its own
+  ([docs/deployment.md](docs/deployment.md#audit-trail)).
 
 **Reporting a vulnerability:** see [SECURITY.md](SECURITY.md). Please do not open a public issue.
 

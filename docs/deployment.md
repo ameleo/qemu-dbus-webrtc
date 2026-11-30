@@ -112,3 +112,32 @@ journalctl -u qemu-dbus-webrtc -g 'wrong user' # refused sign-ins
 
 `RUST_LOG` sets the level (`info` by default), for example `RUST_LOG=debug` in a drop-in's
 `Environment=`. Run by hand in a terminal, the server prints the usual colored lines instead.
+
+## Audit trail
+
+The service records its users' sign-ins and sessions in the Linux audit trail, which auditd
+keeps, as sshd records its own. It takes the `CAP_AUDIT_WRITE` capability, which the packaged
+service grants, and nothing else, and the host's user namespace: the kernel refuses the events
+of a process in another (a container with its own). The service logs the first failure of each
+kind. The capability lets the service write any user record, as it lets sshd: the kernel still
+stamps each record with the process's real identity.
+
+| Message | When |
+|---|---|
+| `USER_AUTH` | A password checked: `res=success` or `res=failed` |
+| `USER_ACCT` | A client refused a VM (`op=vm`), watching its session without the right to (`op=shadow`), or without its guest user's consent (`op=consent`): `res=failed` |
+| `USER_LOGIN`, `USER_LOGOUT` | A session's start and end: `op=login` for its user, `op=shadow` for a client watching it |
+
+Each record but `USER_AUTH` names the VM: `vm` its name, `uuid` its UUID, `?` when the server
+does not know it.
+
+```
+ausearch -m USER_AUTH,USER_ACCT -sv no -i      # refused sign-ins and accesses
+ausearch -m USER_LOGIN,USER_LOGOUT -ts today -i # today's sessions
+```
+
+`addr` is the client's address as the service sees it: the reverse proxy's behind one, and none
+(`?`) behind a connection broker, which keeps the client's in its own records. Behind a broker,
+`acct` is the identity the broker gives. When auditd falls behind and the kernel's audit backlog
+is full, the kernel holds the service's audit thread (up to its `backlog_wait_time`), which can
+delay `systemctl stop`.

@@ -88,6 +88,7 @@ pub(crate) async fn viewer(
     codecs: Vec<String>,
     shadow: bool,
     rights: Rights,
+    audited: crate::host::audit::Client,
     server_stopping: watch::Receiver<bool>,
 ) -> (Result<Departure>, Option<u64>) {
     let stopping = server_stopping.clone();
@@ -98,7 +99,11 @@ pub(crate) async fn viewer(
     let watching = if shadow {
         match consented(&mut socket, &shared, &rights.who).await {
             Ok(granted) => Some(granted),
-            Err(message) => {
+            Err(NotWatching { message, refused }) => {
+                // Refused on the guest's side, not a client that left meanwhile.
+                if refused {
+                    audited.refused("consent");
+                }
                 refuse(&mut socket, &message).await;
                 return (Err(anyhow::anyhow!(message)), None);
             }
@@ -106,7 +111,6 @@ pub(crate) async fn viewer(
     } else {
         None
     };
-
     // The video in 10 bits if this viewer and all the others decode it.
     let deep = codecs.iter().any(|c| shared.codec.deep_by(c));
     let (depth_id, ten_bits) = shared.depths.join(deep);
@@ -164,6 +168,9 @@ pub(crate) async fn viewer(
     };
     info!(shadow, "viewer session");
     let _counted = crate::metrics::session(shadow);
+    // In the audit trail once the session started (for a shadow client, once the guest's user
+    // agreed), and out when this is dropped, however it ends.
+    let _audited = audited.session(shadow);
     let (clipboard, clip) = shared.clipboard.viewer();
     let (drives, drives_follow) = shared.drives.viewer();
     let (printers, printers_follow) = shared.printers.viewer();
@@ -298,15 +305,34 @@ impl Drop for AbortOnDrop {
     }
 }
 
+/// Why a shadow client does not watch: what it is told, and whether the guest's side refused it
+/// (rather than the client leaving, or failing to be told it waits).
+struct NotWatching {
+    message: String,
+    refused: bool,
+}
+
 /// Ask the user signed in to the guest whether `who` may watch, the client told it waits
-/// (`Waiting`). Gives up when the client goes meanwhile. The error is what the client is told.
-async fn consented(socket: &mut Socket, shared: &Shared, who: &str) -> Result<Granted, String> {
+/// (`Waiting`). Gives up when the client goes meanwhile.
+async fn consented(
+    socket: &mut Socket,
+    shared: &Shared,
+    who: &str,
+) -> Result<Granted, NotWatching> {
+    let gone = |message: String| NotWatching {
+        message,
+        refused: false,
+    };
+    let refused = |message: &str| NotWatching {
+        message: message.into(),
+        refused: true,
+    };
     send(socket, server_message::Message::Waiting(Waiting {}))
         .await
-        .map_err(|e| format!("{e:#}"))?;
+        .map_err(|e| gone(format!("{e:#}")))?;
     let asked = shared.consents.ask(Kind::View, who);
     // Only a close is expected meanwhile; anything else waits for the offer.
-    let gone = async {
+    let gone_away = async {
         loop {
             match receive(socket).await {
                 Ok(Some(_)) => {}
@@ -322,14 +348,14 @@ async fn consented(socket: &mut Socket, shared: &Shared, who: &str) -> Result<Gr
             }
             Err(Refused::NoAgent) => {
                 info!(who, "shadow client refused: no guest agent asks its user");
-                Err("the guest has no agent to ask its user: nobody may watch".into())
+                Err(refused("the guest has no agent to ask its user: nobody may watch"))
             }
             Err(Refused::No) => {
                 info!(who, "shadow client refused by the guest's user");
-                Err("the user of the guest did not agree".into())
+                Err(refused("the user of the guest did not agree"))
             }
         },
-        () = gone => Err("the client left before the guest's user answered".into()),
+        () = gone_away => Err(gone("the client left before the guest's user answered".into())),
     }
 }
 

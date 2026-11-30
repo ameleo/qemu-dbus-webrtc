@@ -7,6 +7,10 @@ What each release brings. The packages are on the
 
 ### Added
 
+- **The users' sign-ins and sessions in the Linux audit trail**, as sshd records its own:
+  `USER_AUTH` for each password checked, `USER_ACCT` for a VM, shadowing or the guest user's
+  consent refused, `USER_LOGIN` and `USER_LOGOUT` around each session. The packaged service takes
+  `CAP_AUDIT_WRITE` for it, and only that capability.
 - **Metrics** in the OpenMetrics text format (Prometheus), at `/metrics` on `[metrics] listen`,
   off by default: VMs attached, sessions by role and media path, per-screen encoding (guest
   updates, frames, dropped frames, bytes, encoding time), bytes to and from the clients, NACKs,
