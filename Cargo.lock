@@ -318,13 +318,13 @@ dependencies = [
  "cexpr",
  "clang-sys",
  "log",
- "prettyplease 0.3.0",
+ "prettyplease 0.2.37",
  "proc-macro2",
  "quote",
  "regex",
  "rustc-hash",
  "shlex",
- "syn 3.0.10",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -2252,13 +2252,13 @@ dependencies = [
 
 [[package]]
 name = "qdw-video"
-version = "0.1.0"
-source = "git+https://github.com/ameleo/qdw-video?tag=v0.1.0#5fd64a7d9041968d468ddfc4b6de24c979a1d5c5"
+version = "0.2.0"
+source = "git+https://github.com/ameleo/qdw-video?tag=v0.2.0#df182bdcf2a3a72a4556ce74b9edc4513483c031"
 
 [[package]]
 name = "qdw-video-software"
-version = "0.1.0"
-source = "git+https://github.com/ameleo/qdw-video?tag=v0.1.0#5fd64a7d9041968d468ddfc4b6de24c979a1d5c5"
+version = "0.2.0"
+source = "git+https://github.com/ameleo/qdw-video?tag=v0.2.0#df182bdcf2a3a72a4556ce74b9edc4513483c031"
 dependencies = [
  "bindgen",
  "pkg-config",
@@ -2267,8 +2267,8 @@ dependencies = [
 
 [[package]]
 name = "qdw-video-vaapi"
-version = "0.1.0"
-source = "git+https://github.com/ameleo/qdw-video?tag=v0.1.0#5fd64a7d9041968d468ddfc4b6de24c979a1d5c5"
+version = "0.2.0"
+source = "git+https://github.com/ameleo/qdw-video?tag=v0.2.0#df182bdcf2a3a72a4556ce74b9edc4513483c031"
 dependencies = [
  "bindgen",
  "pkg-config",
