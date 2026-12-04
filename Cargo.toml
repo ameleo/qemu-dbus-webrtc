@@ -24,7 +24,7 @@ anyhow = "1"
 # The D-Bus contract of the guest agent, shared with it.
 ameleo-display-protocol = { git = "https://github.com/ameleo/ameleo-display-protocol", tag = "v0.4.0" }
 axum = { version = "0.8", features = ["ws"] }
-# TLS with ring: no C toolchain beyond what ring itself needs.
+# TLS on the process's provider (aws-lc-rs, see rustls).
 axum-server = { version = "0.9", default-features = false, features = ["tls-rustls-no-provider"] }
 if-addrs = "0.15"
 base64 = "0.23"
@@ -35,17 +35,19 @@ prost-build = "0.14"
 protox = "0.10"
 pkg-config = "0.3"
 ring = "0.17"
-# The host's ACME client to its broker (device-attest-01): HTTP/2 with rustls and ring.
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"] }
+# The host's ACME client to its broker (device-attest-01): HTTP/2 with rustls on the process's
+# provider (aws-lc-rs), the WebPKI roots.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots-no-provider", "http2"] }
 # CBOR, for the WebAuthn attestation object of ACME device-attest-01.
 ciborium = "0.2"
 # The host's TLS to its broker: its certificate, its key in the TPM (tokio-rustls), the system's
 # roots (rustls-native-certs), hyper's I/O for tonic's connector.
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
 rustls-native-certs = "0.8"
 hyper-util = { version = "0.1", features = ["tokio"] }
 tower = { version = "0.5", features = ["util"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+# TLS with aws-lc-rs: the hybrid post-quantum key exchange (X25519MLKEM768) first, ring has none.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12", "logging"] }
 rpassword = "7"
 rustix = "1"
 subtle = "2"

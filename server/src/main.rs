@@ -13,6 +13,7 @@ mod logs;
 mod metrics;
 mod network;
 mod session;
+mod tls;
 mod tools;
 mod vms;
 

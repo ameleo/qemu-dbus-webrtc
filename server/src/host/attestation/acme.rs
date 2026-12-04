@@ -73,7 +73,7 @@ pub fn account_key(path: &Path) -> Result<EcdsaKeyPair> {
 impl Client {
     /// Reads the directory. `roots`, PEM, authenticate the broker instead of the system's.
     pub async fn new(directory: &str, roots: Option<&[u8]>, key: EcdsaKeyPair) -> Result<Client> {
-        let mut http = reqwest::Client::builder()
+        let mut http = crate::tls::http()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(TIMEOUT);
         if let Some(roots) = roots {

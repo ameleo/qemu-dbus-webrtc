@@ -57,7 +57,7 @@ impl Identity {
             None => {
                 let pkcs8 =
                     std::fs::read(self.state.join("host-key.pk8")).context("the host's key")?;
-                rustls::crypto::ring::sign::any_ecdsa_type(&PrivateKeyDer::Pkcs8(
+                rustls::crypto::aws_lc_rs::sign::any_ecdsa_type(&PrivateKeyDer::Pkcs8(
                     PrivatePkcs8KeyDer::from(pkcs8),
                 ))
                 .map_err(|e| anyhow!("the host's key: {e}"))?

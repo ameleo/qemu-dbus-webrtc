@@ -215,14 +215,12 @@ async fn client(
         }
     }
     let certified = identity.certified_key()?;
-    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()?
-    .with_root_certificates(roots)
-    .with_client_cert_resolver(Arc::new(crate::host::attestation::identity::Resolver(
-        certified,
-    )));
+    let mut config = rustls::ClientConfig::builder_with_provider(crate::tls::provider())
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_client_cert_resolver(Arc::new(crate::host::attestation::identity::Resolver(
+            certified,
+        )));
     config.alpn_protocols = vec![b"h2".to_vec()];
     let tls = tokio_rustls::TlsConnector::from(Arc::new(config));
     let connector = tower::service_fn(move |uri: tonic::codegen::http::Uri| {

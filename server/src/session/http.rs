@@ -65,8 +65,8 @@ pub async fn serve(
 
 /// The pages' TLS, from `tls`'s files: reloaded in place when they change (`reload`).
 pub async fn load_tls(tls: &Tls) -> Result<axum_server::tls_rustls::RustlsConfig> {
-    // One crypto provider for the process: ring.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // One crypto provider for the process (aws-lc-rs, post-quantum key exchange first).
+    crate::tls::provider();
     axum_server::tls_rustls::RustlsConfig::from_pem_file(&tls.certificate, &tls.key)
         .await
         .with_context(|| {
