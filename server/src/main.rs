@@ -77,6 +77,7 @@ async fn serve() -> Result<()> {
     }
     // Fail now, saying why, rather than at the first frame.
     gpus::check(&found, &vm.settings)?;
+    metrics::video(&vm.settings);
     // The one UDP port for every session, bound now: one already taken fails the start, not
     // the first session.
     if let Some(port) = vm.network.udp_port {

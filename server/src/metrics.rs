@@ -9,12 +9,13 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex, OnceLock};
 
 use anyhow::{Context, Result};
 use axum::http::header::CONTENT_TYPE;
 use axum::response::IntoResponse;
-use prometheus_client::encoding::EncodeLabelSet;
+use prometheus_client::encoding::{EncodeLabelSet, EncodeMetric, MetricEncoder};
+use prometheus_client::metrics::MetricType;
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::gauge::Gauge;
@@ -53,6 +54,39 @@ pub struct ScreenLabels {
     pub console: u32,
 }
 
+/// How the server encodes its video, for every VM: chosen at its start, from its configuration
+/// and the GPUs it found.
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct VideoLabels {
+    /// `av1`, `vp9` or `hevc`.
+    pub codec: &'static str,
+    /// `420` or `444`.
+    pub chroma: &'static str,
+    /// `va` (the GPU's, through VA-API) or `libvpx` (on the CPU).
+    pub encoder: &'static str,
+}
+
+/// The video settings, once known.
+static VIDEO: OnceLock<VideoLabels> = OnceLock::new();
+
+/// `qdw_video_info`: an info of the video settings, from when the server set them; no sample
+/// before (the registry is made before the configuration is read).
+#[derive(Debug)]
+struct VideoInfo;
+
+impl EncodeMetric for VideoInfo {
+    fn encode(&self, mut encoder: MetricEncoder) -> Result<(), std::fmt::Error> {
+        match VIDEO.get() {
+            Some(labels) => encoder.encode_info(labels),
+            None => Ok(()),
+        }
+    }
+
+    fn metric_type(&self) -> MetricType {
+        MetricType::Info
+    }
+}
+
 /// The attachment a VM's series are, and the screens whose series it is to forget with its own.
 struct Owner {
     attachment: u64,
@@ -80,6 +114,7 @@ pub struct Metrics {
     pub bandwidth_estimate: Histogram,
     pub broker_connected: Gauge,
     guest_agents: Family<VmLabels, Gauge>,
+    bit_depths: Family<VmLabels, Gauge>,
     pub auth_failures: Counter,
     pub auth_wait: Histogram,
     pub unrouted: Counter,
@@ -127,6 +162,7 @@ impl Metrics {
             bandwidth_estimate: Histogram::new(exponential_buckets(250_000.0, 2.0, 9)),
             broker_connected: Gauge::default(),
             guest_agents: Family::default(),
+            bit_depths: Family::default(),
             auth_failures: Counter::default(),
             // 1 ms to about 16 s.
             auth_wait: Histogram::new(exponential_buckets(0.001, 2.0, 15)),
@@ -135,6 +171,16 @@ impl Metrics {
             attachments: AtomicU64::new(0),
         };
         let r = &mut registry;
+        r.register(
+            "video",
+            "How the server encodes the video: codec, chroma, encoder",
+            VideoInfo,
+        );
+        r.register(
+            "video_bit_depth",
+            "Bits per component of the video, by VM: 10 while every viewer decodes them",
+            metrics.bit_depths.clone(),
+        );
         r.register(
             "vms_attached",
             "VMs the server is attached to",
@@ -308,6 +354,7 @@ impl Metrics {
             self.encode_time.remove(&screen);
         }
         self.guest_agents.remove(&VmLabels { vm: uuid.into() });
+        self.bit_depths.remove(&VmLabels { vm: uuid.into() });
     }
 
     /// The metrics in the OpenMetrics text format.
@@ -318,6 +365,24 @@ impl Metrics {
             .expect("encoding the metrics");
         text
     }
+}
+
+/// Sets the video settings `qdw_video_info` says, once: the first call's stay.
+pub fn video(settings: &qdw_video::encode::Settings) {
+    let _ = VIDEO.set(VideoLabels {
+        codec: settings.codec.name(),
+        chroma: if settings.full_chroma { "444" } else { "420" },
+        encoder: if settings.software { "libvpx" } else { "va" },
+    });
+}
+
+/// The VM `uuid`'s video depth: 10 bits per component, or 8.
+pub fn bit_depth(uuid: &str, ten_bits: bool) {
+    let labels = VmLabels { vm: uuid.into() };
+    metrics()
+        .bit_depths
+        .get_or_create(&labels)
+        .set(if ten_bits { 10 } else { 8 });
 }
 
 /// Counts something while it lasts: a gauge raised when made, lowered when dropped.
@@ -420,10 +485,29 @@ mod tests {
         metrics.frames.get_or_create(&screen).inc_by(3);
         metrics.encoded_bytes.get_or_create(&screen).inc_by(1500);
         metrics.round_trip.observe(0.02);
+        metrics
+            .bit_depths
+            .get_or_create(&VmLabels {
+                vm: "b8ff54ee-77f5-43dd-aa19-de8eaed5eb75".into(),
+            })
+            .set(10);
+        // The only test that sets them: the video settings are the process's, set once.
+        video(&qdw_video::encode::Settings {
+            codec: qdw_video::encode::Codec::Hevc,
+            full_chroma: true,
+            bitrate: 10_000,
+            ten_bits: false,
+            software: false,
+            max_bitrate: 40_000,
+        });
         let text = metrics.encode();
         for line in [
             "# TYPE qdw_build info",
             "qdw_build_info{version=\"",
+            "# TYPE qdw_video info",
+            "qdw_video_info{codec=\"hevc\",chroma=\"444\",encoder=\"va\"} 1",
+            "# TYPE qdw_video_bit_depth gauge",
+            "qdw_video_bit_depth{vm=\"b8ff54ee-77f5-43dd-aa19-de8eaed5eb75\"} 10",
             "# TYPE qdw_encoded_frames counter",
             "qdw_encoded_frames_total{vm=\"b8ff54ee-77f5-43dd-aa19-de8eaed5eb75\",console=\"0\"} 3",
             "# UNIT qdw_encoded_bytes bytes",
@@ -452,6 +536,10 @@ mod tests {
         let _ = metrics
             .guest_agents
             .get_or_create(&VmLabels { vm: "gone".into() });
+        metrics
+            .bit_depths
+            .get_or_create(&VmLabels { vm: "gone".into() })
+            .set(8);
         metrics.forget("gone", gone, &[0, 1]);
         let text = metrics.encode();
         assert!(!text.contains("vm=\"gone\""), "{text}");

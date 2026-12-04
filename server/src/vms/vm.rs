@@ -383,6 +383,7 @@ async fn start_in(
     let mut last_keyframe: HashMap<u32, Instant> = HashMap::new();
     // The video bitrate, and when it last changed: new encoders start at it.
     let mut settings = args.settings.clone();
+    crate::metrics::bit_depth(&metrics_uuid, settings.ten_bits);
     let mut bitrate_changed = Instant::now();
     // The video bitrate the user's last estimate allows, for the reports.
     let mut estimated: Option<u32> = None;
@@ -544,6 +545,7 @@ async fn start_in(
                         if settings.codec.has_ten_bits() && settings.ten_bits != ten_bits {
                             info!(ten_bits, "video depth");
                             settings.ten_bits = ten_bits;
+                            crate::metrics::bit_depth(&metrics_uuid, ten_bits);
                             for (console, encoder) in encoders.iter_mut() {
                                 if let Err(e) = encoder.restart(&settings) {
                                     warn!(console, error = %format!("{e:#}"), "encoder not restarted");
