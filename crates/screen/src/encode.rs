@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! Video encoding of one console: the guest framebuffer in, a compressed stream out, with the
-//! `qdw-hw-encoder` crate and no media framework.
+//! `qdw-video-vaapi` and `qdw-video-software` crates and no media framework.
 //!
 //! On a GPU, a framebuffer in a DMA-BUF is imported by the GPU, which reads it where it is (with
 //! virgl, in the GPU's own memory); one in memory shared with QEMU is copied to the GPU. The
@@ -13,8 +13,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
-use qdw_hw_encoder as hw;
-pub use qdw_hw_encoder::PixelFormat;
+pub use qdw_video::PixelFormat;
+use qdw_video_vaapi as hw;
 
 use crate::direct::{Direct, FRAMERATE, Mapping, Picture, Source};
 
@@ -789,6 +789,8 @@ mod tests {
     /// profile. Skipped where no GPU encodes HEVC.
     #[test]
     fn hevc_offers_say_what_the_encoder_writes() {
+        use hw::VideoEncoder;
+
         for (full_chroma, ten_bits) in [(false, false), (false, true), (true, false), (true, true)]
         {
             let settings = hw::Settings {

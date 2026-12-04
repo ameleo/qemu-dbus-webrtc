@@ -22,8 +22,8 @@ use tracing::{info, warn};
 
 use crate::host::{attestation, broker};
 
-use qdw_video::encode::Codec;
-use qdw_video::gpus;
+use qdw_screen::encode::Codec;
+use qdw_screen::gpus;
 
 /// How long the sessions have to end when the server stops, and the VMs to be detached then
 /// (an encoder takes up to two seconds to finish).

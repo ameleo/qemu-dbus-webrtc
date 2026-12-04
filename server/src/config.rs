@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use qdw_video::encode::{Codec, Settings};
+use qdw_screen::encode::{Codec, Settings};
 use serde::Deserialize;
 
 use crate::network::turn;

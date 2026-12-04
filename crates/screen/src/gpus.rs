@@ -7,7 +7,7 @@
 use std::fmt;
 
 use anyhow::{Result, bail};
-use qdw_hw_encoder as hw;
+use qdw_video_vaapi as hw;
 
 use crate::encode::{Codec, Settings};
 

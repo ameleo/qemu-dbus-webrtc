@@ -40,8 +40,7 @@ flowchart LR
 |---|---|---|
 | `crates/protocol` | `qdw-protocol` | The `.proto` files and the generated Rust types |
 | `crates/qemu` | `qdw-qemu` | QEMU attachment: QMP, D-Bus display and audio, the guest agent |
-| `crates/video` | `qdw-video` | Per-screen encoding on a dedicated thread, frame dropping, recording |
-| `crates/hw-encoder` | `qdw-hw-encoder` | VA-API and libvpx encoding; AV1 and HEVC headers written from their specifications |
+| `crates/screen` | `qdw-screen` | Per-screen encoding on a dedicated thread, frame dropping, recording |
 | `crates/audio` | `qdw-audio` | Opus encoding of the guest audio, microphone decoding |
 | `crates/web` | `qdw-web` | The browser page, served by the server or by a broker |
 | `server` | `qemu-dbus-webrtc` | The server (modules below) |
@@ -306,17 +305,18 @@ messages. Without accounts or a certificate, a host with a broker serves no page
 
 ### Encoding
 
-The `qdw-hw-encoder` crate encodes without a media framework:
+The crates of [qdw-video](https://github.com/ameleo/qdw-video), a repository of their own, encode
+without a media framework, one crate per backend:
 
-- **GPU:** VA-API, in AV1, HEVC or VP9.
-- **CPU:** libvpx, in VP9, for hosts without a GPU encoder.
+- **GPU:** VA-API, in AV1, HEVC or VP9 (`qdw-video-vaapi`).
+- **CPU:** libvpx, in VP9, for hosts without a GPU encoder (`qdw-video-software`).
 
 On the GPU, the guest framebuffer is a linear DMA-BUF. The encoder imports it as a VA surface and
 converts it to YUV in place. With virgl, the framebuffer lives in GPU memory, which the CPU could
 only read at one or two frames per second. A framebuffer in memory shared with QEMU is uploaded to
 the GPU first.
 
-The crate writes the AV1 and HEVC headers itself (the VP9 driver writes its own). As a result,
+`qdw-video` writes the AV1 and HEVC headers itself (the VP9 driver writes its own). As a result,
 keyframe requests and bitrate changes apply on the next frame, and the streams signal their color
 description. Each screen runs at up to 60 fps. The encoders measure the guest's frame rate and
 spread the bitrate over it.

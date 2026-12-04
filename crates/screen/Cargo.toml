@@ -1,5 +1,5 @@
 [package]
-name = "qdw-video"
+name = "qdw-screen"
 description = "Video encoding of a guest framebuffer, and recording of the streams"
 version.workspace = true
 edition.workspace = true
@@ -10,6 +10,8 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-qdw-hw-encoder.workspace = true
+qdw-video.workspace = true
+qdw-video-software.workspace = true
+qdw-video-vaapi.workspace = true
 rustix = { workspace = true, features = ["fs", "mm"] }
 tracing.workspace = true

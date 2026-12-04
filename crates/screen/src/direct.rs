@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! The encoding of one console, on a thread of its own: the `qdw-hw-encoder` crate, on the
-//! GPU, or on the CPU with libvpx.
+//! The encoding of one console, on a thread of its own: on the GPU with the `qdw-video-vaapi`
+//! crate, or on the CPU with libvpx (`qdw-video-software`).
 //!
 //! The thread encodes the framebuffer as it is when it gets to it: frames asked for while it
 //! is busy make one, the latest. On the GPU, a DMA-BUF framebuffer is imported once and read
@@ -15,7 +15,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
 use anyhow::{Context, Result, anyhow};
-use qdw_hw_encoder as hw;
+use qdw_video::VideoEncoder;
+use qdw_video_software::CpuEncoder;
+use qdw_video_vaapi as hw;
 use tracing::{info, warn};
 
 use crate::encode::{Codec, Counters, EncodedFrame, PixelFormat, Settings, Sink};
@@ -181,7 +183,7 @@ enum Engine {
         not_imported: Option<String>,
     },
     Cpu {
-        encoder: Box<hw::CpuEncoder>,
+        encoder: Box<CpuEncoder>,
         mapped: Option<(Arc<Source>, Mapping)>,
     },
 }
@@ -207,7 +209,7 @@ impl Engine {
             if settings.codec != Codec::Vp9 {
                 return Err(anyhow!("encoding on the CPU is VP9 only"));
             }
-            let encoder = hw::CpuEncoder::new(library)?;
+            let encoder = CpuEncoder::new(library)?;
             info!(
                 codec = ?settings.codec,
                 full_chroma = settings.full_chroma,
@@ -242,13 +244,12 @@ impl Engine {
     }
 
     fn set_bitrate(&mut self, bitrate: u32) {
-        match self {
+        let changed = match self {
             Self::Gpu { encoder, .. } => encoder.set_bitrate(bitrate),
-            Self::Cpu { encoder, .. } => {
-                if let Err(error) = encoder.set_bitrate(bitrate) {
-                    warn!(%error, "bitrate not changed");
-                }
-            }
+            Self::Cpu { encoder, .. } => encoder.set_bitrate(bitrate),
+        };
+        if let Err(error) = changed {
+            warn!(%error, "bitrate not changed");
         }
     }
 

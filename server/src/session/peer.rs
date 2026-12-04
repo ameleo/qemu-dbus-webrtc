@@ -35,7 +35,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use qdw_protocol::MAX_CAMERA_STREAMS;
-use qdw_video::encode::{Codec, HevcFmtp};
+use qdw_screen::encode::{Codec, HevcFmtp};
 
 use crate::network::mux::{Datagram, Registration};
 use crate::network::stun;
@@ -44,7 +44,7 @@ use crate::session::transport::{
     Bitrates, Channel, MAX_SCREENS, Path, Signal, SoundViewers, Start, VideoViewers, Viewer, leave,
 };
 use qdw_audio::OpusFrame;
-use qdw_video::encode::EncodedFrame;
+use qdw_screen::encode::EncodedFrame;
 
 /// The payload types: the screens' video (all its tracks in the same codec), its
 /// retransmissions, the clients' cameras in H.264 and theirs, the sound. str0m tells the tracks
