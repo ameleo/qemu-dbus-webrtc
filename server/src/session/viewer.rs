@@ -168,6 +168,8 @@ pub(crate) async fn viewer(
     };
     info!(shadow, "viewer session");
     let _counted = crate::metrics::session(shadow);
+    // What this client receives, in `qdw_session_video`, while the session lasts.
+    let _video = crate::metrics::session_video(&shared.uuid, shadow);
     // In the audit trail once the session started (for a shadow client, once the guest's user
     // agreed), and out when this is dropped, however it ends.
     let _audited = audited.session(shadow);

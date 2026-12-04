@@ -119,6 +119,7 @@ also works behind a connection broker.
 | `qdw_vms_attached` | gauge | | VMs the server is attached to |
 | `qdw_sessions` | gauge | `role` (`user`, `shadow`) | Viewer sessions open |
 | `qdw_sessions_started_total` | counter | `role` | Viewer sessions started |
+| `qdw_session_video` | gauge | `vm`, `role`, `codec`, `chroma`, `bit_depth` | Viewer sessions open, by the video they receive: every client of a VM receives the same stream, in 10 bits while every one of them decodes it |
 | `qdw_media_paths` | gauge | `path` (`host`, `srflx`, `prflx`, `relay`) | Sessions whose media flow, by the kind of the client's candidate they go to; `relay` means through a TURN relay |
 | `qdw_guest_updates_total` | counter | `vm`, `console` | Update events from QEMU's D-Bus display. Some setups deliver frames without them (seen with a 2D virtio-vga and `blob=on`), and count none |
 | `qdw_encoded_frames_total` | counter | `vm`, `console` | Frames encoded |

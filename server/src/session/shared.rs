@@ -37,6 +37,8 @@ pub enum Request {
 pub struct Shared {
     /// The VM's name, which the offer gives its viewers.
     pub name: String,
+    /// The VM's UUID, in lower case.
+    pub uuid: String,
     /// Turns true when the VM stops: its viewers' sessions end.
     pub vm_stopped: watch::Receiver<bool>,
     pub codec: Codec,
