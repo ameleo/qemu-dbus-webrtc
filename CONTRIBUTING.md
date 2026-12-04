@@ -31,6 +31,12 @@ files start with the SPDX identifier:
 - One topic per pull request; describe why the change is needed, what it does, and how it was
   tested.
 - Keep `cargo fmt`, `cargo clippy` and `cargo test` clean; continuous integration runs them.
+- Code that reads bytes from outside (a client, the guest, a caller of the library) gets a fuzz
+  target in `fuzz/` ([cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz), nightly): what must
+  hold whatever the bytes, not only "no panic". Continuous integration runs each target briefly
+  on pull requests and longer every night:
+
+      cd fuzz && cargo +nightly fuzz run <target>
 
 ## AI-assisted contributions
 

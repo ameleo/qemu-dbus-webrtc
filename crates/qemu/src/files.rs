@@ -49,7 +49,18 @@ fn u64_at(b: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
 }
 
-/// Read a CLIPRDR_FILELIST. `None` if it is malformed.
+/// Whether `path` leaves the copied set, or names nothing: empty, absolute, or through `.` or
+/// `..`. A list with one is broken or hostile.
+fn escapes(path: &str) -> bool {
+    path.is_empty()
+        || path
+            .split('/')
+            .any(|c| c.is_empty() || c == "." || c == "..")
+}
+
+/// Read a CLIPRDR_FILELIST. `None` if it is malformed, or if a path leaves the copied set
+/// (see `escapes`): the guest is not trusted, and the client writes the files where the paths
+/// say.
 pub fn parse(list: &[u8]) -> Option<Vec<File>> {
     let count = u32_at(list.get(..4)?, 0) as usize;
     let descriptors = list.get(4..)?;
@@ -84,6 +95,9 @@ pub fn parse(list: &[u8]) -> Option<Vec<File>> {
                 .take_while(|&c| c != 0)
                 .collect();
             let path = String::from_utf16(&name).ok()?.replace('\\', "/");
+            if escapes(&path) {
+                return None;
+            }
             Some(File {
                 path,
                 directory,
@@ -111,12 +125,6 @@ pub struct Built {
 /// FILEDESCRIPTORW (259 UTF-16 code units, a limit of the Windows format), with everything
 /// under it if it is a directory.
 pub fn build(files: &[File]) -> Option<Built> {
-    let escapes = |path: &str| {
-        path.is_empty()
-            || path
-                .split('/')
-                .any(|c| c.is_empty() || c == "." || c == "..")
-    };
     if files.iter().any(|f| escapes(&f.path)) {
         return None;
     }
@@ -320,6 +328,35 @@ mod tests {
             .map(|f| f.path)
             .collect();
         assert_eq!(paths, ["a.txt", "b.txt"]);
+    }
+
+    /// A guest's list whose name in the first descriptor is `name` (UTF-16, as Windows writes
+    /// it), the rest of a list of ours.
+    fn guest_list(name: &str) -> Vec<u8> {
+        let mut list = build(&sample()).unwrap().list;
+        let at = 4 + NAME;
+        list[at..at + NAME_UNITS * 2].fill(0);
+        for (i, unit) in name.encode_utf16().enumerate() {
+            list[at + 2 * i..at + 2 * i + 2].copy_from_slice(&unit.to_le_bytes());
+        }
+        list
+    }
+
+    /// The guest is not trusted: a list with a path that leaves the copied set is refused
+    /// whole, as `build` refuses one.
+    #[test]
+    fn a_guest_list_with_an_escaping_path_is_refused() {
+        assert!(parse(&guest_list("Pictures")).is_some());
+        for hostile in [
+            "",
+            "..",
+            r"..\..\.bashrc",
+            r"\etc\passwd",
+            r"a\.\b",
+            r"a\\b",
+        ] {
+            assert!(parse(&guest_list(hostile)).is_none(), "{hostile:?}");
+        }
     }
 
     #[test]

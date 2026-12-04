@@ -1,0 +1,48 @@
+name: Fuzz
+
+on:
+  pull_request:
+  # Every night, longer runs.
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: fuzz
+    env:
+      # Seconds each target runs: a smoke test on pull requests, longer at night.
+      SECONDS_EACH: ${{ github.event_name == 'pull_request' && 30 || 300 }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Development files the targets link with
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libva-dev libvpx-dev libopus-dev libclang-dev libtss2-dev
+      - name: Nightly toolchain and cargo-fuzz
+        run: |
+          rustup toolchain install nightly --profile minimal
+          cargo install cargo-fuzz --locked
+      - name: Build every target
+        run: cargo +nightly fuzz build
+      - name: Run every target
+        run: |
+          for target in $(cargo +nightly fuzz list); do
+            echo "::group::$target"
+            cargo +nightly fuzz run "$target" -- -max_total_time="$SECONDS_EACH" -rss_limit_mb=2048
+            echo "::endgroup::"
+          done
+      - name: The inputs that failed
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts
+          if-no-files-found: ignore

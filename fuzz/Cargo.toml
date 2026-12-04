@@ -12,6 +12,16 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 # stun.rs's `reflexive` draws its transaction ids with ring.
 ring = "0.17"
+# What the clients send (client_messages, fragments).
+qdw-protocol = { path = "../crates/protocol" }
+# The guest's file lists (file_list).
+qdw-qemu = { path = "../crates/qemu" }
+# The guest's sound and the clients' microphones (pcm, opus).
+qdw-audio = { path = "../crates/audio" }
+# copied.rs (framebuffer) and audit.rs (audit), taken from the server as they are.
+anyhow = "1"
+rustix = { version = "1", features = ["fs", "net"] }
+tracing = "0.1"
 
 # Not a member of the server's workspace: cargo-fuzz builds it on its own, with nightly.
 [workspace]
@@ -19,6 +29,55 @@ ring = "0.17"
 [[bin]]
 name = "stun"
 path = "fuzz_targets/stun.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "client_messages"
+path = "fuzz_targets/client_messages.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fragments"
+path = "fuzz_targets/fragments.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "file_list"
+path = "fuzz_targets/file_list.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pcm"
+path = "fuzz_targets/pcm.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "opus"
+path = "fuzz_targets/opus.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "framebuffer"
+path = "fuzz_targets/framebuffer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "audit"
+path = "fuzz_targets/audit.rs"
 test = false
 doc = false
 bench = false
