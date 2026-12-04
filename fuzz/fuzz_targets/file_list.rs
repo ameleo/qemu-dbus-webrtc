@@ -2,8 +2,9 @@
 
 //! The file list of a file clipboard, as the guest agent gives it (a CLIPRDR_FILELIST): the
 //! guest is not trusted. Whatever the bytes, parsing must not panic, and no path it gives may
-//! leave the copied set (empty, absolute, or through `.` or `..`): the client writes the files
-//! where the paths say. A list written by `build` parses back to the files it kept.
+//! leave the copied set (empty, absolute, on a drive, or through `.` or `..`): the client
+//! writes the files where the paths say. A list written by `build` parses back to the files it
+//! kept.
 //!
 //! ```
 //! cargo +nightly fuzz run file_list
@@ -14,9 +15,10 @@
 use libfuzzer_sys::fuzz_target;
 use qdw_qemu::files::{build, parse};
 
-/// Whether `path` stays within the copied set.
+/// Whether `path` stays within the copied set, on Windows too: no drive nor stream (`:`).
 fn contained(path: &str) -> bool {
     !path.is_empty()
+        && !path.contains(':')
         && path
             .split('/')
             .all(|c| !c.is_empty() && c != "." && c != "..")

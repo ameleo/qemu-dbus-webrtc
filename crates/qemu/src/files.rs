@@ -59,8 +59,8 @@ fn escapes(path: &str) -> bool {
 }
 
 /// Read a CLIPRDR_FILELIST. `None` if it is malformed, or if a path leaves the copied set
-/// (see `escapes`): the guest is not trusted, and the client writes the files where the paths
-/// say.
+/// (see `escapes`) or holds a colon, which Windows reads as a drive (`C:\...`, absolute) or a
+/// stream: the guest is not trusted, and the client writes the files where the paths say.
 pub fn parse(list: &[u8]) -> Option<Vec<File>> {
     let count = u32_at(list.get(..4)?, 0) as usize;
     let descriptors = list.get(4..)?;
@@ -95,7 +95,7 @@ pub fn parse(list: &[u8]) -> Option<Vec<File>> {
                 .take_while(|&c| c != 0)
                 .collect();
             let path = String::from_utf16(&name).ok()?.replace('\\', "/");
-            if escapes(&path) {
+            if escapes(&path) || path.contains(':') {
                 return None;
             }
             Some(File {
@@ -354,6 +354,8 @@ mod tests {
             r"\etc\passwd",
             r"a\.\b",
             r"a\\b",
+            r"C:\Users\Public\outside.txt",
+            "notes.txt:hidden",
         ] {
             assert!(parse(&guest_list(hostile)).is_none(), "{hostile:?}");
         }
