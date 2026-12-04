@@ -54,38 +54,18 @@ pub struct ScreenLabels {
     pub console: u32,
 }
 
-/// How the server encodes its video, for every VM: chosen at its start, from its configuration
-/// and the GPUs it found.
-#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
-pub struct VideoLabels {
+/// The video every client receives, for `qdw_session_video`: its codec and chroma, chosen at
+/// the server's start from its configuration and the GPUs it found.
+#[derive(Clone, Copy, Debug)]
+struct Video {
     /// `av1`, `vp9` or `hevc`.
-    pub codec: &'static str,
+    codec: &'static str,
     /// `420` or `444`.
-    pub chroma: &'static str,
-    /// `va` (the GPU's, through VA-API) or `libvpx` (on the CPU).
-    pub encoder: &'static str,
+    chroma: &'static str,
 }
 
 /// The video settings, once known.
-static VIDEO: OnceLock<VideoLabels> = OnceLock::new();
-
-/// `qdw_video_info`: an info of the video settings, from when the server set them; no sample
-/// before (the registry is made before the configuration is read).
-#[derive(Debug)]
-struct VideoInfo;
-
-impl EncodeMetric for VideoInfo {
-    fn encode(&self, mut encoder: MetricEncoder) -> Result<(), std::fmt::Error> {
-        match VIDEO.get() {
-            Some(labels) => encoder.encode_info(labels),
-            None => Ok(()),
-        }
-    }
-
-    fn metric_type(&self) -> MetricType {
-        MetricType::Info
-    }
-}
+static VIDEO: OnceLock<Video> = OnceLock::new();
 
 /// The labels of `qdw_session_video`: what a connected client receives.
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
@@ -190,7 +170,6 @@ pub struct Metrics {
     pub bandwidth_estimate: Histogram,
     pub broker_connected: Gauge,
     guest_agents: Family<VmLabels, Gauge>,
-    bit_depths: Family<VmLabels, Gauge>,
     sessions_video: std::sync::Arc<SessionsVideo>,
     pub auth_failures: Counter,
     pub auth_wait: Histogram,
@@ -239,7 +218,6 @@ impl Metrics {
             bandwidth_estimate: Histogram::new(exponential_buckets(250_000.0, 2.0, 9)),
             broker_connected: Gauge::default(),
             guest_agents: Family::default(),
-            bit_depths: Family::default(),
             sessions_video: Default::default(),
             auth_failures: Counter::default(),
             // 1 ms to about 16 s.
@@ -250,19 +228,9 @@ impl Metrics {
         };
         let r = &mut registry;
         r.register(
-            "video",
-            "How the server encodes the video: codec, chroma, encoder",
-            VideoInfo,
-        );
-        r.register(
             "session_video",
             "Viewer sessions open, by VM, role and the video they receive",
             SessionVideoMetric(metrics.sessions_video.clone()),
-        );
-        r.register(
-            "video_bit_depth",
-            "Bits per component of the video, by VM: 10 while every viewer decodes them",
-            metrics.bit_depths.clone(),
         );
         r.register(
             "vms_attached",
@@ -437,15 +405,10 @@ impl Metrics {
             self.encode_time.remove(&screen);
         }
         self.guest_agents.remove(&VmLabels { vm: uuid.into() });
-        self.bit_depths.remove(&VmLabels { vm: uuid.into() });
         self.sessions_video.ten_bits.lock().unwrap().remove(uuid);
     }
 
     fn bit_depth(&self, uuid: &str, ten_bits: bool) {
-        let labels = VmLabels { vm: uuid.into() };
-        self.bit_depths
-            .get_or_create(&labels)
-            .set(if ten_bits { 10 } else { 8 });
         self.sessions_video
             .ten_bits
             .lock()
@@ -475,16 +438,15 @@ impl Metrics {
     }
 }
 
-/// Sets the video settings `qdw_video_info` says, once: the first call's stay.
+/// Sets the video every client receives, once: the first call's stays.
 pub fn video(settings: &qdw_video::encode::Settings) {
-    let _ = VIDEO.set(VideoLabels {
+    let _ = VIDEO.set(Video {
         codec: settings.codec.name(),
         chroma: if settings.full_chroma { "444" } else { "420" },
-        encoder: if settings.software { "libvpx" } else { "va" },
     });
 }
 
-/// The VM `uuid`'s video depth: 10 bits per component, or 8.
+/// The VM `uuid`'s video depth, which all its sessions receive: 10 bits per component, or 8.
 pub fn bit_depth(uuid: &str, ten_bits: bool) {
     metrics().bit_depth(uuid, ten_bits);
 }
@@ -594,21 +556,10 @@ mod tests {
         metrics.frames.get_or_create(&screen).inc_by(3);
         metrics.encoded_bytes.get_or_create(&screen).inc_by(1500);
         metrics.round_trip.observe(0.02);
-        metrics
-            .bit_depths
-            .get_or_create(&VmLabels {
-                vm: "b8ff54ee-77f5-43dd-aa19-de8eaed5eb75".into(),
-            })
-            .set(10);
-        test_video();
         let text = metrics.encode();
         for line in [
             "# TYPE qdw_build info",
             "qdw_build_info{version=\"",
-            "# TYPE qdw_video info",
-            "qdw_video_info{codec=\"hevc\",chroma=\"444\",encoder=\"va\"} 1",
-            "# TYPE qdw_video_bit_depth gauge",
-            "qdw_video_bit_depth{vm=\"b8ff54ee-77f5-43dd-aa19-de8eaed5eb75\"} 10",
             "# TYPE qdw_encoded_frames counter",
             "qdw_encoded_frames_total{vm=\"b8ff54ee-77f5-43dd-aa19-de8eaed5eb75\",console=\"0\"} 3",
             "# UNIT qdw_encoded_bytes bytes",
@@ -682,14 +633,19 @@ mod tests {
         let _ = metrics
             .guest_agents
             .get_or_create(&VmLabels { vm: "gone".into() });
-        metrics
-            .bit_depths
-            .get_or_create(&VmLabels { vm: "gone".into() })
-            .set(8);
+        metrics.bit_depth("gone", true);
         metrics.forget("gone", gone, &[0, 1]);
         let text = metrics.encode();
         assert!(!text.contains("vm=\"gone\""), "{text}");
         assert!(text.contains("vm=\"kept\""), "{text}");
+        assert!(
+            !metrics
+                .sessions_video
+                .ten_bits
+                .lock()
+                .unwrap()
+                .contains_key("gone")
+        );
     }
 
     /// An attachment that ends after the VM was attached again leaves the new one's series.

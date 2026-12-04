@@ -116,8 +116,6 @@ also works behind a connection broker.
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
 | `qdw_build_info` | info | `version`, `commit` | The server's version |
-| `qdw_video_info` | info | `codec` (`av1`, `vp9`, `hevc`), `chroma` (`420`, `444`), `encoder` (`va`, `libvpx`) | How the server encodes the video, from its start: the codec and chroma of `[video]`, on the GPU or on the CPU (`software`, or no GPU found) |
-| `qdw_video_bit_depth` | gauge | `vm` | Bits per component of the VM's video: 10 while every viewer decodes them (HEVC, AV1), else 8 |
 | `qdw_vms_attached` | gauge | | VMs the server is attached to |
 | `qdw_sessions` | gauge | `role` (`user`, `shadow`) | Viewer sessions open |
 | `qdw_sessions_started_total` | counter | `role` | Viewer sessions started |
