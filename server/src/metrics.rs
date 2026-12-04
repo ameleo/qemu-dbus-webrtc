@@ -87,6 +87,82 @@ impl EncodeMetric for VideoInfo {
     }
 }
 
+/// The labels of `qdw_session_video`: what a connected client receives.
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct SessionVideoLabels {
+    /// The VM's UUID.
+    pub vm: String,
+    /// `user` or `shadow`.
+    pub role: &'static str,
+    pub codec: &'static str,
+    pub chroma: &'static str,
+    /// `8` or `10`.
+    pub bit_depth: &'static str,
+}
+
+/// The open sessions and their VMs' video depths, for `qdw_session_video`. Its labels are made
+/// when it is scraped: a VM's depth changes for all its sessions at once (a viewer that
+/// decodes 8 bits only comes or goes), which no series held by a session would follow.
+#[derive(Debug, Default)]
+struct SessionsVideo {
+    /// Each open session's VM and role, by an identifier of this process.
+    sessions: Mutex<HashMap<u64, (String, &'static str)>>,
+    next: AtomicU64,
+    /// Each attached VM's depth: 10 bits per component, or 8.
+    ten_bits: Mutex<HashMap<String, bool>>,
+}
+
+/// `qdw_session_video`: the sessions open, by VM, role and the video they receive.
+#[derive(Debug)]
+struct SessionVideoMetric(std::sync::Arc<SessionsVideo>);
+
+impl EncodeMetric for SessionVideoMetric {
+    fn encode(&self, mut encoder: MetricEncoder) -> Result<(), std::fmt::Error> {
+        // No session before the video settings are known.
+        let Some(video) = VIDEO.get() else {
+            return Ok(());
+        };
+        let depths = self.0.ten_bits.lock().unwrap().clone();
+        let mut counts: std::collections::BTreeMap<(String, &'static str, &'static str), i64> =
+            Default::default();
+        for (vm, role) in self.0.sessions.lock().unwrap().values() {
+            let depth = if depths.get(vm).copied().unwrap_or(false) {
+                "10"
+            } else {
+                "8"
+            };
+            *counts.entry((vm.clone(), *role, depth)).or_default() += 1;
+        }
+        for ((vm, role, bit_depth), count) in counts {
+            let labels = SessionVideoLabels {
+                vm,
+                role,
+                codec: video.codec,
+                chroma: video.chroma,
+                bit_depth,
+            };
+            encoder.encode_family(&labels)?.encode_gauge(&count)?;
+        }
+        Ok(())
+    }
+
+    fn metric_type(&self) -> MetricType {
+        MetricType::Gauge
+    }
+}
+
+/// A session counted in `qdw_session_video` while this lasts.
+pub struct SessionVideo {
+    id: u64,
+    state: std::sync::Arc<SessionsVideo>,
+}
+
+impl Drop for SessionVideo {
+    fn drop(&mut self) {
+        self.state.sessions.lock().unwrap().remove(&self.id);
+    }
+}
+
 /// The attachment a VM's series are, and the screens whose series it is to forget with its own.
 struct Owner {
     attachment: u64,
@@ -115,6 +191,7 @@ pub struct Metrics {
     pub broker_connected: Gauge,
     guest_agents: Family<VmLabels, Gauge>,
     bit_depths: Family<VmLabels, Gauge>,
+    sessions_video: std::sync::Arc<SessionsVideo>,
     pub auth_failures: Counter,
     pub auth_wait: Histogram,
     pub unrouted: Counter,
@@ -163,6 +240,7 @@ impl Metrics {
             broker_connected: Gauge::default(),
             guest_agents: Family::default(),
             bit_depths: Family::default(),
+            sessions_video: Default::default(),
             auth_failures: Counter::default(),
             // 1 ms to about 16 s.
             auth_wait: Histogram::new(exponential_buckets(0.001, 2.0, 15)),
@@ -175,6 +253,11 @@ impl Metrics {
             "video",
             "How the server encodes the video: codec, chroma, encoder",
             VideoInfo,
+        );
+        r.register(
+            "session_video",
+            "Viewer sessions open, by VM, role and the video they receive",
+            SessionVideoMetric(metrics.sessions_video.clone()),
         );
         r.register(
             "video_bit_depth",
@@ -355,6 +438,31 @@ impl Metrics {
         }
         self.guest_agents.remove(&VmLabels { vm: uuid.into() });
         self.bit_depths.remove(&VmLabels { vm: uuid.into() });
+        self.sessions_video.ten_bits.lock().unwrap().remove(uuid);
+    }
+
+    fn bit_depth(&self, uuid: &str, ten_bits: bool) {
+        let labels = VmLabels { vm: uuid.into() };
+        self.bit_depths
+            .get_or_create(&labels)
+            .set(if ten_bits { 10 } else { 8 });
+        self.sessions_video
+            .ten_bits
+            .lock()
+            .unwrap()
+            .insert(uuid.to_owned(), ten_bits);
+    }
+
+    fn session_video(&self, uuid: &str, shadow: bool) -> SessionVideo {
+        let state = self.sessions_video.clone();
+        let id = state.next.fetch_add(1, Ordering::Relaxed);
+        let role = if shadow { "shadow" } else { "user" };
+        state
+            .sessions
+            .lock()
+            .unwrap()
+            .insert(id, (uuid.to_owned(), role));
+        SessionVideo { id, state }
     }
 
     /// The metrics in the OpenMetrics text format.
@@ -378,11 +486,12 @@ pub fn video(settings: &qdw_video::encode::Settings) {
 
 /// The VM `uuid`'s video depth: 10 bits per component, or 8.
 pub fn bit_depth(uuid: &str, ten_bits: bool) {
-    let labels = VmLabels { vm: uuid.into() };
-    metrics()
-        .bit_depths
-        .get_or_create(&labels)
-        .set(if ten_bits { 10 } else { 8 });
+    metrics().bit_depth(uuid, ten_bits);
+}
+
+/// A viewer session of the VM `uuid`, counted in `qdw_session_video` while the result lasts.
+pub fn session_video(uuid: &str, shadow: bool) -> SessionVideo {
+    metrics().session_video(uuid, shadow)
 }
 
 /// Counts something while it lasts: a gauge raised when made, lowered when dropped.
@@ -491,15 +600,7 @@ mod tests {
                 vm: "b8ff54ee-77f5-43dd-aa19-de8eaed5eb75".into(),
             })
             .set(10);
-        // The only test that sets them: the video settings are the process's, set once.
-        video(&qdw_video::encode::Settings {
-            codec: qdw_video::encode::Codec::Hevc,
-            full_chroma: true,
-            bitrate: 10_000,
-            ten_bits: false,
-            software: false,
-            max_bitrate: 40_000,
-        });
+        test_video();
         let text = metrics.encode();
         for line in [
             "# TYPE qdw_build info",
@@ -522,6 +623,51 @@ mod tests {
     }
 
     /// A VM detached: its series go, the other VMs' stay.
+    /// The video settings of the tests: the process's, set once, the same in every test.
+    fn test_video() {
+        video(&qdw_video::encode::Settings {
+            codec: qdw_video::encode::Codec::Hevc,
+            full_chroma: true,
+            bitrate: 10_000,
+            ten_bits: false,
+            software: false,
+            max_bitrate: 40_000,
+        });
+    }
+
+    #[test]
+    fn what_each_session_receives() {
+        test_video();
+        let metrics = Metrics::new();
+        let attachment = metrics.claim("a");
+        metrics.bit_depth("a", true);
+        let user = metrics.session_video("a", false);
+        let shadow = metrics.session_video("a", true);
+        let other = metrics.session_video("a", true);
+        let line = |role: &str, depth: &str, count: u32| {
+            format!(
+                "qdw_session_video{{vm=\"a\",role=\"{role}\",codec=\"hevc\",chroma=\"444\",\
+                 bit_depth=\"{depth}\"}} {count}"
+            )
+        };
+        let text = metrics.encode();
+        assert!(text.contains("# TYPE qdw_session_video gauge"), "{text}");
+        assert!(text.contains(&line("user", "10", 1)), "{text}");
+        assert!(text.contains(&line("shadow", "10", 2)), "{text}");
+        // A client of 8 bits came: every session of the VM receives 8 bits now.
+        metrics.bit_depth("a", false);
+        drop(other);
+        let text = metrics.encode();
+        assert!(text.contains(&line("user", "8", 1)), "{text}");
+        assert!(text.contains(&line("shadow", "8", 1)), "{text}");
+        assert!(!text.contains("bit_depth=\"10\""), "{text}");
+        drop((user, shadow));
+        metrics.forget("a", attachment, &[0]);
+        let text = metrics.encode();
+        assert!(!text.contains("qdw_session_video{"), "{text}");
+        assert!(metrics.sessions_video.ten_bits.lock().unwrap().is_empty());
+    }
+
     #[test]
     fn a_vm_forgotten() {
         let metrics = Metrics::new();

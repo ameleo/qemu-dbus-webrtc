@@ -340,6 +340,7 @@ async fn start_in(
     let (stopped_tx, stopped_rx) = tokio::sync::watch::channel(false);
     let shared = session::Shared {
         name: name.clone(),
+        uuid: vm_uuid.clone(),
         vm_stopped: stopped_rx,
         codec: args.settings.codec,
         full_chroma: args.settings.full_chroma,
