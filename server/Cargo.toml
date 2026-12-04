@@ -44,15 +44,15 @@ axum.workspace = true
 axum-server.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-stream.workspace = true
-# The broker's gRPC client: HTTP/2 on hyper, TLS with rustls and ring, the system's roots.
-tonic = { workspace = true, features = ["codegen", "channel", "tls-ring", "tls-native-roots"] }
+# The broker's gRPC client: HTTP/2 on hyper, TLS with rustls and aws-lc-rs, the system's roots.
+tonic = { workspace = true, features = ["codegen", "channel", "tls-aws-lc", "tls-native-roots"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
-rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "aws_lc_rs", "pem"] }
 # The broker's test: a broker served in TLS, locally.
-tonic = { workspace = true, features = ["codegen", "channel", "router", "server", "tls-ring"] }
+tonic = { workspace = true, features = ["codegen", "channel", "router", "server", "tls-aws-lc"] }
 tokio-stream = { workspace = true, features = ["net"] }
 # Time paused and advanced by hand, for the waits of the guest's consent.
 tokio = { workspace = true, features = ["test-util"] }
