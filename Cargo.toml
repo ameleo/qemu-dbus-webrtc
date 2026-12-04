@@ -15,9 +15,10 @@ qdw-audio = { path = "crates/audio" }
 qdw-protocol = { path = "crates/protocol" }
 qdw-qemu = { path = "crates/qemu" }
 qdw-screen = { path = "crates/screen" }
-qdw-video = { path = "crates/video" }
-qdw-video-software = { path = "crates/video-software" }
-qdw-video-vaapi = { path = "crates/video-vaapi" }
+# Video encoding, in a repository of its own.
+qdw-video = { git = "https://github.com/ameleo/qdw-video", tag = "v0.1.0" }
+qdw-video-software = { git = "https://github.com/ameleo/qdw-video", tag = "v0.1.0" }
+qdw-video-vaapi = { git = "https://github.com/ameleo/qdw-video", tag = "v0.1.0" }
 qdw-web = { path = "crates/web" }
 argon2 = { version = "0.5", features = ["std"] }
 # The OpenMetrics text format of /metrics (the Prometheus project's own client).

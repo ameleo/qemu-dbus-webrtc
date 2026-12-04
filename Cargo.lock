@@ -2252,21 +2252,13 @@ dependencies = [
 
 [[package]]
 name = "qdw-video"
-version = "0.4.0"
-
-[[package]]
-name = "qdw-video-conformance"
-version = "0.4.0"
-dependencies = [
- "qdw-video",
- "qdw-video-software",
- "qdw-video-vaapi",
- "rustix",
-]
+version = "0.1.0"
+source = "git+https://github.com/ameleo/qdw-video?tag=v0.1.0#5fd64a7d9041968d468ddfc4b6de24c979a1d5c5"
 
 [[package]]
 name = "qdw-video-software"
-version = "0.4.0"
+version = "0.1.0"
+source = "git+https://github.com/ameleo/qdw-video?tag=v0.1.0#5fd64a7d9041968d468ddfc4b6de24c979a1d5c5"
 dependencies = [
  "bindgen",
  "pkg-config",
@@ -2275,7 +2267,8 @@ dependencies = [
 
 [[package]]
 name = "qdw-video-vaapi"
-version = "0.4.0"
+version = "0.1.0"
+source = "git+https://github.com/ameleo/qdw-video?tag=v0.1.0#5fd64a7d9041968d468ddfc4b6de24c979a1d5c5"
 dependencies = [
  "bindgen",
  "pkg-config",

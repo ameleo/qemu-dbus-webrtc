@@ -1,9 +1,0 @@
-[package]
-name = "qdw-video"
-description = "Low-latency video encoding of a desktop: the frames, settings, packets and errors every backend shares, and the AV1 and HEVC headers"
-version.workspace = true
-edition.workspace = true
-rust-version.workspace = true
-license.workspace = true
-repository.workspace = true
-publish.workspace = true

@@ -41,10 +41,6 @@ flowchart LR
 | `crates/protocol` | `qdw-protocol` | The `.proto` files and the generated Rust types |
 | `crates/qemu` | `qdw-qemu` | QEMU attachment: QMP, D-Bus display and audio, the guest agent |
 | `crates/screen` | `qdw-screen` | Per-screen encoding on a dedicated thread, frame dropping, recording |
-| `crates/video` | `qdw-video` | What the encoder backends share: frames, settings, packets, errors, the `VideoEncoder` trait; AV1 and HEVC headers written from their specifications |
-| `crates/video-vaapi` | `qdw-video-vaapi` | Encoding on Intel and AMD GPUs, on VA-API |
-| `crates/video-software` | `qdw-video-software` | VP9 encoding on the CPU, with libvpx |
-| `crates/video-conformance` | `qdw-video-conformance` | The encoders' streams checked with reference decoders; the benchmark |
 | `crates/audio` | `qdw-audio` | Opus encoding of the guest audio, microphone decoding |
 | `crates/web` | `qdw-web` | The browser page, served by the server or by a broker |
 | `server` | `qemu-dbus-webrtc` | The server (modules below) |
@@ -309,7 +305,8 @@ messages. Without accounts or a certificate, a host with a broker serves no page
 
 ### Encoding
 
-The `qdw-video-*` crates encode without a media framework, one crate per backend:
+The crates of [qdw-video](https://github.com/ameleo/qdw-video), a repository of their own, encode
+without a media framework, one crate per backend:
 
 - **GPU:** VA-API, in AV1, HEVC or VP9 (`qdw-video-vaapi`).
 - **CPU:** libvpx, in VP9, for hosts without a GPU encoder (`qdw-video-software`).
