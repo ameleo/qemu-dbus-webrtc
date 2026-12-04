@@ -11,7 +11,7 @@ use qdw_protocol::{
     CAMERA_CHANNEL, CLIPBOARD_CHANNEL, CONTROL_CHANNEL, DRIVE_CHANNEL, INPUT_CHANNEL,
     POINTER_CHANNEL, PRINTER_CHANNEL,
 };
-use qdw_video::encode::{Codec, EncodedFrame};
+use qdw_screen::encode::{Codec, EncodedFrame};
 
 use crate::session::audio::Mic;
 

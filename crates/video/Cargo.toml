@@ -1,15 +1,9 @@
 [package]
 name = "qdw-video"
-description = "Video encoding of a guest framebuffer, and recording of the streams"
+description = "Low-latency video encoding of a desktop: the frames, settings, packets and errors every backend shares, and the AV1 and HEVC headers"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
-
-[dependencies]
-anyhow.workspace = true
-qdw-hw-encoder.workspace = true
-rustix = { workspace = true, features = ["fs", "mm"] }
-tracing.workspace = true

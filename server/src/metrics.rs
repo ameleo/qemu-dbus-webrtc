@@ -439,7 +439,7 @@ impl Metrics {
 }
 
 /// Sets the video every client receives, once: the first call's stays.
-pub fn video(settings: &qdw_video::encode::Settings) {
+pub fn video(settings: &qdw_screen::encode::Settings) {
     let _ = VIDEO.set(Video {
         codec: settings.codec.name(),
         chroma: if settings.full_chroma { "444" } else { "420" },
@@ -576,8 +576,8 @@ mod tests {
     /// A VM detached: its series go, the other VMs' stay.
     /// The video settings of the tests: the process's, set once, the same in every test.
     fn test_video() {
-        video(&qdw_video::encode::Settings {
-            codec: qdw_video::encode::Codec::Hevc,
+        video(&qdw_screen::encode::Settings {
+            codec: qdw_screen::encode::Codec::Hevc,
             full_chroma: true,
             bitrate: 10_000,
             ten_bits: false,

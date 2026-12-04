@@ -2212,15 +2212,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "qdw-hw-encoder"
-version = "0.4.0"
-dependencies = [
- "bindgen",
- "pkg-config",
- "rustix",
-]
-
-[[package]]
 name = "qdw-protocol"
 version = "0.4.0"
 dependencies = [
@@ -2248,13 +2239,47 @@ dependencies = [
 ]
 
 [[package]]
-name = "qdw-video"
+name = "qdw-screen"
 version = "0.4.0"
 dependencies = [
  "anyhow",
- "qdw-hw-encoder",
+ "qdw-video",
+ "qdw-video-software",
+ "qdw-video-vaapi",
  "rustix",
  "tracing",
+]
+
+[[package]]
+name = "qdw-video"
+version = "0.4.0"
+
+[[package]]
+name = "qdw-video-conformance"
+version = "0.4.0"
+dependencies = [
+ "qdw-video",
+ "qdw-video-software",
+ "qdw-video-vaapi",
+ "rustix",
+]
+
+[[package]]
+name = "qdw-video-software"
+version = "0.4.0"
+dependencies = [
+ "bindgen",
+ "pkg-config",
+ "qdw-video",
+]
+
+[[package]]
+name = "qdw-video-vaapi"
+version = "0.4.0"
+dependencies = [
+ "bindgen",
+ "pkg-config",
+ "qdw-video",
 ]
 
 [[package]]
@@ -2278,7 +2303,7 @@ dependencies = [
  "qdw-audio",
  "qdw-protocol",
  "qdw-qemu",
- "qdw-video",
+ "qdw-screen",
  "qdw-web",
  "rcgen",
  "reqwest",

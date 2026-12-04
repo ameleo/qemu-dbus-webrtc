@@ -12,8 +12,8 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{Instrument, debug, info, info_span, warn};
 
 use qdw_qemu::display::{self, Attach, DisplayEvent, VmProxy};
-use qdw_video::encode::{EncodedFrame, Encoder, Settings};
-use qdw_video::record;
+use qdw_screen::encode::{EncodedFrame, Encoder, Settings};
+use qdw_screen::record;
 
 use crate::config::VmConfig;
 use crate::guest::agent;
@@ -1036,7 +1036,7 @@ fn scanout(
             }
         }
         Source::Shared { pixman_format, .. } => {
-            if qdw_video::encode::pixman_format(*pixman_format).is_none() {
+            if qdw_screen::encode::pixman_format(*pixman_format).is_none() {
                 bail!("pixman format {pixman_format:#x} not handled");
             }
         }
@@ -1072,7 +1072,7 @@ fn scanout(
             stride,
             pixman_format,
         } => {
-            let format = qdw_video::encode::pixman_format(pixman_format)
+            let format = qdw_screen::encode::pixman_format(pixman_format)
                 .ok_or_else(|| anyhow::anyhow!("pixman format {pixman_format:#x}"))?;
             encoder.set_shared_framebuffer(fd, width, height, format, offset, stride)
         }

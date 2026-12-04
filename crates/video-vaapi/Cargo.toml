@@ -1,0 +1,16 @@
+[package]
+name = "qdw-video-vaapi"
+description = "Low-latency video encoding of a desktop on Intel and AMD GPUs, straight on VA-API"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+qdw-video.workspace = true
+
+[build-dependencies]
+bindgen.workspace = true
+pkg-config.workspace = true

@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::info;
 
-use qdw_video::encode::Codec;
+use qdw_screen::encode::Codec;
 
 use std::sync::Arc;
 

@@ -12,10 +12,12 @@ publish = false
 
 [workspace.dependencies]
 qdw-audio = { path = "crates/audio" }
-qdw-hw-encoder = { path = "crates/hw-encoder" }
 qdw-protocol = { path = "crates/protocol" }
 qdw-qemu = { path = "crates/qemu" }
+qdw-screen = { path = "crates/screen" }
 qdw-video = { path = "crates/video" }
+qdw-video-software = { path = "crates/video-software" }
+qdw-video-vaapi = { path = "crates/video-vaapi" }
 qdw-web = { path = "crates/web" }
 argon2 = { version = "0.5", features = ["std"] }
 # The OpenMetrics text format of /metrics (the Prometheus project's own client).
