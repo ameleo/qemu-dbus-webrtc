@@ -2202,7 +2202,7 @@ dependencies = [
 
 [[package]]
 name = "qdw-audio"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "bindgen",
@@ -2213,7 +2213,7 @@ dependencies = [
 
 [[package]]
 name = "qdw-protocol"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "prost",
  "prost-build",
@@ -2227,7 +2227,7 @@ dependencies = [
 
 [[package]]
 name = "qdw-qemu"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "ameleo-display-protocol",
  "anyhow",
@@ -2240,7 +2240,7 @@ dependencies = [
 
 [[package]]
 name = "qdw-screen"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "qdw-video",
@@ -2277,11 +2277,11 @@ dependencies = [
 
 [[package]]
 name = "qdw-web"
-version = "0.4.0"
+version = "0.4.1"
 
 [[package]]
 name = "qemu-dbus-webrtc"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "argon2",

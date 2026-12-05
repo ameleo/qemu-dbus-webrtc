@@ -4,7 +4,7 @@
 # the CI's container has the network. The tarball's top directory is %{name}-%{version}.
 
 Name:           qemu-dbus-webrtc
-Version:        0.4.0
+Version:        0.4.1
 Release:        1%{?dist}
 Summary:        WebRTC console for QEMU virtual machines
 License:        MPL-2.0
@@ -80,6 +80,13 @@ install -d -m 0700 %{buildroot}%{_sysconfdir}/qemu-dbus-webrtc/tls
 %dir %attr(0700,root,root) %{_sysconfdir}/qemu-dbus-webrtc/tls
 
 %changelog
+* Sat Dec 05 2026 Mickaël Bourneuf <mickael.bourneuf@ameleo.fr> - 0.4.1-1
+- AltGr from a Windows client into a Linux guest (@, € and the others typed)
+- TLS on aws-lc-rs with a hybrid post-quantum key exchange
+- The video encoders from qdw-video 0.2.0; the bitrate kept within max_bitrate
+- A guest's file list with a path out of the copied set refused
+- A metric of the viewer sessions by the video they receive
+
 * Mon Nov 30 2026 Mickaël Bourneuf <mickael.bourneuf@ameleo.fr> - 0.4.0-1
 - One UDP port for every session ([listen] udp_port)
 - Metrics in the OpenMetrics format, off by default ([metrics] listen)

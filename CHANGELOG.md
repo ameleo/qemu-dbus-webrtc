@@ -3,6 +3,38 @@
 What each release brings. The packages are on the
 [releases page](https://github.com/ameleo/qemu-dbus-webrtc/releases).
 
+## 0.4.1 — 2026-12-05
+
+AltGr from Windows clients into Linux guests, post-quantum TLS, the video encoders in a repository
+of their own, fuzz testing of what the clients and the guests send.
+
+### Added
+
+- **A metric of the viewer sessions by the video they receive**, `qdw_session_video`: per VM,
+  role, codec, chroma and bit depth.
+- **Fuzz targets** for what comes from outside: the clients' messages and their fragments, the
+  guest's file lists and sample formats, the microphone's Opus packets, QEMU's framebuffer
+  updates, the values written to the audit trail. Continuous integration runs them on each pull
+  request and every night.
+
+### Changed
+
+- **TLS on aws-lc-rs, with a hybrid post-quantum key exchange** (X25519MLKEM768 first, X25519
+  for the peers without it): the page, the host's link to its broker and its ACME client.
+- **The video encoders moved to their own repository**,
+  [qdw-video](https://github.com/ameleo/qdw-video), taken at 0.2.0: frames and settings
+  validated once, HEVC and AV1 headers that keep their levels' limits, VP9 surfaces aligned as
+  VA-API asks. The bitrate now stays within `max_bitrate`, the most the stream told decoders.
+
+### Fixed
+
+- **AltGr from a Windows client into a Linux guest**: `@`, `€` and the other AltGr characters
+  were not typed. Windows sends AltGr as a fake left Ctrl followed by right Alt; the page drops
+  that Ctrl, so a Linux guest no longer sees a Ctrl shortcut.
+- **A file list from the guest with a path that leaves the copied set** (empty, absolute, through
+  `..`, or with a colon: a drive or a stream on Windows) is refused instead of being passed to
+  the client that writes the files.
+
 ## 0.4.0 — 2026-11-30
 
 One UDP port for every session, metrics, the audit trail, consent before shadowing, resetting
