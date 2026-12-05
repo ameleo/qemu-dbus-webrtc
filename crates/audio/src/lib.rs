@@ -12,7 +12,7 @@
 
 pub mod mic;
 mod opus;
-mod pcm;
+pub mod pcm;
 mod resample;
 
 use std::collections::VecDeque;

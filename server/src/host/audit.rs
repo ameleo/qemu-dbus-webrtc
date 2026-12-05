@@ -343,7 +343,7 @@ fn message(
 
 /// A value quoted, or in hexadecimal when it holds a quote, a space, a control or a non-ASCII
 /// byte (libaudit's `audit_value_needs_encoding` and `audit_encode_value`).
-fn encode(value: &[u8]) -> String {
+pub(crate) fn encode(value: &[u8]) -> String {
     if value
         .iter()
         .any(|&b| b == b'"' || !(0x21..=0x7e).contains(&b))
