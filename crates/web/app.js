@@ -751,15 +751,29 @@ const ev = {
   }))),
 };
 
+// Windows' AltGr: the system sends a ControlLeft press just before the AltRight one, and its
+// release with AltRight's. A Windows guest takes Ctrl+Alt as AltGr; a Linux guest sees Ctrl held
+// with AltGr, and its applications take AltGr+E as a shortcut instead of typing €. So, on
+// Windows, a ControlLeft press waits for the next event (ALTGR_WAIT_MS at most): an AltRight
+// press that is AltGr (its key "AltGraph") within ALTGR_PAIR_MS makes it the system's own,
+// dropped with its release; anything else sends it first. Measured on a Windows client: the two
+// presses reach the host 34 µs apart, while browsers do not all give them the same timestamp.
+const WINDOWS_CLIENT = /Windows/.test(navigator.userAgent);
+const ALTGR_WAIT_MS = 100;
+const ALTGR_PAIR_MS = 20;
+
 const input = {
   channel: null,
   keys: new Set(),        // scancodes held down
+  heldCtrl: null,         // a ControlLeft press held back: {timeStamp, timer}, see WINDOWS_CLIENT
   buttons: new Set(),     // buttons held down
   syncLocks: true,        // send the lock keys with the next event
   move: null,             // the latest pointer position, [screen, x, y], sent once per frame
   motion: [0, 0],         // relative moves not sent yet, in guest pixels, sent once per frame
   motionDue: false,       // a frame will send them
   send(events) {
+    // A held ControlLeft press was a real one: it goes before what came after it.
+    if (this.heldCtrl) events = [...this.sendHeldCtrl(), ...events];
     if (viewOnly() || this.channel?.readyState !== "open" || events.length === 0) return;
     this.channel.send(new Uint8Array(pb.message((o) => events.forEach((e) => pb.bytes(o, 1, e)))));
   },
@@ -768,7 +782,33 @@ const input = {
     if (this.syncLocks && e.getModifierState) { this.syncLocks = false; events.unshift(ev.locks(e)); }
     return events;
   },
+  // Hold a ControlLeft press back (WINDOWS_CLIENT); it is sent at the latest after ALTGR_WAIT_MS.
+  holdCtrl(timeStamp) {
+    this.heldCtrl = { timeStamp, timer: setTimeout(() => this.send([]), ALTGR_WAIT_MS) };
+  },
+  // The held ControlLeft press, as an event to send, if there is one.
+  sendHeldCtrl() {
+    const held = this.heldCtrl;
+    if (!held) return [];
+    clearTimeout(held.timer);
+    this.heldCtrl = null;
+    this.keys.add(SCANCODES.ControlLeft);
+    return [ev.key(SCANCODES.ControlLeft, true)];
+  },
+  // Whether an AltRight press is the second half of Windows' AltGr: then the held ControlLeft is
+  // dropped, never sent, and its release (not in `keys`) is not either.
+  takeAltGr(e) {
+    const held = this.heldCtrl;
+    const altGr = e.key === "AltGraph" || e.getModifierState("AltGraph");
+    if (!held || e.code !== "AltRight" || !altGr || e.timeStamp - held.timeStamp > ALTGR_PAIR_MS) {
+      return false;
+    }
+    clearTimeout(held.timer);
+    this.heldCtrl = null;
+    return true;
+  },
   releaseAll() {
+    if (this.heldCtrl) { clearTimeout(this.heldCtrl.timer); this.heldCtrl = null; }
     const events = [];
     this.keys.forEach((k) => events.push(ev.key(k, false)));
     this.buttons.forEach((b) => events.push(ev.button(b, false)));
@@ -804,12 +844,19 @@ function listen(v) {
     const scancode = e.code === "Pause" ? "Pause" : SCANCODES[e.code];
     if (scancode === undefined || localKey(v, e)) return;
     e.preventDefault();
+    if (WINDOWS_CLIENT && e.code === "ControlLeft" && !e.repeat && !input.heldCtrl) {
+      input.holdCtrl(e.timeStamp);
+      return;
+    }
+    input.takeAltGr(e);
     input.keys.add(scancode);
     input.send(input.withLocks(e, [ev.key(scancode, true)]));
   });
   v.win.addEventListener("keyup", (e) => {
     if (card.shown()) return;
     const scancode = e.code === "Pause" ? "Pause" : SCANCODES[e.code];
+    // A ControlLeft tap shorter than the wait: its press goes first (in `send`), then its release.
+    if (e.code === "ControlLeft" && input.heldCtrl) input.send([]);
     if (scancode === undefined || !input.keys.has(scancode)) return;
     e.preventDefault();
     input.keys.delete(scancode);
