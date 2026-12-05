@@ -576,6 +576,8 @@ const session = {
     video.srcObject = null;
     channels = {};
     input.channel = null;
+    // A held ControlLeft press belongs to this session, not to the next one.
+    if (input.heldCtrl) { clearTimeout(input.heldCtrl.timer); input.heldCtrl = null; }
     input.keys.clear();
     input.buttons.clear();
     input.syncLocks = true;
@@ -845,6 +847,9 @@ function listen(v) {
     if (scancode === undefined || localKey(v, e)) return;
     e.preventDefault();
     if (WINDOWS_CLIENT && e.code === "ControlLeft" && !e.repeat && !input.heldCtrl) {
+      // The lock keys go now, as for any first key after the focus came back: a lock key
+      // pressed while Ctrl waits must not find them still to synchronise.
+      input.send(input.withLocks(e, []));
       input.holdCtrl(e.timeStamp);
       return;
     }
