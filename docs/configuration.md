@@ -113,6 +113,11 @@ the server otherwise shows its VMs to no one before they sign in. Keep it on the
 an administration network that only the monitoring system reaches. It is off by default, and
 also works behind a connection broker.
 
+Behind a connection broker, the broker can also read the same metrics over the host's own
+connection to it (a `MetricsRequest` on the control stream), whether `[metrics] listen` is set or
+not: a host with no inbound port is monitored through its broker, which adds the labels saying
+which host it is.
+
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
 | `qdw_build_info` | info | `version`, `commit` | The server's version |

@@ -277,9 +277,13 @@ sequenceDiagram
     participant B as Broker
     participant H as Host
     participant Q as QEMU
-    H->>B: Control stream: Hello, Inventory, Page
+    H->>B: Control stream: Hello, Inventory
     loop Every 5 s, when the VMs change
         H->>B: Inventory
+    end
+    opt The broker reads the host's metrics
+        B->>H: MetricsRequest
+        H->>B: Metrics (OpenMetrics text)
     end
     U->>B: Sign in, open a VM
     Note over B: Authenticate the user, check access
@@ -715,7 +719,11 @@ and redirecting each USB transfer across the network suffers from its latency.
 
 The server counts its metrics all the time, at the cost of a few atomic operations, and serves
 them at `/metrics` only with `[metrics] listen`. The endpoint is a separate plain HTTP listener,
-apart from the HTTPS pages, so it also works behind a broker. The OpenMetrics text comes from
+apart from the HTTPS pages, so it also works behind a broker. A broker can also ask for the
+same text over the host's control stream (`MetricsRequest`, answered by `Metrics`), for a host
+that has no inbound port; the host answers from a task of its own, so that a slow broker never
+holds its control loop, and one request at a time, each answer given 10 s to be sent, so that a
+broker asking faster than its stream drains cannot pile up answers on the host. The OpenMetrics text comes from
 `prometheus-client`, the Prometheus project's Rust client. The list of metrics is in
 [docs/configuration.md](docs/configuration.md#metrics).
 
