@@ -18,7 +18,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow};
 use qdw_protocol::broker::v1::broker_client::BrokerClient;
 use qdw_protocol::broker::v1::{
-    BrokerMessage, Close, Connect, ConnectFailed, Hello, HostMessage, Inventory, Path,
+    BrokerMessage, Close, Connect, ConnectFailed, Hello, HostMessage, Inventory, Metrics, Path,
     RelayMessage, Vm, broker_message, connect_failed, host_message, relay_message,
 };
 use tokio::sync::mpsc;
@@ -168,6 +168,16 @@ async fn connected(
                     tokio::spawn(
                         relay(client.clone(), connect, vms.clone(), to_broker.clone()).instrument(span),
                     );
+                }
+                Ok(Some(BrokerMessage { message: Some(broker_message::Message::MetricsRequest(request)) })) => {
+                    // The same text as `/metrics`; sent from a task of its own, so that a full
+                    // queue to the broker never holds the control loop.
+                    let to_broker = to_broker.clone();
+                    tokio::spawn(async move {
+                        let text = crate::metrics::metrics().encode();
+                        let metrics = host_message::Message::Metrics(Metrics { id: request.id, text });
+                        let _ = to_broker.send(HostMessage { message: Some(metrics) }).await;
+                    });
                 }
                 // A message of a newer broker that this host does not know.
                 Ok(Some(_)) => {}
@@ -433,6 +443,7 @@ pub fn settings(
 mod tests {
     use std::pin::Pin;
 
+    use qdw_protocol::broker::v1::MetricsRequest;
     use qdw_protocol::broker::v1::broker_server::{Broker, BrokerServer};
     use qdw_protocol::v1::{ClientMessage, Hello as ClientHello, ServerMessage};
     use qdw_protocol::{Message, v1};
@@ -459,6 +470,8 @@ mod tests {
     struct TestBroker {
         seen: mpsc::Sender<Seen>,
         answer: mpsc::Sender<(Vec<ServerMessage>, Option<u32>)>,
+        /// The host's answer to the broker's MetricsRequest.
+        metrics: mpsc::Sender<Metrics>,
     }
 
     /// The host authenticated with a certificate (the TLS layer verified it against the test
@@ -533,8 +546,23 @@ mod tests {
                     may_shadow: false,
                 })),
             };
+            let request = BrokerMessage {
+                message: Some(broker_message::Message::MetricsRequest(MetricsRequest {
+                    id: 7,
+                })),
+            };
+            // The host's answer to the request, among what it sends next.
+            let metrics = self.metrics.clone();
+            tokio::spawn(async move {
+                while let Ok(Some(message)) = host.message().await {
+                    if let Some(host_message::Message::Metrics(m)) = message.message {
+                        let _ = metrics.send(m).await;
+                    }
+                }
+            });
             // The stream stays open after the Connect, as the host's connection does.
-            let stream = tokio_stream::iter([Ok(connect)]).chain(tokio_stream::pending());
+            let stream =
+                tokio_stream::iter([Ok(connect), Ok(request)]).chain(tokio_stream::pending());
             Ok(Response::new(Box::pin(stream)))
         }
 
@@ -598,6 +626,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let (seen_tx, mut seen) = mpsc::channel(1);
         let (answer_tx, mut answer) = mpsc::channel(1);
+        let (metrics_tx, mut metrics) = mpsc::channel(1);
         let identity = Identity::from_pem(key.cert.pem(), key.signing_key.serialize_pem());
         let state = dir.join("state");
         let hosts_ca = host_certificate(&state);
@@ -612,6 +641,7 @@ mod tests {
                 .add_service(BrokerServer::new(TestBroker {
                     seen: seen_tx,
                     answer: answer_tx,
+                    metrics: metrics_tx,
                 }))
                 .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
         );
@@ -652,6 +682,15 @@ mod tests {
             error.message
         );
         assert_eq!(close, Some(1000));
+        // The metrics, asked over the control stream: the text `/metrics` serves.
+        let metrics = metrics.recv().await.unwrap();
+        assert_eq!(metrics.id, 7);
+        assert!(
+            metrics.text.contains("qdw_broker_connected"),
+            "{}",
+            metrics.text
+        );
+        assert!(metrics.text.ends_with("# EOF\n"), "{}", metrics.text);
         vms.stop();
         std::fs::remove_dir_all(&dir).unwrap();
     }

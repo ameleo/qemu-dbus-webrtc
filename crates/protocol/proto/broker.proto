@@ -7,7 +7,7 @@
 // (draft-ietf-acme-device-attest: its key in the host's TPM).
 //
 // On `Control`, open as long as the host is connected, the host says who it is and which VMs it
-// has, and the broker asks it for connections. For each connection the host calls `Relay`, and
+// has, and the broker asks it for connections and for its metrics. For each connection the host calls `Relay`, and
 // the broker passes the messages of the user's signaling WebSocket both ways, unchanged.
 
 syntax = "proto3";
@@ -34,12 +34,14 @@ message HostMessage {
     Inventory inventory = 2;
     Page page = 3;
     ConnectFailed connect_failed = 4;
+    Metrics metrics = 5;
   }
 }
 
 message BrokerMessage {
   oneof message {
     Connect connect = 1;
+    MetricsRequest metrics_request = 2;
   }
 }
 
@@ -171,4 +173,20 @@ message Close {
   // The WebSocket close status the user's WebSocket closes with (RFC 6455 7.4.1): 1000 a normal
   // end, 1001 the host goes away, 1011 a failure.
   uint32 code = 1;
+}
+
+// The broker asks for the host's metrics, as a scrape of its `/metrics` would give them, so that
+// they can be read where the host has no inbound port: a Prometheus scrapes the broker, which
+// asks the host over this stream and adds the labels that say which host it is.
+message MetricsRequest {
+  // The broker's own, echoed in the answer.
+  uint64 id = 1;
+}
+
+// The host's answer to a MetricsRequest: its metrics in the OpenMetrics text format
+// (application/openmetrics-text; version=1.0.0), "# EOF" included, as `/metrics` serves them,
+// whether or not the host serves them there. They name VMs by UUID, never users.
+message Metrics {
+  uint64 id = 1;
+  string text = 2;
 }
