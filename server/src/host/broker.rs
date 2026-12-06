@@ -43,6 +43,9 @@ const CONNECT_TIME: Duration = Duration::from_secs(10);
 const CLOSE_TIME: Duration = Duration::from_secs(2);
 /// Messages waiting for the broker on a stream: the signalling is a few messages a second.
 const QUEUE: usize = 64;
+/// The longest a metrics answer waits for room in the queue to the broker: past it, the answer
+/// is dropped and the next request may be answered.
+const METRICS_SEND_TIME: Duration = Duration::from_secs(10);
 
 /// How the host reaches its broker.
 #[derive(Clone)]
@@ -154,6 +157,10 @@ async fn connected(
         "connected to the broker"
     );
     let _connected = crate::metrics::broker_connected();
+    // One metrics answer at a time: a request that comes while the last answer still waits to
+    // be sent is dropped, so that a broker asking faster than its stream drains cannot pile up
+    // tasks and encoded texts on the host.
+    let metrics_answer = Arc::new(tokio::sync::Semaphore::new(1));
     let mut check = tokio::time::interval(INVENTORY_INTERVAL);
     check.tick().await;
     loop {
@@ -170,13 +177,21 @@ async fn connected(
                     );
                 }
                 Ok(Some(BrokerMessage { message: Some(broker_message::Message::MetricsRequest(request)) })) => {
-                    // The same text as `/metrics`; sent from a task of its own, so that a full
-                    // queue to the broker never holds the control loop.
+                    // The same text as `/metrics`; encoded and sent from a task of its own, so that
+                    // a full queue to the broker never holds the control loop.
+                    let Ok(permit) = metrics_answer.clone().try_acquire_owned() else {
+                        debug!(id = request.id, "metrics request dropped: the last answer still waits");
+                        continue;
+                    };
                     let to_broker = to_broker.clone();
                     tokio::spawn(async move {
+                        let _permit = permit;
                         let text = crate::metrics::metrics().encode();
                         let metrics = host_message::Message::Metrics(Metrics { id: request.id, text });
-                        let _ = to_broker.send(HostMessage { message: Some(metrics) }).await;
+                        let answer = HostMessage { message: Some(metrics) };
+                        if tokio::time::timeout(METRICS_SEND_TIME, to_broker.send(answer)).await.is_err() {
+                            debug!(id = request.id, "metrics answer dropped: the broker did not take it");
+                        }
                     });
                 }
                 // A message of a newer broker that this host does not know.

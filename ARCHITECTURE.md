@@ -722,7 +722,8 @@ them at `/metrics` only with `[metrics] listen`. The endpoint is a separate plai
 apart from the HTTPS pages, so it also works behind a broker. A broker can also ask for the
 same text over the host's control stream (`MetricsRequest`, answered by `Metrics`), for a host
 that has no inbound port; the host answers from a task of its own, so that a slow broker never
-holds its control loop. The OpenMetrics text comes from
+holds its control loop, and one request at a time, each answer given 10 s to be sent, so that a
+broker asking faster than its stream drains cannot pile up answers on the host. The OpenMetrics text comes from
 `prometheus-client`, the Prometheus project's Rust client. The list of metrics is in
 [docs/configuration.md](docs/configuration.md#metrics).
 

@@ -177,7 +177,10 @@ message Close {
 
 // The broker asks for the host's metrics, as a scrape of its `/metrics` would give them, so that
 // they can be read where the host has no inbound port: a Prometheus scrapes the broker, which
-// asks the host over this stream and adds the labels that say which host it is.
+// asks the host over this stream and adds the labels that say which host it is. The host answers
+// one request at a time: one that comes while the previous answer still waits to be sent gets no
+// answer, nor does one whose answer the broker does not take within 10 s. A broker sends the next
+// request once it has the answer, or once it has given up on it.
 message MetricsRequest {
   // The broker's own, echoed in the answer.
   uint64 id = 1;
