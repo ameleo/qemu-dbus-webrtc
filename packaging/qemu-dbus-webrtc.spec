@@ -4,7 +4,7 @@
 # the CI's container has the network. The tarball's top directory is %{name}-%{version}.
 
 Name:           qemu-dbus-webrtc
-Version:        0.4.1
+Version:        0.4.2
 Release:        1%{?dist}
 Summary:        WebRTC console for QEMU virtual machines
 License:        MPL-2.0
@@ -80,6 +80,9 @@ install -d -m 0700 %{buildroot}%{_sysconfdir}/qemu-dbus-webrtc/tls
 %dir %attr(0700,root,root) %{_sysconfdir}/qemu-dbus-webrtc/tls
 
 %changelog
+* Sun Dec 06 2026 Mickaël Bourneuf <mickael.bourneuf@ameleo.fr> - 0.4.2-1
+- The host's metrics read by the connection broker over the control stream
+
 * Sat Dec 05 2026 Mickaël Bourneuf <mickael.bourneuf@ameleo.fr> - 0.4.1-1
 - AltGr from a Windows client into a Linux guest (@, € and the others typed)
 - TLS on aws-lc-rs with a hybrid post-quantum key exchange
