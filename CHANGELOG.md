@@ -3,6 +3,18 @@
 What each release brings. The packages are on the
 [releases page](https://github.com/ameleo/qemu-dbus-webrtc/releases).
 
+## 0.4.2 — 2026-12-06
+
+Host metrics read through the connection broker.
+
+### Added
+
+- **The broker can read the host's metrics over the host's own connection to it**
+  (`MetricsRequest`, answered by `Metrics`, on the control stream): the same OpenMetrics text as
+  `/metrics`, whether `[metrics] listen` is set or not, so that a host with no inbound port is
+  monitored through its broker. The host answers one request at a time, each answer given 10 s
+  to be sent.
+
 ## 0.4.1 — 2026-12-05
 
 AltGr from Windows clients into Linux guests, post-quantum TLS, the video encoders in a repository
