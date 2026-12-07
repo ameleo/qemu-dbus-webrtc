@@ -9,6 +9,16 @@ const $ = (id) => document.getElementById(id);
 const WORDS = {
   en: {
     console: "Console",
+    sessionControls: "Session controls",
+    hideControls: "Hide session controls",
+    controls: {
+      mic: "Mic", cam: "Camera", screens: "Monitors",
+      fullscreen: "Full screen", control: "Control", cad: "Ctrl+Alt+Del",
+      details: "Details", "reset-vm": "Hard reset", leave: "Disconnect",
+    },
+    windowed: "Exit full screen",
+    closeDetails: "Close connection details",
+    backToDesktops: "Back to desktops",
     connecting: "Connecting…",
     connectingTo: "Connecting to the virtual machine.",
     signIn: "Sign in",
@@ -78,7 +88,8 @@ const WORDS = {
     filesReady: (n) => `${n} ${n === 1 ? "file" : "files"} ready: paste in the virtual machine (Ctrl+V).`,
     filesNone: "Nothing to copy: no file in what was dropped.",
     info: {
-      quality: "Quality", levels: { good: "Good", fair: "Fair", poor: "Poor" },
+      waiting: "Waiting for video measurements…", measuring: "Measuring…",
+      quality: "Connection quality", levels: { good: "Good", fair: "Fair", poor: "Poor" },
       causes: {
         losses: "data lost on the network", slowNetwork: "slow network",
         unsteadyNetwork: "unsteady network", slowDecoding: "this computer decodes slowly",
@@ -105,6 +116,16 @@ const WORDS = {
   },
   fr: {
     console: "Console",
+    sessionControls: "Commandes de session",
+    hideControls: "Masquer les commandes de session",
+    controls: {
+      mic: "Micro", cam: "Caméra", screens: "Écrans",
+      fullscreen: "Plein écran", control: "Contrôle", cad: "Ctrl+Alt+Suppr",
+      details: "Détails", "reset-vm": "Reset forcé", leave: "Quitter",
+    },
+    windowed: "Réduire",
+    closeDetails: "Fermer les détails de la connexion",
+    backToDesktops: "Retour aux bureaux",
     connecting: "Connexion…",
     connectingTo: "Connexion à la machine virtuelle.",
     signIn: "Connexion",
@@ -174,7 +195,8 @@ const WORDS = {
     filesReady: (n) => `${n} ${n === 1 ? "fichier prêt" : "fichiers prêts"} : collez dans la machine virtuelle (Ctrl+V).`,
     filesNone: "Rien à copier : aucun fichier dans le dépôt.",
     info: {
-      quality: "Qualité", levels: { good: "Bonne", fair: "Moyenne", poor: "Faible" },
+      waiting: "En attente des mesures vidéo…", measuring: "Mesure en cours…",
+      quality: "Qualité de la connexion", levels: { good: "Bonne", fair: "Moyenne", poor: "Faible" },
       causes: {
         losses: "pertes sur le réseau", slowNetwork: "réseau lent",
         unsteadyNetwork: "réseau irrégulier", slowDecoding: "décodage lent sur ce poste",
@@ -231,14 +253,15 @@ const card = {
   show({ icon = "spin", title = "", text = "", actions = [], login = false }) {
     $("overlay").hidden = false;
     // Nothing of the session's over the card: the toolbar up, the details closed.
-    $("panel").hidden = true;
-    $("details").classList.remove("on");
-    power.close();
-    bar.el.classList.add("collapsed");
+    panel.toggle(false);
+    bar.setExpanded(false);
+    bar.el.inert = true;
     $("card-icon").className = icon === "spin" ? "spinner" : "";
     $("card-icon-path").setAttribute("d", icon === "spin" ? "" : ICONS[icon] || "");
     $("card-title").textContent = title;
     $("card-text").textContent = text;
+    $("card").dataset.state = icon;
+    $("card-portal-link").hidden = !fromPortal || icon === "power";
     $("login").hidden = !login;
     const box = $("card-actions");
     box.replaceChildren(...actions.map(([label, run, primary = true, danger = false]) => {
@@ -249,9 +272,10 @@ const card = {
       b.addEventListener("click", run);
       return b;
     }));
-    box.querySelector("button")?.focus();
+    if (login) $("login-user").focus();
+    else if (document.activeElement !== $("card-portal-link")) box.querySelector("button")?.focus();
   },
-  hide() { $("overlay").hidden = true; },
+  hide() { $("overlay").hidden = true; bar.el.inert = false; },
   shown: () => !$("overlay").hidden,
 };
 
@@ -271,40 +295,73 @@ const toast = {
   },
 };
 
-// The toolbar: collapsed to its tab, down while the pointer is over it, the details are open,
-// or for a moment when the session starts.
+// The toolbar hides after inactivity. Its handle is reachable at the top edge.
 const bar = {
   el: $("bar"),
   timer: null,
-  show(ms) {
+  setExpanded(expanded) {
     clearTimeout(this.timer);
-    this.el.classList.remove("collapsed");
+    this.el.classList.toggle("collapsed", !expanded);
+    $("bar-body").inert = !expanded;
+    $("bar-tab").setAttribute("aria-expanded", String(expanded));
+    tip("bar-tab", expanded ? T.hideControls : T.sessionControls);
+  },
+  show(ms) {
+    this.setExpanded(true);
     if (ms) this.timer = setTimeout(() => this.hide(), ms);
   },
   hide() {
     clearTimeout(this.timer);
-    if (!$("panel").hidden || !$("power-menu").hidden || this.el.matches(":hover")) return;
-    this.el.classList.add("collapsed");
+    if (!$("panel").hidden || this.el.matches(":hover, :focus-within")) return;
+    this.setExpanded(false);
   },
 };
-bar.el.addEventListener("pointerenter", () => bar.show());
-bar.el.addEventListener("pointerleave", () => { bar.timer = setTimeout(() => bar.hide(), 700); });
-$("bar-tab").addEventListener("click", () => {
-  $("bar-tab").blur();
-  if (bar.el.classList.contains("collapsed")) bar.show(); else bar.hide();
+const barTab = $("bar-tab");
+barTab.addEventListener("pointerenter", (event) => {
+  if (event.pointerType === "touch" || !bar.el.classList.contains("collapsed")) return;
+  if (!window.matchMedia("(hover: hover)").matches) return;
+  clearTimeout(bar.timer);
+  bar.timer = setTimeout(() => bar.show(), 200);
 });
-// The tools take no key: keys go to the guest.
-for (const b of document.querySelectorAll("#bar button, #panel button")) {
-  b.addEventListener("click", () => b.blur());
+barTab.addEventListener("pointerleave", () => {
+  if (bar.el.classList.contains("collapsed")) clearTimeout(bar.timer);
+});
+bar.el.addEventListener("pointerleave", () => { bar.timer = setTimeout(() => bar.hide(), 700); });
+bar.el.addEventListener("focusout", () => { bar.timer = setTimeout(() => bar.hide(), 700); });
+barTab.addEventListener("click", (event) => {
+  const opening = bar.el.classList.contains("collapsed");
+  if (!opening) panel.toggle(false);
+  bar.setExpanded(opening);
+  if (event.detail > 0) barTab.blur();
+});
+// Pointer users can return input directly to the guest. Keep keyboard focus for local controls.
+for (const b of document.querySelectorAll("#bar-body button, #panel button")) {
+  b.addEventListener("click", (event) => { if (event.detail > 0) b.blur(); });
 }
 // Tooltips.
 const tip = (id, text) => { $(id).title = text; $(id).setAttribute("aria-label", text); };
 tip("cad", T.cad);
 tip("details", T.details);
-tip("leave", T.leave);
+tip("panel-close", T.closeDetails);
+tip("reset-vm", T.resetTitle);
 tip("fullscreen", T.fullScreen);
-tip("bar-tab", T.console);
+$("bar-label").textContent = T.sessionControls;
+$("bar-body").setAttribute("aria-label", T.sessionControls);
+const fromPortal = /^\/portal\/(?:desktop|vm)\//.test(location.pathname);
+tip("leave", fromPortal ? T.backToDesktops : T.leave);
+for (const [id, label] of Object.entries(T.controls)) {
+  const text = document.createElement("span");
+  text.className = "tool-label";
+  text.textContent = label;
+  $(id).append(text);
+}
+const toolbarBody = $("bar-body");
+new ResizeObserver(() => {
+  document.documentElement.style.setProperty("--session-toolbar-height", `${toolbarBody.offsetHeight}px`);
+}).observe(toolbarBody);
+$("card-portal-link").textContent = T.backToDesktops;
 $("panel-title").textContent = T.details;
+$("panel-waiting").textContent = T.info.waiting;
 $("panel-tech-title").textContent = T.info.technical;
 $("login-user-label").textContent = T.user;
 $("login-password-label").textContent = T.password;
@@ -520,11 +577,10 @@ const session = {
   // The screen shows: the session is on.
   live() {
     if (this.phase === "live" || this.phase === "ended") return;
-    const first = this.phase === "connecting";
     this.phase = "live";
     this.attempt = 0;
     card.hide();
-    if (first) bar.show(2500);
+    bar.show(2500);
   },
   // The connection is lost: try again, a few times, then give up.
   lost(reason) {
@@ -592,6 +648,7 @@ const session = {
     mic.reset();
     pointer.reset();
     quality.reset();
+    power.offered([]);
   },
 };
 video.addEventListener("playing", () => session.live());
@@ -842,7 +899,7 @@ const localKey = (v, e) => LOCAL_KEYS.has(e.code) && !v.win.document.fullscreenE
 
 function listen(v) {
   v.win.addEventListener("keydown", (e) => {
-    if (card.shown()) return;   // a card over the screen: typing in the login form, or nothing
+    if (card.shown() || e.target.closest?.("#bar, #panel")) return;
     const scancode = e.code === "Pause" ? "Pause" : SCANCODES[e.code];
     if (scancode === undefined || localKey(v, e)) return;
     e.preventDefault();
@@ -904,6 +961,10 @@ function listen(v) {
     input.move = at;
   });
   video.addEventListener("pointerdown", (e) => {
+    // Its default action is cancelled below, so the focus would stay on a toolbar or panel
+    // control, whose keys the guest does not get: a click on the guest gives it the keyboard.
+    const focused = v.win.document.activeElement;
+    if (focused?.closest?.("#bar, #panel")) focused.blur();
     const button = BUTTONS[e.button];
     if (viewOnly()) return;
     if (pointer.relative) {
@@ -1469,25 +1530,28 @@ const quality = {
   // A list of the details panel, `id`: [label, value] rows; a value may be an element.
   rows(id, rows) {
     if ($("panel").hidden) return;
-    $(id).replaceChildren(...rows.flatMap(([label, value]) => {
+    $(id).replaceChildren(...rows.map(([label, value]) => {
+      const row = document.createElement("div");
       const dt = document.createElement("dt"), dd = document.createElement("dd");
       dt.textContent = label;
       if (value instanceof Node) dd.append(value); else dd.textContent = value;
-      return [dt, dd];
+      row.append(dt, dd);
+      return row;
     }));
   },
   // The panel before there is video to describe.
-  nothing(state) {
-    this.rows("panel-rows", [[T.rows.connection, state]]);
-    this.rows("panel-tech-rows", []);
+  showMeasurements(available) {
+    $("panel-waiting").hidden = available;
+    for (const id of ["panel-quality", "panel-rows", "panel-tech"]) $(id).hidden = !available;
   },
   async sample() {
     const peer = pc;
     if (!peer || session.phase !== "live") {
-      this.nothing(peer?.connectionState ?? "-");
+      this.showMeasurements(false);
       return;
     }
     const report = await peer.getStats();
+    if (peer !== pc || session.phase !== "live") return;
     let inbound = null, audio = null, pair = null;
     const codecs = new Map();
     // The video statistics of the screen shown, the first: not of another screen's track.
@@ -1500,7 +1564,7 @@ const quality = {
       if (s.type === "codec") codecs.set(s.id, s);
     });
     if (!inbound) {
-      this.nothing(peer.connectionState);
+      this.showMeasurements(false);
       return;
     }
     const last = this.last;
@@ -1550,21 +1614,28 @@ const quality = {
       const mark = document.createElement("span");
       mark.className = `level ${level}`;
       mark.textContent = i.levels[level];
-      levelText.append(mark, cause ? ` · ${i.causes[cause]}` : "");
+      levelText.append(mark);
+      if (cause) {
+        const reason = document.createElement("span");
+        reason.className = "quality-reason";
+        reason.textContent = i.causes[cause];
+        levelText.append(reason);
+      }
     } else {
-      levelText.textContent = "?";
+      levelText.textContent = i.measuring;
     }
     const name = codec ? codec.mimeType.replace(/^video\//, "") : null;
     const decoder = inbound.powerEfficientDecoder === true ? i.byGpu
       : inbound.powerEfficientDecoder === false ? i.byCpu : null;
     const estimate = control.estimate == null ? null : num(control.estimate / 1000);
+    this.showMeasurements(true);
+    this.rows("panel-quality", [[i.quality, levelText]]);
     this.rows("panel-rows", [
-      [i.quality, levelText],
       [i.responsiveness, total == null ? "?" : `${Math.round(total)} ms`],
       [i.picture, i.pictureValue(inbound.frameWidth || 0, inbound.frameHeight || 0, (inbound.framesPerSecond || 0).toFixed(0))],
       [i.bitrate, i.bitrateValue(num(kbps / 1000), estimate)],
-      [i.video, [name ? CODEC_NAMES[name] ?? name : "?", decoder].filter(Boolean).join(", ")],
       [i.sound, sound],
+      [i.video, [name ? CODEC_NAMES[name] ?? name : "?", decoder].filter(Boolean).join(", ")],
     ]);
     // For the support: the figures behind.
     const r = T.rows;
@@ -1945,6 +2016,8 @@ document.addEventListener("fullscreenchange", () => {
   $("fullscreen-path").setAttribute("d", full
     ? "M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5" : "M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5");
   tip("fullscreen", full ? T.fullScreenExit : T.fullScreen);
+  $("fullscreen").querySelector(".tool-label").textContent = full ? T.windowed : T.controls.fullscreen;
+  if (!card.shown()) bar.show(2500);
   if (!full) {
     navigator.keyboard?.unlock?.();
     screens.stop();
@@ -1959,39 +2032,11 @@ $("cad").addEventListener("click", () => {
 });
 for (const id of ["cad"]) if (shadow) $(id).hidden = true;
 
-// The VM's reset (PowerAction RESET = 1), when the server offers it to the user: none for a
-// shadow client, a user without the right, or a VM the server cannot reset. It sits with leaving,
-// under the same button: a menu then, with both; leaving at once otherwise. The reset is
-// confirmed first; the card over the screen keeps the keys from the guest meanwhile.
+// The host offers a reset only to authorized users and when the VM supports it.
 const RESET = 1;
 const power = {
-  reset: false,
   offered(actions) {
-    this.reset = actions.includes(RESET);
-    this.close();
-  },
-  open() {
-    panel.toggle(false);
-    const item = (label, run, danger = false) => {
-      const b = document.createElement("button");
-      b.type = "button";
-      b.setAttribute("role", "menuitem");
-      if (danger) b.className = "danger";
-      b.textContent = label;
-      b.addEventListener("click", () => { this.close(); run(); });
-      return b;
-    };
-    $("power-menu").replaceChildren(
-      item(T.leave, () => session.leave()),
-      item(T.reset, () => this.confirm(), true),
-    );
-    $("power-menu").hidden = false;
-    $("leave").classList.add("on");
-    bar.show();
-  },
-  close() {
-    $("power-menu").hidden = true;
-    $("leave").classList.remove("on");
+    $("reset-vm").hidden = !actions.includes(RESET);
   },
   confirm() {
     // A key held now would stay pressed in the guest: the card keeps the key's release from it.
@@ -2007,10 +2052,6 @@ const power = {
     else toast.show(T.resetDone);
   },
 };
-// A click elsewhere closes the menu.
-document.addEventListener("pointerdown", (e) => {
-  if (!$("power-menu").hidden && !e.target.closest("#power-menu, #leave")) power.close();
-});
 $("watching").hidden = !shadow;
 
 // A shadow client asks the guest's user for control, and gives it back; the server says what came
@@ -2054,21 +2095,20 @@ $("control").addEventListener("click", () => {
 
 const panel = {
   toggle(open = $("panel").hidden) {
-    if (open) power.close();
     $("panel").hidden = !open;
     $("details").classList.toggle("on", open);
+    $("details").setAttribute("aria-expanded", String(open));
     if (open) { bar.show(); quality.sample().catch(() => {}); } else bar.hide();
   },
 };
 $("details").addEventListener("click", () => panel.toggle());
 $("panel-close").addEventListener("click", () => panel.toggle(false));
+$("reset-vm").addEventListener("click", () => {
+  if (!$("reset-vm").hidden) power.confirm();
+});
 $("leave").addEventListener("click", () => {
-  if (power.reset) {
-    if ($("power-menu").hidden) power.open(); else power.close();
-    return;
-  }
-  panel.toggle(false);
-  session.leave();
+  if (fromPortal) location.assign($("card-portal-link").href);
+  else session.leave();
 });
 
 session.connect();
