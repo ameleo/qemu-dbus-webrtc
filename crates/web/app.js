@@ -348,7 +348,12 @@ tip("fullscreen", T.fullScreen);
 $("bar-label").textContent = T.sessionControls;
 $("bar-body").setAttribute("aria-label", T.sessionControls);
 const fromPortal = /^\/portal\/(?:desktop|vm)\//.test(location.pathname);
-tip("leave", fromPortal ? T.backToDesktops : T.leave);
+// An application that embeds this page (the desktop client) defines `qdwEmbedder` before the page
+// runs: `signalUrl`, the VM's signalling WebSocket, and `leave()`, called when the user leaves.
+// A browser cannot get it from the address: the page's policy runs its own script only, so a
+// link cannot point the signalling, and the account typed in, to another server.
+const embedder = typeof globalThis.qdwEmbedder?.signalUrl === "string" ? globalThis.qdwEmbedder : null;
+tip("leave", fromPortal || embedder ? T.backToDesktops : T.leave);
 for (const [id, label] of Object.entries(T.controls)) {
   const text = document.createElement("span");
   text.className = "tool-label";
@@ -553,7 +558,8 @@ const session = {
     if (this.phase !== "retrying") this.phase = "connecting";
     card.show({ title: this.phase === "retrying" ? T.reconnecting : T.connecting, text: T.connectingTo });
     newPeer();
-    const socket = new WebSocket(`wss://${location.host}${location.pathname.replace(/\/?$/, "/")}signal`);
+    const socket = new WebSocket(embedder?.signalUrl
+      ?? `wss://${location.host}${location.pathname.replace(/\/?$/, "/")}signal`);
     ws = socket;
     socket.binaryType = "arraybuffer";
     socket.onopen = () => {
@@ -2109,6 +2115,7 @@ $("reset-vm").addEventListener("click", () => {
 $("leave").addEventListener("click", () => {
   if (fromPortal) location.assign($("card-portal-link").href);
   else session.leave();
+  if (embedder) embedder.leave?.();
 });
 
 session.connect();
