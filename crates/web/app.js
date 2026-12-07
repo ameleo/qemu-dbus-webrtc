@@ -349,10 +349,12 @@ $("bar-label").textContent = T.sessionControls;
 $("bar-body").setAttribute("aria-label", T.sessionControls);
 const fromPortal = /^\/portal\/(?:desktop|vm)\//.test(location.pathname);
 // An application that embeds this page (the desktop client) defines `qdwEmbedder` before the page
-// runs: `signalUrl`, the VM's signalling WebSocket, and `leave()`, called when the user leaves.
+// runs: `signalUrl`, the VM's signalling WebSocket, or a function that resolves to it, called for
+// each connection (a single-use ticket each time), and `leave()`, called when the user leaves.
 // A browser cannot get it from the address: the page's policy runs its own script only, so a
 // link cannot point the signalling, and the account typed in, to another server.
-const embedder = typeof globalThis.qdwEmbedder?.signalUrl === "string" ? globalThis.qdwEmbedder : null;
+const embedder = ["string", "function"].includes(typeof globalThis.qdwEmbedder?.signalUrl)
+  ? globalThis.qdwEmbedder : null;
 tip("leave", fromPortal || embedder ? T.backToDesktops : T.leave);
 for (const [id, label] of Object.entries(T.controls)) {
   const text = document.createElement("span");
@@ -552,14 +554,24 @@ const session = {
   // Connections tried since the session last showed the screen.
   attempt: 0,
   timer: null,
+  // Counts the teardowns: a signalling URL that resolves after one is for a connection gone.
+  generation: 0,
   connect() {
     clearTimeout(this.timer);
     this.teardown();
     if (this.phase !== "retrying") this.phase = "connecting";
     card.show({ title: this.phase === "retrying" ? T.reconnecting : T.connecting, text: T.connectingTo });
+    const generation = this.generation;
+    const url = typeof embedder?.signalUrl === "function" ? embedder.signalUrl()
+      : embedder?.signalUrl ?? `wss://${location.host}${location.pathname.replace(/\/?$/, "/")}signal`;
+    Promise.resolve(url).then(
+      (signal) => { if (generation === this.generation) this.open(signal); },
+      () => { if (generation === this.generation) this.lost(T.lostText); },
+    );
+  },
+  open(signal) {
     newPeer();
-    const socket = new WebSocket(embedder?.signalUrl
-      ?? `wss://${location.host}${location.pathname.replace(/\/?$/, "/")}signal`);
+    const socket = new WebSocket(signal);
     ws = socket;
     socket.binaryType = "arraybuffer";
     socket.onopen = () => {
@@ -623,6 +635,7 @@ const session = {
   },
   // Close the connection, and forget what came on it.
   teardown() {
+    this.generation += 1;
     const socket = ws, peer = pc;
     ws = null;
     pc = null;
