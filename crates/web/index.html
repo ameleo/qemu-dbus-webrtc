@@ -12,8 +12,12 @@
 <video id="video" autoplay muted playsinline></video>
 <img id="cursor" alt="">
 
-<div id="bar" class="collapsed">
-  <div id="bar-body" role="toolbar">
+<div id="bar" class="collapsed" inert>
+  <button id="bar-tab" type="button" aria-controls="bar-body" aria-expanded="false">
+    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 10l7 7 7-7"/></svg>
+    <span id="bar-label"></span>
+  </button>
+  <div id="bar-body" role="group" inert>
     <div id="identity">
       <span id="quality"></span>
       <span id="vm-name"></span>
@@ -40,34 +44,36 @@
       <svg viewBox="0 0 24 24"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/></svg>
     </button>
     <span class="sep"></span>
-    <button id="details" class="tool" type="button">
-      <svg viewBox="0 0 24 24"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg>
+    <button id="details" class="tool" type="button" aria-controls="panel" aria-expanded="false">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-8h.01"/></svg>
+    </button>
+    <button id="reset-vm" class="tool danger" type="button" hidden>
+      <svg viewBox="0 0 24 24"><path d="M20 6v5h-5m5 0a8 8 0 1 0-1.6 6"/></svg>
     </button>
     <button id="leave" class="tool danger" type="button">
-      <svg viewBox="0 0 24 24"><path d="M12 3v9M6.3 6.3a8 8 0 1 0 11.4 0"/></svg>
+      <svg viewBox="0 0 24 24"><path d="M12 5H5v14h7m-2-7h10m-4-4 4 4-4 4"/></svg>
     </button>
   </div>
-  <button id="bar-tab" type="button"><svg viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg></button>
 </div>
 
-<aside id="panel" hidden>
+<aside id="panel" aria-labelledby="panel-title" hidden>
   <header><h2 id="panel-title"></h2>
     <button id="panel-close" class="tool" type="button"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
   </header>
-  <dl id="panel-rows"></dl>
-  <details id="panel-tech">
+  <p id="panel-waiting"></p>
+  <dl id="panel-quality" hidden></dl>
+  <dl id="panel-rows" hidden></dl>
+  <details id="panel-tech" hidden>
     <summary id="panel-tech-title"></summary>
     <dl id="panel-tech-rows"></dl>
   </details>
 </aside>
 
-<div id="power-menu" class="menu" role="menu" hidden></div>
-
 <div id="overlay">
-  <div id="card" role="dialog" aria-live="polite">
+  <div id="card" role="dialog" aria-labelledby="card-title" aria-describedby="card-text">
     <div id="card-icon" class="spinner"><svg viewBox="0 0 24 24"><path id="card-icon-path" d=""/></svg></div>
     <h1 id="card-title"></h1>
-    <p id="card-text"></p>
+    <p id="card-text" aria-live="polite"></p>
     <form id="login" hidden>
       <label><span id="login-user-label"></span><input id="login-user" autocomplete="username" required></label>
       <label><span id="login-password-label"></span><input id="login-password" type="password" autocomplete="current-password" required></label>
@@ -75,6 +81,7 @@
       <button id="login-submit" class="primary" type="submit"></button>
     </form>
     <div id="card-actions" class="actions"></div>
+    <a id="card-portal-link" class="portal-return" href="/portal/" hidden></a>
   </div>
 </div>
 

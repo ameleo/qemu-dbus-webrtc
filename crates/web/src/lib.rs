@@ -136,14 +136,20 @@ mod tests {
         assert_eq!(sample[0].1[1], ("style".into(), "a".into()));
     }
 
-    /// Every file the HTML refers to is one of the page's.
+    /// Every file the HTML refers to is one of the page's; a link (`<a href>`) leads to a page
+    /// of the same site, a path from its root, never another origin.
     #[test]
     fn every_file_the_html_names() {
         let html = file("index.html").unwrap().content;
         let mut named = Vec::new();
-        for (_, attributes) in tags(html) {
+        for (name, attributes) in tags(html) {
             for (attribute, value) in attributes {
-                if attribute == "src" || attribute == "href" {
+                if name == "a" && attribute == "href" {
+                    assert!(
+                        value.starts_with('/') && !value.starts_with("//"),
+                        "a link out of the site: {value}"
+                    );
+                } else if attribute == "src" || attribute == "href" {
                     assert!(file(&value).is_some(), "{value}");
                     named.push(value);
                 }
