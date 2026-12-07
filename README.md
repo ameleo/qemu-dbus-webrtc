@@ -70,7 +70,7 @@ especially welcome. To give feedback or contribute, see [CONTRIBUTING.md](CONTRI
 ### With the guest agent
 
 The guest agent implements the
-[ameleo-display-protocol](https://github.com/ameleo/ameleo-display-protocol) D-Bus interface.
+[qdw-agent-protocol](https://github.com/ameleo/qdw-agent-protocol) D-Bus interface.
 
 - **Clipboard:** text and images, in both directions.
 - **File copy and paste** in both directions, with Explorer's progress dialog (native client).
@@ -88,9 +88,9 @@ The guest agent implements the
 
 Agents, both under the GPL version 3:
 
-- [ameleo-display-agent-linux](https://github.com/ameleo/ameleo-display-agent-linux) for Linux
+- [qdw-agent-linux](https://github.com/ameleo/qdw-agent-linux) for Linux
   guests;
-- [ameleo-display-agent-win](https://github.com/ameleo/ameleo-display-agent-win) for Windows
+- [qdw-agent-win](https://github.com/ameleo/qdw-agent-win) for Windows
   guests. Client drives also need Dokany, and client printers need the agent's Print Support App
   (see its README).
 

@@ -881,7 +881,7 @@ mod tests {
     use super::*;
 
     /// The interfaces the server serves to the agent have the names of the agent's contract:
-    /// zbus takes them as literals, which could drift from `ameleo-display-protocol`.
+    /// zbus takes them as literals, which could drift from `qdw-agent-protocol`.
     #[test]
     fn host_interfaces_are_the_contract_s() {
         use qdw_qemu::agent::iface;
