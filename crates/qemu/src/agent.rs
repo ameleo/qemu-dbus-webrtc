@@ -8,7 +8,7 @@
 //! interfaces at `/fr/ameleo/Agent`, we export ours at `/fr/ameleo/Host`.
 //!
 //! The agent's contract (its port, paths, interfaces and their constants) comes from
-//! `ameleo-display-protocol`, the crate the agent itself is built on.
+//! `qdw-agent-protocol`, the crate the agent itself is built on.
 
 use std::os::unix::net::UnixStream as StdUnixStream;
 
@@ -16,7 +16,7 @@ use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use zbus::OwnedFd;
 
-pub use ameleo_display_protocol::{
+pub use qdw_agent_protocol::{
     AgentProxy, CameraProxy, ClipboardProxy, ConsentProxy, DriveProxy, FileClipboardProxy,
     HOST_PATH, MouseProxy, PORT_NAME, PrinterProxy, camera, camera_control, consent, drive,
     file_contents, iface, mime, printer,

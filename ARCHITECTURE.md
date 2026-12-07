@@ -636,7 +636,7 @@ not use MS-RDPEI, which has a listed patent.
 Clipboard, drives, printers and cameras need the optional guest agent, which provides what QEMU
 alone cannot: these devices as native Windows devices. It speaks D-Bus over a QEMU character
 device, and its contract is defined in
-[ameleo-display-protocol](https://github.com/ameleo/ameleo-display-protocol).
+[qdw-agent-protocol](https://github.com/ameleo/qdw-agent-protocol).
 
 ### Keyboard and mouse
 
