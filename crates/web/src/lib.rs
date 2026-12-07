@@ -145,10 +145,7 @@ mod tests {
         for (name, attributes) in tags(html) {
             for (attribute, value) in attributes {
                 if name == "a" && attribute == "href" {
-                    assert!(
-                        value.starts_with('/') && !value.starts_with("//"),
-                        "a link out of the site: {value}"
-                    );
+                    assert!(same_site(&value), "a link out of the site: {value}");
                 } else if attribute == "src" || attribute == "href" {
                     assert!(file(&value).is_some(), "{value}");
                     named.push(value);
@@ -158,6 +155,32 @@ mod tests {
         named.sort();
         assert_eq!(named, ["app.css", "app.js"]);
         assert!(file("../index.html").is_none());
+    }
+
+    /// Whether a link leads to a page of the same site: a path from its root, as browsers read
+    /// it (URL standard): tabs and newlines dropped, and in an https URL a backslash taken for a
+    /// slash, so that neither `/\host/` nor `/<tab>/host/` reaches another host.
+    fn same_site(value: &str) -> bool {
+        let path: String = value
+            .chars()
+            .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+            .collect::<String>()
+            .replace('\\', "/");
+        path.starts_with('/') && !path.starts_with("//")
+    }
+
+    /// The same-site rule refuses what browsers would read as another host.
+    #[test]
+    fn a_link_that_browsers_read_off_site_is_refused() {
+        assert!(same_site("/portal/"));
+        for off in [
+            "//example.org/",
+            "/\\example.org/",
+            "/\t/example.org/",
+            "https://example.org/",
+        ] {
+            assert!(!same_site(off), "{off:?}");
+        }
     }
 
     /// Scripts and styles from the page's own origin only: no hash, nonce or 'unsafe-…' source.

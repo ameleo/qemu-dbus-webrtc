@@ -961,6 +961,10 @@ function listen(v) {
     input.move = at;
   });
   video.addEventListener("pointerdown", (e) => {
+    // Its default action is cancelled below, so the focus would stay on a toolbar or panel
+    // control, whose keys the guest does not get: a click on the guest gives it the keyboard.
+    const focused = v.win.document.activeElement;
+    if (focused?.closest?.("#bar, #panel")) focused.blur();
     const button = BUTTONS[e.button];
     if (viewOnly()) return;
     if (pointer.relative) {
