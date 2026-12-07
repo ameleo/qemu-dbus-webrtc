@@ -350,7 +350,9 @@ $("bar-body").setAttribute("aria-label", T.sessionControls);
 const fromPortal = /^\/portal\/(?:desktop|vm)\//.test(location.pathname);
 // An application that embeds this page (the desktop client) defines `qdwEmbedder` before the page
 // runs: `signalUrl`, the VM's signalling WebSocket, or a function that resolves to it, called for
-// each connection (a single-use ticket each time), and `leave()`, called when the user leaves.
+// each connection (a single-use ticket each time), `leave()`, called when the user leaves, and
+// optionally `channels`, the labels of the data channels it serves itself (the printers, with
+// the client's own print system), handed to `channel(label, dataChannel)` as they open.
 // A browser cannot get it from the address: the page's policy runs its own script only, so a
 // link cannot point the signalling, and the account typed in, to another server.
 const embedder = ["string", "function"].includes(typeof globalThis.qdwEmbedder?.signalUrl)
@@ -494,6 +496,11 @@ function newPeer() {
     if (peer !== pc) return;
     channels[channel.label] = channel;
     channel.binaryType = "arraybuffer";
+    // A channel the embedding application serves: handed over, none of it read here.
+    if (embedder?.channels?.includes(channel.label) && typeof embedder.channel === "function") {
+      embedder.channel(channel.label, channel);
+      return;
+    }
     if (channel.label === "input") input.channel = channel;
     if (channel.label === "pointer") channel.onmessage = (event) => pointerUpdate(new Uint8Array(event.data));
     if (channel.label === "camera") {
