@@ -170,6 +170,7 @@ pub struct Metrics {
     pub bandwidth_estimate: Histogram,
     pub broker_connected: Gauge,
     guest_agents: Family<VmLabels, Gauge>,
+    usb_devices: Gauge,
     sessions_video: std::sync::Arc<SessionsVideo>,
     pub auth_failures: Counter,
     pub auth_wait: Histogram,
@@ -218,6 +219,7 @@ impl Metrics {
             bandwidth_estimate: Histogram::new(exponential_buckets(250_000.0, 2.0, 9)),
             broker_connected: Gauge::default(),
             guest_agents: Family::default(),
+            usb_devices: Gauge::default(),
             sessions_video: Default::default(),
             auth_failures: Counter::default(),
             // 1 ms to about 16 s.
@@ -231,6 +233,11 @@ impl Metrics {
             "session_video",
             "Viewer sessions open, by VM, role and the video they receive",
             SessionVideoMetric(metrics.sessions_video.clone()),
+        );
+        r.register(
+            "usb_devices",
+            "Client USB devices attached to the VMs",
+            metrics.usb_devices.clone(),
         );
         r.register(
             "vms_attached",
@@ -497,6 +504,11 @@ pub fn forget_vm(uuid: &str, attachment: u64, consoles: &[u32]) {
 /// An attachment to the VM `uuid` starts: the VM's series are now its own, until `forget_vm`.
 pub fn claim_vm(uuid: &str) -> u64 {
     metrics().claim(uuid)
+}
+
+/// A client's USB device attached to a VM, while this lasts.
+pub fn usb_device() -> Held {
+    Held::new(metrics().usb_devices.clone())
 }
 
 /// The host connected to its broker, while this lasts.

@@ -631,7 +631,7 @@ not use MS-RDPEI, which has a listed patent.
 | Printers | project format, modeled on MS-RDPEPC and MS-RDPEXPS | `printer` | no | full |
 | Cameras | project format, modeled on MS-RDPECAM; video on WebRTC tracks | `camera` | yes | full |
 | Smart cards | VSCard, to QEMU's `usb-ccid` | — | no | planned |
-| USB | usbredir, to QEMU's `usb-redir` | — | no | not planned |
+| USB | usbredir, to QEMU's `usb-redir` | `usb` | no | in progress |
 
 Clipboard, drives, printers and cameras need the optional guest agent, which provides what QEMU
 alone cannot: these devices as native Windows devices. It speaks D-Bus over a QEMU character
@@ -704,16 +704,33 @@ format, would reject the stream.
 
 ### Smart cards and USB
 
-Smart cards and USB devices will not go through the guest agent. QEMU emulates the device itself
-(a `usb-ccid` reader with a `ccid-card-passthru` card, or a `usb-redir` device), so the guest uses
-its own drivers, from the logon screen on. The server will relay the device protocol (VSCard,
-usbredir) between a data channel and a QEMU character device.
+Smart cards and USB devices do not go through the guest agent. QEMU emulates the device itself (a
+`usb-ccid` reader with a `ccid-card-passthru` card, or a `usb-redir` device), so the guest uses
+its own drivers, from the logon screen on. The server relays the device protocol (VSCard,
+usbredir) between a data channel and a QEMU character device, and reads none of it.
 
-Browsers reach neither: they have no access to PC/SC, and WebUSB blocks most device classes. Both
-therefore need the native client.
+Browsers reach neither: they have no access to PC/SC, and WebUSB blocks most device classes,
+security keys included. Both therefore need the native client.
 
-Generic USB redirection is not planned. The channels above cover what a desktop uses every day,
-and redirecting each USB transfer across the network suffers from its latency.
+USB redirection exists for what the other channels do not cover, first of all security keys
+(FIDO2, with their smart card and OTP functions). Each USB transfer crosses the network, so a
+device that makes many small ones works only on a link with a low latency.
+
+A VM has a fixed number of USB slots: `usb-redir` devices whose character device is on the
+D-Bus display, named `org.qemu.usbredir` (see [USB devices](docs/guests.md#usb-devices)). A slot
+stays out of the guest's sight until it opens. The offer tells the client how many it may use
+(`usb_slots`): none for a shadow client, a user without the right (an account's `usb = true`, or
+the broker's `Connect.usb`), a server without accounts, or a VM without slots. The client offers a
+device (`UsbAttach`), the server opens a free slot (D-Bus `Register` with one end of a socket
+pair) and relays the bytes both ways (`UsbData`), in order, in pieces of at most 60 KiB. The client
+is the usbredir usb-host, QEMU the usb-guest. Closing the server's end of the socket takes the
+device out of the guest and frees the slot: when the client takes the device back (`UsbDetach`),
+when its session ends or another client takes it over. A slot that closes on QEMU's side is told
+to the client (`UsbDetached`).
+
+The vendor and product ids in `UsbAttach` are the client's word, kept in the audit trail
+(`USER_DEVICE`, `op=usb-attach` and `op=usb-detach`) and the logs. What the guest may take is
+decided by QEMU's usb-redir filter, which reads the device's own descriptors.
 
 ## Metrics
 

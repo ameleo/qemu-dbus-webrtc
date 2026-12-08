@@ -28,7 +28,9 @@ Clients authenticate with an account before the server starts or attaches to a V
 - a `user`;
 - a `password`, stored as an Argon2id hash;
 - the `vms` it may open, by UUID or name, or `"*"` for all;
-- optionally `power = true` (may reset the VM) and `shadow = true` (may shadow, with consent).
+- optionally `power = true` (may reset the VM), `shadow = true` (may shadow, with consent) and
+  `usb = true` (may attach its USB devices to the VM, see
+  [USB devices](guests.md#usb-devices)).
 
 `[auth] user` and `password` define one more account, for all VMs. A VM that no account names is
 open to none. When a client asks for a VM its account does not name, the server answers as if the

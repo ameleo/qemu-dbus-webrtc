@@ -2,7 +2,8 @@
 
 //! The users' sign-ins and sessions in the Linux audit trail, as sshd and login record theirs:
 //! `USER_AUTH` for each password checked, `USER_ACCT` for an access refused, `USER_LOGIN` and
-//! `USER_LOGOUT` around each session. auditd keeps them, `ausearch -m USER_LOGIN` finds them.
+//! `USER_LOGOUT` around each session; and `USER_DEVICE` for each USB device a client attaches to
+//! the VM, or takes back. auditd keeps them, `ausearch -m USER_LOGIN` finds them.
 //!
 //! The messages follow libaudit's `audit_log_acct_message` (linux-audit/audit-userspace,
 //! lib/audit_logging.c): `op=… acct="…" exe="…" hostname=? addr=… terminal=? res=success|failed`,
@@ -36,6 +37,7 @@ const USER_AUTH: u16 = 1100;
 const USER_ACCT: u16 = 1101;
 const USER_LOGIN: u16 = 1112;
 const USER_LOGOUT: u16 = 1113;
+const USER_DEVICE: u16 = 1137;
 
 /// netlink(7): the header's flags, and the type of the kernel's answer.
 const NLM_F_REQUEST: u16 = 0x1;
@@ -152,6 +154,7 @@ pub fn authenticated(account: &str, addr: Option<IpAddr>, ok: bool) {
 
 /// A client, past its sign-in (if the server has accounts), on its way to a session on a VM:
 /// what the audit trail says of it.
+#[derive(Clone)]
 pub struct Client {
     account: String,
     /// The VM's name, once known: the client's when it named the VM, QEMU's once attached.
@@ -241,6 +244,36 @@ pub struct Session {
     op: &'static str,
 }
 
+impl Session {
+    /// What records the devices the session's client attaches to the VM.
+    pub fn devices(&self) -> Devices {
+        Devices(self.client.clone())
+    }
+}
+
+/// The devices a client attaches to the VM, in the audit trail.
+#[derive(Clone)]
+pub struct Devices(Client);
+
+impl Devices {
+    /// A USB device of the client attached to the VM (`op=usb-attach`), refused (the same,
+    /// `res=failed`), or taken out (`op=usb-detach`). `device` is what the client says of it,
+    /// its vendor and product ids and its name (field `device`); `slot` the VM's usb-redir slot
+    /// it took (field `resrc`), `None` when it took none.
+    pub fn usb(&self, attach: bool, device: &str, slot: Option<&str>, ok: bool) {
+        let client = &self.0;
+        let [vm, uuid] = client.fields();
+        let fields = [
+            vm,
+            uuid,
+            ("device", Value::Encoded(device)),
+            ("resrc", slot.map_or(Value::Unknown, Value::Bare)),
+        ];
+        let op = if attach { "usb-attach" } else { "usb-detach" };
+        record(USER_DEVICE, op, &client.account, &fields, client.addr, ok);
+    }
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         let client = &self.client;
@@ -260,7 +293,7 @@ impl Drop for Session {
 enum Value<'a> {
     /// `encoded`: quoted, or in hexadecimal.
     Encoded(&'a str),
-    /// `alphanumeric` (a UUID): as it is.
+    /// `alphanumeric` (a UUID, an id): as it is.
     Bare(&'a str),
     Unknown,
 }
@@ -324,8 +357,12 @@ fn message(
     for (name, value) in fields {
         let value = match *value {
             Value::Encoded(value) => encode(&cut(value)),
-            // A UUID, written as it is; anything else in it, encoded.
-            Value::Bare(value) if value.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') => {
+            // A UUID or an id, written as it is; anything else in it, encoded.
+            Value::Bare(value)
+                if value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)) =>
+            {
                 String::from_utf8_lossy(&cut(value)).into_owned()
             }
             Value::Bare(value) => encode(&cut(value)),
@@ -515,6 +552,40 @@ mod tests {
         assert_eq!(
             message("password", "Jo Ann", &[], "\"x\"", None, false),
             "op=password acct=4A6F20416E6E exe=\"x\" hostname=? addr=? terminal=? res=failed"
+        );
+    }
+
+    #[test]
+    fn a_usb_device() {
+        assert_eq!(
+            message(
+                "usb-attach",
+                "alice",
+                &[
+                    ("vm", Value::Encoded("win11")),
+                    ("uuid", Value::Unknown),
+                    ("device", Value::Encoded("1050:0407 YubiKey")),
+                    ("resrc", Value::Bare("redir0")),
+                ],
+                "\"x\"",
+                None,
+                true
+            ),
+            "op=usb-attach acct=\"alice\" vm=\"win11\" uuid=? \
+             device=313035303A3034303720597562694B6579 resrc=redir0 \
+             exe=\"x\" hostname=? addr=? terminal=? res=success"
+        );
+        // Not an id: encoded.
+        assert!(
+            message(
+                "usb-attach",
+                "a",
+                &[("resrc", Value::Bare("a b"))],
+                "\"x\"",
+                None,
+                true
+            )
+            .contains(" resrc=612062 ")
         );
     }
 

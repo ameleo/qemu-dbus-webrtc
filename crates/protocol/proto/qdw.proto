@@ -168,6 +168,11 @@ message SessionDescription {
   // In the server's offer: the power actions the user may ask (Power). None for a shadow
   // client, a user without the right to, or a VM whose manager the server cannot ask.
   repeated PowerAction power_actions = 6;
+  // In the server's offer: how many USB devices the client may attach at once (the VM's
+  // usb-redir slots, data channel "usb"). 0 for a shadow client, a user without the right to,
+  // or a VM without slots: the client then offers none, and leaves its devices to its own
+  // machine.
+  uint32 usb_slots = 7;
 }
 
 // A TURN server, as WebRTC's RTCIceServer: the URIs it is reached at (RFC 7065:
@@ -940,4 +945,77 @@ message CameraControlValue {
   uint32 property = 3;
   uint32 mode = 4;
   int32 value = 5;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Data channel "usb", both ways, reliable and ordered: one UsbClientMessage (client to server)
+// or UsbServerMessage (server to client) per message.
+//
+// Client USB devices attached to the guest as USB devices, through QEMU's usb-redir: each
+// device takes one of the VM's usb-redir slots (character devices named "org.qemu.usbredir"
+// on the D-Bus display), and the client and QEMU speak the usbredir protocol over it
+// (https://gitlab.freedesktop.org/spice/usbredir, docs/usb-redirection-protocol.md), the
+// client as the usb-host, QEMU as the usb-guest. The server relays the bytes as they come
+// and reads none of them; QEMU's usb-redir filter, which reads the device's real descriptors,
+// decides what the guest takes.
+//
+// The client offers a device (UsbAttach), with an id of its choosing, unique in the
+// connection; the server answers UsbAttached once a slot took it, after which QEMU's usbredir
+// hello comes in UsbData, or UsbRefused. Either side ends it: the client with UsbDetach, the
+// server with UsbDetached when the slot closed (the VM stopped, QEMU dropped the device). The
+// device leaves the guest then. Only the user attaches devices, not shadow clients; when the
+// session ends or another client takes it over, its devices leave the guest.
+
+message UsbClientMessage {
+  oneof message {
+    UsbAttach attach = 1;
+    UsbData data = 2;
+    UsbDetach detach = 3;
+  }
+}
+
+message UsbServerMessage {
+  oneof message {
+    UsbAttached attached = 1;
+    UsbRefused refused = 2;
+    UsbData data = 3;
+    UsbDetached detached = 4;
+  }
+}
+
+// The client offers a device. Its vendor and product ids and its name are for the host's audit
+// trail and logs only: they are the client's word.
+message UsbAttach {
+  uint32 device = 1;
+  uint32 vendor_id = 2;
+  uint32 product_id = 3;
+  string name = 4;
+}
+
+// A slot took the device: usbredir bytes may flow.
+message UsbAttached {
+  uint32 device = 1;
+}
+
+// The device was not attached: no free slot, or not allowed. `reason` is for people.
+message UsbRefused {
+  uint32 device = 1;
+  string reason = 2;
+}
+
+// The client takes the device back.
+message UsbDetach {
+  uint32 device = 1;
+}
+
+// The device's slot closed: it left the guest.
+message UsbDetached {
+  uint32 device = 1;
+}
+
+// A piece of the device's usbredir stream, in order: the pieces end to end are the stream.
+// At most MAX_CHUNK (60 KiB) of bytes, so that a message fits a data channel's.
+message UsbData {
+  uint32 device = 1;
+  bytes bytes = 2;
 }
