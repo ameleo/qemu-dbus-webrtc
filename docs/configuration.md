@@ -136,6 +136,7 @@ which host it is.
 | `qdw_round_trip_seconds` | histogram | | Round-trip time to the clients, sampled every 5 s per session |
 | `qdw_bandwidth_estimate_bits_per_second` | histogram | | Bandwidth estimate (GCC), sampled every 5 s per session |
 | `qdw_broker_connected` | gauge | | 1 while the host is connected to its broker |
+| `qdw_usb_devices` | gauge | | Client USB devices attached to the VMs |
 | `qdw_guest_agent_connected` | gauge | `vm` | 1 while the VM's guest agent is connected |
 | `qdw_auth_failures_total` | counter | | Sign-ins refused for a wrong user or password |
 | `qdw_auth_wait_seconds` | histogram | | Time a sign-in waited for its turn to check a password: Argon2 runs a few at once, so a long wait means a flood of sign-ins |
