@@ -3,6 +3,41 @@
 What each release brings. The packages are on the
 [releases page](https://github.com/ameleo/qemu-dbus-webrtc/releases).
 
+## 0.5.0 — 2026-12-08
+
+USB devices of the client in the guest, client drive redirection removed, a reworked console bar.
+
+### Added
+
+- **USB redirection** (native client): a client's USB device in the guest, with the guest's own
+  drivers, first of all security keys (FIDO2, smart card, OTP). The server relays the usbredir
+  stream, unread, between the new `usb` data channel and the VM's QEMU `usb-redir` slots, whose
+  character device is on the D-Bus display, named `org.qemu.usbredir`. The VM's definition
+  decides: how many slots it has, and which devices its `<redirfilter>` lets in; the guest's own
+  policies then apply. Only the user of the session attaches devices, not a shadow client
+  (`SessionDescription.usb_slots`). New messages: `UsbClientMessage` and `UsbServerMessage`. Each
+  attach and detach goes to the audit trail (`USER_DEVICE`, `op=usb-attach`, `op=usb-detach`),
+  and the metric `qdw_usb_devices` counts the devices attached. Neither way holds more than a
+  budget of a device's bytes: past 1 MiB for the client the server stops reading the slot, past
+  4 MiB for QEMU it takes the device out (`UsbDetached`).
+
+### Changed
+
+- **The console's bar** folds behind a tab, out of the keyboard's way while folded; a reset
+  button replaces the power menu; the details panel shows the quality, the rows and the
+  technical rows apart. Opened from the broker's portal, the page links back to the desktops and
+  returns there on leave.
+- **The guest agent's contract** comes from `qdw-agent-protocol` v0.4.1 (renamed from
+  `ameleo-display-protocol`), with the same D-Bus interfaces; the agents are now `qdw-agent-win`
+  and `qdw-agent-linux`.
+
+### Removed
+
+- **Client drive redirection**: a client drive open to every guest application lets malware
+  spread too easily between the client and the guest. The `drive` data channel and the `Drive*`
+  messages are gone, and the server no longer serves `fr.ameleo.Host.Drive1` nor calls the
+  agent's `Drive1`. Clients built against the protocol must drop their drive code.
+
 ## 0.4.2 — 2026-12-06
 
 Host metrics read through the connection broker.
