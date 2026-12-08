@@ -4,7 +4,7 @@
 # the CI's container has the network. The tarball's top directory is %{name}-%{version}.
 
 Name:           qemu-dbus-webrtc
-Version:        0.4.2
+Version:        0.5.0
 Release:        1%{?dist}
 Summary:        WebRTC console for QEMU virtual machines
 License:        MPL-2.0
@@ -80,6 +80,11 @@ install -d -m 0700 %{buildroot}%{_sysconfdir}/qemu-dbus-webrtc/tls
 %dir %attr(0700,root,root) %{_sysconfdir}/qemu-dbus-webrtc/tls
 
 %changelog
+* Tue Dec 08 2026 Mickaël Bourneuf <mickael.bourneuf@ameleo.fr> - 0.5.0-1
+- USB redirection to the VM's usb-redir slots (security keys first)
+- Client drive redirection removed
+- Reworked console bar and details panel
+
 * Sun Dec 06 2026 Mickaël Bourneuf <mickael.bourneuf@ameleo.fr> - 0.4.2-1
 - The host's metrics read by the connection broker over the control stream
 
