@@ -18,7 +18,6 @@ use super::signalling::{Rights, Socket, close, receive, refuse, report_path, sen
 use crate::guest::cameras::{CamerasFollow, ViewerCameras};
 use crate::guest::clipboard::{ViewerClipboard, ViewerFollow};
 use crate::guest::consent::{Granted, Kind, Refused};
-use crate::guest::drives::{DrivesFollow, ViewerDrives};
 use crate::guest::printers::{PrintersFollow, ViewerPrinters};
 use crate::guest::usb::{UsbFollow, ViewerUsb};
 use crate::session::input::ViewerInput;
@@ -185,7 +184,6 @@ pub(crate) async fn viewer(
     };
     let (usb, usb_follow) = shared.usb.viewer(usb_allowed, session_audit.devices());
     let (clipboard, clip) = shared.clipboard.viewer();
-    let (drives, drives_follow) = shared.drives.viewer();
     let (printers, printers_follow) = shared.printers.viewer();
     let (cameras, cameras_follow) = shared.cameras.viewer();
     let mut state = ViewerState {
@@ -195,7 +193,6 @@ pub(crate) async fn viewer(
             shared.screens.iter().map(|s| s.head).collect(),
         ),
         clipboard,
-        drives,
         printers,
         cameras,
         usb,
@@ -216,7 +213,6 @@ pub(crate) async fn viewer(
                 pointer_mode: shared.pointer_mode.clone(),
                 encode_latency: shared.encode_latency.clone(),
                 clip,
-                drives: drives_follow,
                 printers: printers_follow,
                 cameras: cameras_follow,
                 usb: usb_follow,
@@ -288,7 +284,6 @@ pub(crate) async fn viewer(
             if let Err(e) = state.clipboard.release().await {
                 debug!(error = %format!("{e:#}"), "clipboard not released");
             }
-            state.drives.release().await;
             state.printers.release().await;
             state.cameras.release().await;
         };
@@ -407,7 +402,7 @@ const STOP_SEEN_TIME: std::time::Duration = std::time::Duration::from_secs(2);
 const LEAVE_TIME: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// How long the guest has to release what a session that ends held: keys, the clipboard,
-/// drives, printers, cameras.
+/// printers, cameras.
 const RELEASE_TIME: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The client hears of the bandwidth estimate at most this often.
@@ -427,12 +422,11 @@ fn video_bitrate(estimate: u32) -> u32 {
     ((f64::from(estimate.saturating_sub(AUDIO_BITRATE)) * VIDEO_SHARE) as u32).max(1)
 }
 
-/// What a viewer has of the guest: its keyboard and pointer, the clipboard, its drives and
-/// printers.
+/// What a viewer has of the guest: its keyboard and pointer, the clipboard, its printers,
+/// cameras and USB devices.
 struct ViewerState {
     input: ViewerInput,
     clipboard: ViewerClipboard,
-    drives: ViewerDrives,
     printers: ViewerPrinters,
     cameras: ViewerCameras,
     usb: ViewerUsb,
@@ -444,7 +438,6 @@ struct Follow {
     pointer_mode: watch::Receiver<bool>,
     encode_latency: watch::Receiver<Vec<Option<(std::time::Duration, std::time::Duration)>>>,
     clip: ViewerFollow,
-    drives: DrivesFollow,
     printers: PrintersFollow,
     cameras: CamerasFollow,
     usb: UsbFollow,
@@ -502,7 +495,6 @@ async fn run(
     let ViewerState {
         input,
         clipboard,
-        drives,
         printers,
         cameras,
         usb,
@@ -608,10 +600,10 @@ async fn run(
                     })).await?
                 }
                 // A shadow client's keyboard and pointer act only while the guest's user lets
-                // them; its clipboard, drives, printers, cameras and USB devices never do.
+                // them; its clipboard, printers, cameras and USB devices never do.
                 Some(Signal::Message(Channel::Input, _))
                     if !user && !controlling.as_ref().is_some_and(|control| !control.is_over()) => {}
-                Some(Signal::Message(Channel::Clipboard | Channel::Drive | Channel::Printer | Channel::Camera | Channel::Usb, _)) if !user => {}
+                Some(Signal::Message(Channel::Clipboard | Channel::Printer | Channel::Camera | Channel::Usb, _)) if !user => {}
                 Some(Signal::Message(Channel::Camera, bytes)) => {
                     if let Err(e) = cameras.message(&bytes).await {
                         warn!(error = %format!("{e:#}"), "camera");
@@ -651,11 +643,6 @@ async fn run(
                     Ok(_) => {}
                     Err(e) => warn!(error = %e, "undecodable control message"),
                 },
-                Some(Signal::Message(Channel::Drive, bytes)) => {
-                    if let Err(e) = drives.message(&bytes).await {
-                        warn!(error = %format!("{e:#}"), "drive");
-                    }
-                }
                 Some(Signal::Message(Channel::Printer, bytes)) => {
                     if let Err(e) = printers.message(&bytes).await {
                         warn!(error = %format!("{e:#}"), "printer");
@@ -684,7 +671,7 @@ async fn run(
                         send_microphone(*mic_wanted.borrow_and_update());
                     }
                 }
-                Some(Signal::Open(Channel::Input | Channel::Drive | Channel::Printer | Channel::Camera | Channel::Usb)) => {}
+                Some(Signal::Open(Channel::Input | Channel::Printer | Channel::Camera | Channel::Usb)) => {}
                 Some(Signal::Path(path)) => report_path(socket, path).await?,
                 Some(Signal::Estimate(estimate)) => {
                     // The user's bandwidth sets the bitrate of the video, which all viewers
@@ -753,8 +740,6 @@ async fn run(
                 send_all(session, Channel::Clipboard, clipboard.host_call(call));
             }
             Some(message) = follow.clip.outgoing.recv() => session.send(Channel::Clipboard, message),
-            Some(call) = follow.drives.calls.recv() => send_all(session, Channel::Drive, drives.call(call)),
-            Some(message) = follow.drives.outgoing.recv() => session.send(Channel::Drive, message),
             Some(call) = follow.printers.calls.recv() => send_all(session, Channel::Printer, printers.call(call)),
             Some(message) = follow.printers.outgoing.recv() => session.send(Channel::Printer, message),
             Some(call) = follow.cameras.calls.recv() => send_all(session, Channel::Camera, cameras.call(call, session)),

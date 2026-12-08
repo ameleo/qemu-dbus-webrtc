@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! The connection to the guest agent, which the clipboard, the drives, the printers and the
-//! cameras go through.
+//! The connection to the guest agent, which the clipboard, the printers and the cameras go
+//! through.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,7 +12,6 @@ use tracing::{info, warn};
 use crate::guest::cameras::Cameras;
 use crate::guest::clipboard::Clipboard;
 use crate::guest::consent::Consents;
-use crate::guest::drives::Drives;
 use crate::guest::printers::Printers;
 use crate::session::input::AgentMouse;
 
@@ -28,28 +27,26 @@ pub struct Users {
     pub link: tokio::sync::watch::Sender<Option<zbus::Connection>>,
     pub mouse: AgentMouse,
     pub clipboard: Arc<Clipboard>,
-    pub drives: Arc<Drives>,
     pub printers: Arc<Printers>,
     pub cameras: Arc<Cameras>,
     pub consents: Arc<Consents>,
 }
 
 /// Keep a connection to the guest agent: when the agent or the guest restarts, connect again
-/// once the guest opens the agent's port, and bring the drives, printers and cameras back.
-/// Runs until the VM is detached; without an agent device on the VM, there is no clipboard, no
-/// drives, no printers and no cameras.
+/// once the guest opens the agent's port, and bring the printers and cameras back. Runs until
+/// the VM is detached; without an agent device on the VM, there is no clipboard, no printers
+/// and no cameras.
 pub async fn run(vm: zbus::Connection, users: Users, uuid: String) {
     let Users {
         link,
         mouse,
         clipboard,
-        drives,
         printers,
         cameras,
         consents,
     } = &users;
     loop {
-        let host = |builder| consents.serve(printers.serve(drives.serve(clipboard.serve(builder))));
+        let host = |builder| consents.serve(printers.serve(clipboard.serve(builder)));
         match agent::connect(&vm, host).await {
             Ok(mut agent) => {
                 let connection = agent.connection.clone();
@@ -61,9 +58,6 @@ pub async fn run(vm: zbus::Connection, users: Users, uuid: String) {
                 let _attached = Attached(users.clone());
                 if let Err(e) = mouse.attach(&connection).await {
                     warn!(error = %format!("{e:#}"), "guest agent pointer: the QEMU tablet instead");
-                }
-                if let Err(e) = drives.attach(&connection).await {
-                    warn!(error = %format!("{e:#}"), "guest agent drives");
                 }
                 if let Err(e) = printers.attach(&connection).await {
                     warn!(error = %format!("{e:#}"), "guest agent printers");
@@ -89,9 +83,7 @@ pub async fn run(vm: zbus::Connection, users: Users, uuid: String) {
             }
             Err(e) if e.is::<agent::NoDevice>() => {
                 consents.absent();
-                info!(
-                    "no guest agent device on this VM: no clipboard, no drives, no printers, no cameras"
-                );
+                info!("no guest agent device on this VM: no clipboard, no printers, no cameras");
                 return;
             }
             Err(e) => {
@@ -103,7 +95,7 @@ pub async fn run(vm: zbus::Connection, users: Users, uuid: String) {
 }
 
 /// Tell the guest agent, if there is one, that the user left (`Agent1.Reset`): it lets go of
-/// what the user's client brought (clipboard, drives, printers, cameras) and decides whether
+/// what the user's client brought (clipboard, printers, cameras) and decides whether
 /// and how to lock the guest's session.
 pub async fn user_left(agent: &tokio::sync::watch::Receiver<Option<zbus::Connection>>) {
     let Some(connection) = agent.borrow().clone() else {
@@ -127,7 +119,6 @@ impl Drop for Attached {
         users.consents.detach();
         users.link.send_replace(None);
         users.clipboard.detach();
-        users.drives.detach();
         users.printers.detach();
         users.cameras.detach();
         users.mouse.detach();

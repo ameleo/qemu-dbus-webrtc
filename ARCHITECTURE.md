@@ -51,7 +51,7 @@ The server's modules:
 |---|---|
 | `vms` | VM managers (libvirt, Proxmox VE, static list), attaching to a VM, the display loop |
 | `session` | HTTPS server and signaling, each viewer's peer connection, input, screen layout, sound |
-| `guest` | Features that go through the guest agent: clipboard, drives, printers, cameras, consent |
+| `guest` | Features that go through the guest agent: clipboard, printers, cameras, consent; and USB devices, through QEMU |
 | `network` | STUN, TURN credentials, the shared UDP port |
 | `host` | Accounts, the server's certificate, the connection broker and the host's attested certificate |
 | `metrics` | The metrics and their `/metrics` endpoint |
@@ -517,13 +517,13 @@ Edge), it can show each screen in its own window on its own monitor.
 ### One controlling client
 
 One client controls the session at a time, as with RDP. Its keyboard and pointer, clipboard,
-microphone, drives and printers are connected to the guest, and the guest resolution follows its
+microphone and printers are connected to the guest, and the guest resolution follows its
 window. A new client takes over the session, and the previous one is ended with a reason.
 
 ### When the user leaves
 
 When the user leaves, the server tells the guest agent (`Agent1.Reset`). The agent releases what
-the client brought (clipboard, drives, printers, cameras) and locks the guest's session if a user
+the client brought (clipboard, printers, cameras) and locks the guest's session if a user
 is logged on. Whether and how to lock is the agent's decision, not the server's. Without an
 agent, nothing happens.
 
@@ -581,8 +581,8 @@ sequenceDiagram
 ```
 
 Nothing of the guest reaches the shadow client before the user agrees. With control granted, its
-keyboard and pointer act in the guest alongside the user's. It never gets the clipboard, drives,
-printers or cameras.
+keyboard and pointer act in the guest alongside the user's. It never gets the clipboard, printers,
+cameras or USB devices.
 
 While consent lasts, the agent shows who watches or controls, with a way to stop. Consent ends
 when the user stops it, the session locks, or the signed-in user changes. The server then ends
@@ -629,13 +629,15 @@ not use MS-RDPEI, which has a listed patent.
 | Cursor shape | project format | `pointer` | yes | yes |
 | Monitor layout, resize | project format, modeled on MS-RDPEDISP | `control` | one monitor | several |
 | Clipboard | project format, modeled on MS-RDPECLIP | `clipboard` | text, images | full, files included |
-| Drives | project format, modeled on MS-RDPEFS | `drive` | no | full |
 | Printers | project format, modeled on MS-RDPEPC and MS-RDPEXPS | `printer` | no | full |
 | Cameras | project format, modeled on MS-RDPECAM; video on WebRTC tracks | `camera` | yes | full |
 | Smart cards | VSCard, to QEMU's `usb-ccid` | — | no | planned |
 | USB | usbredir, to QEMU's `usb-redir` | `usb` | no | yes |
 
-Clipboard, drives, printers and cameras need the optional guest agent, which provides what QEMU
+There is no drive redirection: a client drive open to every guest application would let malware
+spread too easily between the client and the guest.
+
+Clipboard, printers and cameras need the optional guest agent, which provides what QEMU
 alone cannot: these devices as native Windows devices. It speaks D-Bus over a QEMU character
 device, and its contract is defined in
 [qdw-agent-protocol](https://github.com/ameleo/qdw-agent-protocol).
@@ -659,19 +661,6 @@ A browser page cannot watch the local clipboard. It reads it when it gains focus
 to the guest if it changed. Browsers only expose the clipboard to pages served over HTTPS, which
 the server always uses.
 
-### Drives
-
-Drive redirection follows RDP:
-
-1. The client announces its drives.
-2. The guest agent mounts each one on a drive letter, with Dokany.
-3. Every file operation of a guest application is forwarded to the client as it happens, with
-   Windows' own parameters. The client answers with an NTSTATUS.
-
-None of the client's files are cached in the guest. The server rejects paths containing `..`
-before forwarding them, and removes a viewer's drives when it disconnects. A read or write
-carries up to 1 MiB, split across data channel messages.
-
 ### Printers
 
 Printer redirection follows RDP's Easy Print:
@@ -685,7 +674,7 @@ Printer redirection follows RDP's Easy Print:
 4. The guest is told whether the client could print the job.
 
 The driver's settings dialog opens on the client, and the guest keeps the user's choices.
-Capabilities, tickets and job data are split like drive reads.
+Capabilities, tickets and job data are split into data channel messages of at most 60 KiB.
 
 ### Cameras
 

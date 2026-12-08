@@ -892,10 +892,6 @@ mod tests {
             iface::HOST_FILE_CLIPBOARD
         );
         assert_eq!(
-            crate::guest::drives::HostDrive::name().as_str(),
-            iface::HOST_DRIVE
-        );
-        assert_eq!(
             crate::guest::printers::HostPrinter::name().as_str(),
             iface::HOST_PRINTER
         );
