@@ -31,7 +31,7 @@ use str0m::media::{
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, CandidateKind, Event, IceConnectionState, Input, Output, Rtc};
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, mpsc};
 use tracing::{debug, info, warn};
 
 use qdw_protocol::MAX_CAMERA_STREAMS;
@@ -91,7 +91,8 @@ enum Command {
         pts: Duration,
         data: Arc<[u8]>,
     },
-    Send(Channel, Vec<u8>),
+    /// A data channel message, with what it holds until the channel takes it.
+    Send(Channel, Vec<u8>, Option<OwnedSemaphorePermit>),
     Answer(String),
     Candidate(String),
     CameraKeyframe(String),
@@ -428,7 +429,16 @@ impl Peer {
 
     /// Send a message on a data channel: it waits for the channel to open, and for room.
     pub fn send(&self, channel: Channel, message: Vec<u8>) {
-        let _ = self.commands.send(Command::Send(channel, message));
+        let _ = self.commands.send(Command::Send(channel, message, None));
+    }
+
+    /// Send a message on a data channel, holding `held` until the channel takes it: until it is
+    /// in str0m's send buffer, whose size is bounded, or the session ends. A sender that waits
+    /// for its permits keeps no more than its budget of bytes waiting here.
+    pub fn send_held(&self, channel: Channel, message: Vec<u8>, held: OwnedSemaphorePermit) {
+        let _ = self
+            .commands
+            .send(Command::Send(channel, message, Some(held)));
     }
 
     /// What the client reports of its reception is logged as it comes, at debug level.
@@ -625,8 +635,9 @@ struct State {
     channels: HashMap<ChannelId, Channel>,
     /// The open data channels.
     open: HashMap<Channel, ChannelId>,
-    /// The messages for each channel, in order, until it takes them.
-    outgoing: HashMap<Channel, VecDeque<Vec<u8>>>,
+    /// The messages for each channel, in order, until it takes them, with what each holds
+    /// until then.
+    outgoing: HashMap<Channel, VecDeque<Outgoing>>,
     signals: mpsc::UnboundedSender<Signal>,
     keyframe: Box<dyn Fn(usize) + Send + Sync>,
     paused: Arc<AtomicBool>,
@@ -654,6 +665,9 @@ struct State {
     received: u64,
     feedback: HashMap<Mid, (u64, u64)>,
 }
+
+/// A data channel message waiting for its channel, with what it holds until then.
+type Outgoing = (Vec<u8>, Option<OwnedSemaphorePermit>);
 
 async fn run(
     mut state: State,
@@ -793,7 +807,7 @@ impl State {
                     debug!(error = %e, "sound not sent");
                 }
             }
-            Command::Send(channel, message) => {
+            Command::Send(channel, message, held) => {
                 if message.len() > MAX_BUFFERED {
                     warn!(
                         ?channel,
@@ -801,7 +815,10 @@ impl State {
                         "data channel message too large"
                     );
                 } else {
-                    self.outgoing.entry(channel).or_default().push_back(message);
+                    self.outgoing
+                        .entry(channel)
+                        .or_default()
+                        .push_back((message, held));
                 }
             }
             Command::Answer(sdp) => {
@@ -837,7 +854,7 @@ impl State {
     /// Give a data channel one message waiting for it, if one has room: true if one went.
     fn write_outgoing(&mut self) -> Result<bool> {
         for (channel, queue) in &mut self.outgoing {
-            let (Some(&id), Some(message)) = (self.open.get(channel), queue.front()) else {
+            let (Some(&id), Some((message, _))) = (self.open.get(channel), queue.front()) else {
                 continue;
             };
             let Some(mut handle) = self.rtc.channel(id) else {

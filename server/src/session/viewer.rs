@@ -759,7 +759,14 @@ async fn run(
             Some(message) = follow.printers.outgoing.recv() => session.send(Channel::Printer, message),
             Some(call) = follow.cameras.calls.recv() => send_all(session, Channel::Camera, cameras.call(call, session)),
             Some(message) = follow.cameras.outgoing.recv() => session.send(Channel::Camera, message),
-            Some(event) = follow.usb.events.recv() => send_all(session, Channel::Usb, usb.event(event)),
+            Some(event) = follow.usb.events.recv() => {
+                for (message, held) in usb.event(event) {
+                    match held {
+                        Some(held) => session.send_held(Channel::Usb, message, held),
+                        None => session.send(Channel::Usb, message),
+                    }
+                }
+            }
             Some((action, result)) = power_done.recv() => {
                 let error = match result {
                     Ok(()) => {

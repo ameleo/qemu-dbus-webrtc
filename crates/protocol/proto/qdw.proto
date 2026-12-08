@@ -1008,7 +1008,8 @@ message UsbDetach {
   uint32 device = 1;
 }
 
-// The device's slot closed: it left the guest.
+// The device left the guest: its slot closed on QEMU's side, or the server took it out because
+// more than 4 MiB the client sent for it were waiting for QEMU.
 message UsbDetached {
   uint32 device = 1;
 }

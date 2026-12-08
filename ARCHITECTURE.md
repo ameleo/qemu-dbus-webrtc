@@ -731,6 +731,12 @@ device out of the guest and frees the slot: when the client takes the device bac
 when its session ends or another client takes it over. A slot that closes on QEMU's side is told
 to the client (`UsbDetached`).
 
+No byte is dropped, which would break the stream, and neither way holds more than a budget of
+a device's bytes. What QEMU writes waits for the client's connection to take it: past 1 MiB
+waiting, the server stops reading the slot, and QEMU waits in turn. What the client sends cannot
+wait without holding up its other channels: past 4 MiB waiting for QEMU, the server takes the
+device out and tells the client (`UsbDetached`).
+
 The vendor and product ids in `UsbAttach` are the client's word, kept in the audit trail
 (`USER_DEVICE`, `op=usb-attach` and `op=usb-detach`) and the logs. What the guest may take is
 decided by QEMU's usb-redir filter, which reads the device's own descriptors.
