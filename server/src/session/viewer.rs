@@ -20,6 +20,7 @@ use crate::guest::clipboard::{ViewerClipboard, ViewerFollow};
 use crate::guest::consent::{Granted, Kind, Refused};
 use crate::guest::drives::{DrivesFollow, ViewerDrives};
 use crate::guest::printers::{PrintersFollow, ViewerPrinters};
+use crate::guest::usb::{UsbFollow, ViewerUsb};
 use crate::session::input::ViewerInput;
 use crate::session::layout::Size;
 use crate::session::pointer::{self, Pointer};
@@ -172,7 +173,17 @@ pub(crate) async fn viewer(
     let _video = crate::metrics::session_video(&shared.uuid, shadow);
     // In the audit trail once the session started (for a shadow client, once the guest's user
     // agreed), and out when this is dropped, however it ends.
-    let _audited = audited.session(shadow);
+    let session_audit = audited.session(shadow);
+    // The user's USB devices, as many at once as the VM has slots: the VM's definition decides
+    // (its usb-redir slots, and their filter), and the guest's own policies. Not a shadow
+    // client's.
+    let usb_allowed = !shadow;
+    let usb_slots = if usb_allowed {
+        shared.usb.slots().await
+    } else {
+        0
+    };
+    let (usb, usb_follow) = shared.usb.viewer(usb_allowed, session_audit.devices());
     let (clipboard, clip) = shared.clipboard.viewer();
     let (drives, drives_follow) = shared.drives.viewer();
     let (printers, printers_follow) = shared.printers.viewer();
@@ -187,6 +198,7 @@ pub(crate) async fn viewer(
         drives,
         printers,
         cameras,
+        usb,
     };
     let (user_id, taken_over) = user.unzip();
     // The session waits on calls to the VM: when the VM stops, one may only fail when its bus
@@ -207,6 +219,8 @@ pub(crate) async fn viewer(
                 drives: drives_follow,
                 printers: printers_follow,
                 cameras: cameras_follow,
+                usb: usb_follow,
+                usb_slots,
                 taken_over,
                 server_stopping,
                 // The VM's power actions, for a user who may ask them.
@@ -245,6 +259,9 @@ pub(crate) async fn viewer(
     // The peer connection goes first: nothing more of the guest reaches the client while it is
     // told the session ended, however slowly it reads.
     drop(session);
+    // Its USB devices leave the guest, their slots free for the next user (one who took the
+    // session over may be waiting for them): closing the slots' streams asks nothing of the VM.
+    state.usb.release();
     if let Ok(Departure::ConsentStopped) = ended {
         let reason = ended::Reason::ConsentStopped.into();
         let told = send(
@@ -418,6 +435,7 @@ struct ViewerState {
     drives: ViewerDrives,
     printers: ViewerPrinters,
     cameras: ViewerCameras,
+    usb: ViewerUsb,
 }
 
 /// What a viewer follows besides its connection.
@@ -429,6 +447,9 @@ struct Follow {
     drives: DrivesFollow,
     printers: PrintersFollow,
     cameras: CamerasFollow,
+    usb: UsbFollow,
+    /// How many USB devices the client may attach at once, as its offer says.
+    usb_slots: u32,
     /// For the user: another client took the session over. `None` for a shadow client.
     taken_over: Option<oneshot::Receiver<()>>,
     /// Turns true when the server stops.
@@ -484,6 +505,7 @@ async fn run(
         drives,
         printers,
         cameras,
+        usb,
     } = state;
     // Pointer updates wait for the pointer channel to open.
     let mut sent: Option<pointer::Sent> = None;
@@ -582,13 +604,14 @@ async fn run(
                         // A broker in front decides it, in the offer it relays.
                         relay_only: false,
                         power_actions: follow.power_actions.iter().map(|&a| a.into()).collect(),
+                        usb_slots: follow.usb_slots,
                     })).await?
                 }
                 // A shadow client's keyboard and pointer act only while the guest's user lets
-                // them; its clipboard, drives, printers and cameras never do.
+                // them; its clipboard, drives, printers, cameras and USB devices never do.
                 Some(Signal::Message(Channel::Input, _))
                     if !user && !controlling.as_ref().is_some_and(|control| !control.is_over()) => {}
-                Some(Signal::Message(Channel::Clipboard | Channel::Drive | Channel::Printer | Channel::Camera, _)) if !user => {}
+                Some(Signal::Message(Channel::Clipboard | Channel::Drive | Channel::Printer | Channel::Camera | Channel::Usb, _)) if !user => {}
                 Some(Signal::Message(Channel::Camera, bytes)) => {
                     if let Err(e) = cameras.message(&bytes).await {
                         warn!(error = %format!("{e:#}"), "camera");
@@ -638,6 +661,10 @@ async fn run(
                         warn!(error = %format!("{e:#}"), "printer");
                     }
                 }
+                Some(Signal::Message(Channel::Usb, bytes)) => match usb.message(&bytes).await {
+                    Ok(messages) => send_all(session, Channel::Usb, messages),
+                    Err(e) => warn!(error = %format!("{e:#}"), "usb"),
+                },
                 Some(Signal::Message(Channel::Pointer, _)) => {}
                 Some(Signal::Open(Channel::Pointer)) => {
                     let mut fresh = pointer::Sent::default();
@@ -657,7 +684,7 @@ async fn run(
                         send_microphone(*mic_wanted.borrow_and_update());
                     }
                 }
-                Some(Signal::Open(Channel::Input | Channel::Drive | Channel::Printer | Channel::Camera)) => {}
+                Some(Signal::Open(Channel::Input | Channel::Drive | Channel::Printer | Channel::Camera | Channel::Usb)) => {}
                 Some(Signal::Path(path)) => report_path(socket, path).await?,
                 Some(Signal::Estimate(estimate)) => {
                     // The user's bandwidth sets the bitrate of the video, which all viewers
@@ -732,6 +759,7 @@ async fn run(
             Some(message) = follow.printers.outgoing.recv() => session.send(Channel::Printer, message),
             Some(call) = follow.cameras.calls.recv() => send_all(session, Channel::Camera, cameras.call(call, session)),
             Some(message) = follow.cameras.outgoing.recv() => session.send(Channel::Camera, message),
+            Some(event) = follow.usb.events.recv() => send_all(session, Channel::Usb, usb.event(event)),
             Some((action, result)) = power_done.recv() => {
                 let error = match result {
                     Ok(()) => {

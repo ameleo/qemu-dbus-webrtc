@@ -66,3 +66,33 @@ Not taken further:
 Without GL on the host, the VM's virtio-gpu needs `gl` off. Before QEMU 11.2, it also needs
 `blob` off: without GL, QEMU 11.1 hands over file descriptor 0 for a blob resource instead of its
 memory.
+
+## USB devices
+
+A user's USB devices (with the native client) reach the guest through `usb-redir` slots, one
+device per slot. The VM's definition decides: without slots, a VM takes no USB device. Give the VM
+a USB controller and as many slots as devices a user may attach at once, each a `usb-redir` device
+whose character device is on the D-Bus display, named `org.qemu.usbredir`:
+
+```xml
+<controller type='usb' model='qemu-xhci'/>
+<redirdev bus='usb' type='dbus'>
+  <source channel='org.qemu.usbredir'/>
+</redirdev>
+<redirdev bus='usb' type='dbus'>
+  <source channel='org.qemu.usbredir'/>
+</redirdev>
+```
+
+A slot nobody uses is not on the guest's USB bus. Slots may also be added to a running VM
+(`virsh attach-device --live`): the server looks them up each time a device comes.
+
+To restrict what the guest may take, add a `<redirfilter>`: QEMU checks each device against it,
+from the device's own descriptors. For example, YubiKeys only:
+
+```xml
+<redirfilter>
+  <usbdev vendor='0x1050' allow='yes'/>
+  <usbdev allow='no'/>
+</redirfilter>
+```

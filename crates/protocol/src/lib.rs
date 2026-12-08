@@ -53,6 +53,10 @@ pub const PRINTER_CHANNEL: &str = "printer";
 /// The data channel of the client's cameras, both ways: [`v1::CameraMessage`] messages.
 pub const CAMERA_CHANNEL: &str = "camera";
 
+/// The data channel of the client's USB devices, both ways: [`v1::UsbClientMessage`] messages
+/// from the client, [`v1::UsbServerMessage`] messages from the server.
+pub const USB_CHANNEL: &str = "usb";
+
 /// The most a client's cameras stream at once, on as many receive-only H.264 tracks of the
 /// offer.
 pub const MAX_CAMERA_STREAMS: usize = 4;
@@ -64,7 +68,8 @@ pub const PRINTER_WINDOW: u32 = 1024 * 1024;
 /// The most a drive read or write carries: 1 MiB.
 pub const MAX_DRIVE_IO: u32 = 1024 * 1024;
 
-/// The largest data chunk of a [`v1::ClipboardData`] or [`v1::ClipboardFileData`]: 60 KiB.
+/// The largest data chunk of a [`v1::ClipboardData`], a [`v1::ClipboardFileData`] or a
+/// [`v1::UsbData`]: 60 KiB.
 /// A data channel message is 64 KiB at most, whole, when the other side announces no larger
 /// limit in its SDP (RFC 8841, and the server announces none); libwebrtc does not send a
 /// larger one. The 4 KiB left are for the message's other fields.

@@ -305,6 +305,7 @@ async fn start_in(
     let drives = drives::Drives::new();
     let printers = printers::Printers::new();
     let cameras = cameras::Cameras::new();
+    let usb = crate::guest::usb::Usb::new(vm_connection.clone());
     let consents = crate::guest::consent::Consents::new();
     // The guest's screens at the size and place of the user's monitors.
     let layout = layout::Layout::start(graphic.into_iter().map(|(_, _, c)| c).collect());
@@ -357,6 +358,7 @@ async fn start_in(
         drives: drives.clone(),
         printers: printers.clone(),
         cameras: cameras.clone(),
+        usb,
         layout: layout.clone(),
         user: Default::default(),
         agent,

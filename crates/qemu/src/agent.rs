@@ -12,9 +12,9 @@
 
 use std::os::unix::net::UnixStream as StdUnixStream;
 
+use crate::chardev::ChardevProxy;
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
-use zbus::OwnedFd;
 
 pub use qdw_agent_protocol::{
     AgentProxy, CameraProxy, ClipboardProxy, ConsentProxy, DriveProxy, FileClipboardProxy,
@@ -40,17 +40,6 @@ impl std::fmt::Display for NoDevice {
 }
 
 impl std::error::Error for NoDevice {}
-
-#[zbus::proxy(interface = "org.qemu.Display1.Chardev", default_service = "org.qemu")]
-trait Chardev {
-    fn register(&self, stream: OwnedFd) -> zbus::Result<()>;
-    #[zbus(property)]
-    fn name(&self) -> zbus::Result<String>;
-    /// Whether the guest has the port open: the agent opens it when it starts, and closes it
-    /// when it stops.
-    #[zbus(property, name = "FEOpened")]
-    fn fe_opened(&self) -> zbus::Result<bool>;
-}
 
 pub struct Agent {
     pub connection: zbus::Connection,
@@ -119,30 +108,12 @@ pub async fn connect(
     Ok(Agent { connection, port })
 }
 
-/// The character device of the agent: QEMU names its object after the device's label, so
-/// look it up by its name.
+/// The character device of the agent: QEMU names its object after the device's id, so look it
+/// up by its name.
 async fn find_chardev(vm: &zbus::Connection) -> Result<ChardevProxy<'static>> {
-    let manager = zbus::fdo::ObjectManagerProxy::builder(vm)
-        .destination("org.qemu")
-        .path("/org/qemu/Display1")
-        .build()
-        .await?;
-    for (path, interfaces) in manager.get_managed_objects().await? {
-        if !interfaces
-            .keys()
-            .any(|i| i.as_str() == "org.qemu.Display1.Chardev")
-        {
-            continue;
-        }
-        // Not cached: whether the port is open is asked when needed, never remembered.
-        let chardev = ChardevProxy::builder(vm)
-            .path(path)
-            .cache_properties(zbus::proxy::CacheProperties::No)
-            .build()
-            .await?;
-        if chardev.name().await? == PORT_NAME {
-            return Ok(chardev);
-        }
-    }
-    Err(NoDevice.into())
+    crate::chardev::named(vm, PORT_NAME)
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| NoDevice.into())
 }

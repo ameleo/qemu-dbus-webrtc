@@ -66,6 +66,8 @@ pub struct Shared {
     pub drives: Arc<Drives>,
     pub printers: Arc<Printers>,
     pub cameras: Arc<Cameras>,
+    /// The VM's usb-redir slots, for the user's USB devices.
+    pub usb: Arc<crate::guest::usb::Usb>,
     /// The size and place of the guest's screens.
     pub layout: Arc<Layout>,
     /// The user of the session.

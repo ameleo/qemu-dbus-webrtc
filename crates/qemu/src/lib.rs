@@ -4,7 +4,9 @@
 
 pub mod agent;
 pub mod audio;
+pub mod chardev;
 pub mod display;
 pub mod files;
 pub mod input;
 pub mod qmp;
+pub mod usbredir;
