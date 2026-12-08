@@ -64,6 +64,9 @@ especially welcome. To give feedback or contribute, see [CONTRIBUTING.md](CONTRI
 - **Audio** (Opus), and the microphone while a guest application records.
 - **Pause:** a hidden client window receives no video and costs no encoding. Audio continues.
 - **HTTPS only.** Browsers also require HTTPS for clipboard, microphone and camera access.
+- **USB redirection** (native client): a client's USB device in the guest, with the guest's own
+  drivers, first of all security keys (FIDO2, smart card, OTP). The VM's definition decides how
+  many devices it takes, and which ([docs/guests.md](docs/guests.md#usb-devices)).
 - **Metrics** for Prometheus, in the OpenMetrics text format: sessions, media paths, encoding,
   network (`[metrics] listen`, off by default).
 
@@ -169,7 +172,8 @@ The VM needs a D-Bus display. With libvirt, in the domain's `<devices>`:
 </channel>
 ```
 
-A host without GL needs `gl` off: see [docs/guests.md](docs/guests.md#a-host-without-gl).
+A host without GL needs `gl` off: see [docs/guests.md](docs/guests.md#a-host-without-gl). For
+USB redirection, add `usb-redir` slots: see [docs/guests.md](docs/guests.md#usb-devices).
 
 ### Build and run
 

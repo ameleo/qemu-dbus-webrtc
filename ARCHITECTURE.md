@@ -158,6 +158,8 @@ defined by the audit field dictionary, `?` when unknown.
 | | `consent` | A shadow client the guest's side did not let watch: no agent to ask, or its user said no, did not answer, or could not (nobody signed in, the session locked) |
 | `USER_LOGIN` | `login`, `shadow` | A session starts: for a shadow client, once the guest's user agreed |
 | `USER_LOGOUT` | `login`, `shadow` | The session ends, however it ends: a guard sends it when dropped |
+| `USER_DEVICE` | `usb-attach` | A client's USB device attached to the VM, or refused (`res=failed`): `device` is what the client says of it (vendor and product ids, name), `resrc` the slot it took, `?` when none |
+| | `usb-detach` | The device taken out: by the client, at the session's end, or when QEMU closed the slot |
 
 `USER_ACCT` comes after the sign-in when the server has accounts. A shadow client that leaves
 before the guest's user answers is not refused: nothing is recorded. `vm` is the name the client
@@ -631,7 +633,7 @@ not use MS-RDPEI, which has a listed patent.
 | Printers | project format, modeled on MS-RDPEPC and MS-RDPEXPS | `printer` | no | full |
 | Cameras | project format, modeled on MS-RDPECAM; video on WebRTC tracks | `camera` | yes | full |
 | Smart cards | VSCard, to QEMU's `usb-ccid` | — | no | planned |
-| USB | usbredir, to QEMU's `usb-redir` | `usb` | no | in progress |
+| USB | usbredir, to QEMU's `usb-redir` | `usb` | no | yes |
 
 Clipboard, drives, printers and cameras need the optional guest agent, which provides what QEMU
 alone cannot: these devices as native Windows devices. It speaks D-Bus over a QEMU character
