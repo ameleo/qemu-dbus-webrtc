@@ -631,7 +631,6 @@ not use MS-RDPEI, which has a listed patent.
 | Clipboard | project format, modeled on MS-RDPECLIP | `clipboard` | text, images | full, files included |
 | Printers | project format, modeled on MS-RDPEPC and MS-RDPEXPS | `printer` | no | full |
 | Cameras | project format, modeled on MS-RDPECAM; video on WebRTC tracks | `camera` | yes | full |
-| Smart cards | VSCard, to QEMU's `usb-ccid` | — | no | planned |
 | USB | usbredir, to QEMU's `usb-redir` | `usb` | no | yes |
 
 There is no drive redirection: a client drive open to every guest application would let malware
@@ -693,18 +692,21 @@ its answer. The client keeps the camera resolution from the first frame. Otherwi
 lower it while its bandwidth estimate ramps up, and the guest decoder, set up for the announced
 format, would reject the stream.
 
-### Smart cards and USB
+### USB
 
-Smart cards and USB devices do not go through the guest agent. QEMU emulates the device itself (a
-`usb-ccid` reader with a `ccid-card-passthru` card, or a `usb-redir` device), so the guest uses
-its own drivers, from the logon screen on. The server relays the device protocol (VSCard,
-usbredir) between a data channel and a QEMU character device, and reads none of it.
+USB devices do not go through the guest agent. QEMU's `usb-redir` device puts the client's device
+itself on the guest's USB bus, so the guest uses its own drivers, from the logon screen on. The
+server relays the usbredir protocol between a data channel and a QEMU character device, and reads
+none of it.
 
-Browsers reach neither: they have no access to PC/SC, and WebUSB blocks most device classes,
-security keys included. Both therefore need the native client.
+Browsers cannot do it: WebUSB blocks most device classes, security keys included. USB
+redirection therefore needs the native client.
 
 USB redirection exists for what the other channels do not cover, first of all security keys
-(FIDO2, with their smart card and OTP functions). Each USB transfer crosses the network, so a
+(FIDO2, with their smart card and OTP functions). Smart cards go the same way, in a USB reader
+(the reader of a laptop is a USB device too): there is no separate smart card channel. QEMU's
+emulated `usb-ccid` reader would only relay the card, without the key's FIDO2 and OTP functions,
+through a second protocol (VSCard) and its own client code. Each USB transfer crosses the network, so a
 device that makes many small ones works only on a link with a low latency.
 
 A VM has a fixed number of USB slots: `usb-redir` devices whose character device is on the
