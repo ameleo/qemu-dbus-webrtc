@@ -9,8 +9,16 @@
 //! Closing the slot's stream takes the device out of the guest: when the client takes it back,
 //! when its session ends, or when another client takes the session over. A slot that closes on
 //! QEMU's side (the VM stopped, usb-redir dropped the device) is told to the client.
+//!
+//! Neither way keeps more than a budget of a device's bytes, and none is dropped, which would
+//! break the stream. What QEMU writes waits for the client's connection to take it: the relay
+//! stops reading the slot while [`TO_CLIENT_BUDGET`] bytes wait, and QEMU then waits as well.
+//! What the client sends cannot wait without holding up its other channels: a device of which
+//! more than [`TO_QEMU_LIMIT`] bytes wait for QEMU (the guest stopped taking them, or the client
+//! sends what nobody asked for) is taken out.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
@@ -21,10 +29,20 @@ use qdw_protocol::v1::{
 use qdw_protocol::{MAX_CHUNK, Message as _};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tracing::{debug, info, warn};
 
 use crate::host::audit;
+
+/// The most bytes of a device QEMU wrote that wait for the client's connection to take them.
+/// Above what a fast link holds in flight (100 Mbit/s over 50 ms is 625 KB): the budget does not
+/// slow a device down below what the link carries.
+pub const TO_CLIENT_BUDGET: usize = 1024 * 1024;
+
+/// The most bytes of a device the client sent that wait for QEMU to read them. usbredir sends
+/// what the other side asked for: a guest asks for a few transfers at a time, of 64 KiB to
+/// 1 MiB for a disk, which QEMU reads as they come.
+pub const TO_QEMU_LIMIT: usize = 4 * 1024 * 1024;
 
 /// The VM's usb-redir slots, those this server holds among them.
 pub struct Usb {
@@ -115,11 +133,13 @@ pub struct UsbFollow {
 /// event of an earlier one, which the client took back, is dropped.
 #[derive(Debug)]
 pub enum Event {
-    /// Bytes QEMU wrote, for the client.
+    /// Bytes QEMU wrote, for the client: they hold as much of the device's budget
+    /// ([`TO_CLIENT_BUDGET`]) until the client's connection takes them.
     Data {
         device: u32,
         serial: u64,
         bytes: Vec<u8>,
+        held: OwnedSemaphorePermit,
     },
     /// The slot closed on QEMU's side.
     Closed { device: u32, serial: u64 },
@@ -128,10 +148,8 @@ pub enum Event {
 /// A device of the client in a slot.
 struct Attached {
     serial: u64,
-    /// The bytes for QEMU, to the relay. Unbounded, as the bytes from QEMU are: usbredir is
-    /// driven by the guest, and what each side sends answers the other's requests, or is the
-    /// device's own interrupt and isochronous data, which come at the device's pace.
-    to_qemu: mpsc::UnboundedSender<Vec<u8>>,
+    /// The bytes for QEMU, to the relay.
+    to_qemu: ToQemu,
     /// The relay, which holds the slot and its stream: aborted when the device goes, which
     /// closes the stream and frees the slot.
     relay: tokio::task::AbortHandle,
@@ -150,6 +168,60 @@ pub struct ViewerUsb {
     devices: HashMap<u32, Attached>,
     next_serial: u64,
     events: mpsc::UnboundedSender<Event>,
+}
+
+/// The bytes of a device for QEMU, to its relay, counted until written: at most
+/// [`TO_QEMU_LIMIT`] of them wait.
+struct ToQemu {
+    sender: mpsc::UnboundedSender<Vec<u8>>,
+    waiting: Arc<AtomicUsize>,
+}
+
+/// More bytes wait for QEMU than [`TO_QEMU_LIMIT`].
+#[derive(Debug, PartialEq)]
+struct Overloaded;
+
+impl ToQemu {
+    /// The sending side, and the relay's.
+    fn new() -> (Self, FromClient) {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let waiting = Arc::new(AtomicUsize::new(0));
+        let from_client = FromClient {
+            receiver,
+            waiting: waiting.clone(),
+        };
+        (Self { sender, waiting }, from_client)
+    }
+
+    /// Give the relay `bytes`, unless that makes too many wait. Only the viewer's loop adds
+    /// to the count, so the check holds.
+    fn send(&self, bytes: Vec<u8>) -> Result<(), Overloaded> {
+        let waiting = self.waiting.load(Ordering::Acquire);
+        if waiting.saturating_add(bytes.len()) > TO_QEMU_LIMIT {
+            return Err(Overloaded);
+        }
+        self.waiting.fetch_add(bytes.len(), Ordering::AcqRel);
+        // The relay gone, the device is already on its way out.
+        let _ = self.sender.send(bytes);
+        Ok(())
+    }
+}
+
+/// The relay's side of [`ToQemu`].
+struct FromClient {
+    receiver: mpsc::UnboundedReceiver<Vec<u8>>,
+    waiting: Arc<AtomicUsize>,
+}
+
+impl FromClient {
+    async fn recv(&mut self) -> Option<Vec<u8>> {
+        self.receiver.recv().await
+    }
+
+    /// `bytes` written to QEMU: they no longer wait.
+    fn written(&self, bytes: usize) {
+        self.waiting.fetch_sub(bytes, Ordering::AcqRel);
+    }
 }
 
 fn encode(message: usb_server_message::Message) -> Vec<u8> {
@@ -184,14 +256,24 @@ impl ViewerUsb {
                 vec![self.attach(attach).await]
             }
             Some(usb_client_message::Message::Data(UsbData { device, bytes })) => {
-                match self.devices.get(&device) {
-                    // The relay gone, the device is already on its way out.
-                    Some(attached) => {
-                        let _ = attached.to_qemu.send(bytes);
+                let Some(attached) = self.devices.get(&device) else {
+                    debug!(device, "usbredir bytes for no device");
+                    return Ok(Vec::new());
+                };
+                match attached.to_qemu.send(bytes) {
+                    Ok(()) => Vec::new(),
+                    Err(Overloaded) => {
+                        warn!(
+                            device = attached.described,
+                            limit = TO_QEMU_LIMIT,
+                            "USB device taken out: too many of its bytes wait for QEMU"
+                        );
+                        self.detach(device);
+                        vec![encode(usb_server_message::Message::Detached(UsbDetached {
+                            device,
+                        }))]
                     }
-                    None => debug!(device, "usbredir bytes for no device"),
                 }
-                Vec::new()
             }
             Some(usb_client_message::Message::Detach(detach)) => {
                 self.detach(detach.device);
@@ -228,7 +310,7 @@ impl ViewerUsb {
         let serial = self.next_serial;
         self.next_serial += 1;
         let slot = taken.id.clone();
-        let (to_qemu, from_client) = mpsc::unbounded_channel();
+        let (to_qemu, from_client) = ToQemu::new();
         let relay = tokio::spawn(relay(
             stream,
             from_client,
@@ -270,8 +352,9 @@ impl ViewerUsb {
         }
     }
 
-    /// An event of a device's slot: the messages it makes for the client.
-    pub fn event(&mut self, event: Event) -> Vec<Vec<u8>> {
+    /// An event of a device's slot: the messages it makes for the client, each with what it
+    /// holds of the device's budget until sent.
+    pub fn event(&mut self, event: Event) -> Vec<(Vec<u8>, Option<OwnedSemaphorePermit>)> {
         let current = |devices: &HashMap<u32, Attached>, device: u32, serial: u64| -> bool {
             devices.get(&device).is_some_and(|a| a.serial == serial)
         };
@@ -280,11 +363,12 @@ impl ViewerUsb {
                 device,
                 serial,
                 bytes,
+                held,
             } if current(&self.devices, device, serial) => {
-                vec![encode(usb_server_message::Message::Data(UsbData {
-                    device,
-                    bytes,
-                }))]
+                vec![(
+                    encode(usb_server_message::Message::Data(UsbData { device, bytes })),
+                    Some(held),
+                )]
             }
             Event::Closed { device, serial } if current(&self.devices, device, serial) => {
                 if let Some(attached) = self.devices.remove(&device) {
@@ -296,9 +380,12 @@ impl ViewerUsb {
                     self.audit
                         .usb(false, &attached.described, Some(&attached.slot), true);
                 }
-                vec![encode(usb_server_message::Message::Detached(UsbDetached {
-                    device,
-                }))]
+                vec![(
+                    encode(usb_server_message::Message::Detached(UsbDetached {
+                        device,
+                    })),
+                    None,
+                )]
             }
             // An earlier attachment's.
             _ => Vec::new(),
@@ -322,27 +409,37 @@ impl Drop for ViewerUsb {
 
 /// Relay a device's usbredir stream between its slot (`stream`) and the client: what the client
 /// sends comes in `from_client`, what QEMU writes goes out as events, in pieces of at most
-/// [`MAX_CHUNK`] bytes, each one data channel message. Holds the slot (`_taken`) until it ends:
-/// when the slot closes on QEMU's side (told as [`Event::Closed`]), or when aborted.
-async fn relay(
+/// [`MAX_CHUNK`] bytes, each one data channel message, within [`TO_CLIENT_BUDGET`]. Holds the
+/// slot (`_taken`) until it ends: when the slot closes on QEMU's side (told as
+/// [`Event::Closed`]), or when aborted.
+async fn relay<T>(
     stream: UnixStream,
-    mut from_client: mpsc::UnboundedReceiver<Vec<u8>>,
+    mut from_client: FromClient,
     events: mpsc::UnboundedSender<Event>,
     device: u32,
     serial: u64,
-    _taken: Taken,
+    _taken: T,
 ) {
     let (mut from_qemu, mut to_qemu) = stream.into_split();
+    // What QEMU wrote and the client's connection did not take yet: each piece holds as many
+    // permits as it has bytes. The events then hold at most the budget, and one piece.
+    let budget = Arc::new(Semaphore::new(TO_CLIENT_BUDGET));
     let reading = async {
         let mut buffer = vec![0; MAX_CHUNK];
         loop {
             match from_qemu.read(&mut buffer).await {
                 Ok(0) => break,
                 Ok(n) => {
+                    // Not read further until there is room: QEMU waits too. MAX_CHUNK fits
+                    // in u32, and the semaphore is never closed.
+                    let Ok(held) = budget.clone().acquire_many_owned(n as u32).await else {
+                        break;
+                    };
                     let event = Event::Data {
                         device,
                         serial,
                         bytes: buffer[..n].to_vec(),
+                        held,
                     };
                     if events.send(event).is_err() {
                         break;
@@ -361,6 +458,7 @@ async fn relay(
                 debug!(device, error = %e, "usb-redir slot write");
                 return;
             }
+            from_client.written(bytes.len());
         }
         // The viewer dropped the device: the relay is aborted next.
         std::future::pending::<()>().await;
@@ -385,5 +483,85 @@ mod tests {
             name: "YubiKey OTP+FIDO+CCID".into(),
         };
         assert_eq!(described(&attach), "1050:0407 YubiKey OTP+FIDO+CCID");
+    }
+
+    #[test]
+    fn bytes_for_qemu_wait_within_the_limit() {
+        let (to_qemu, from_client) = ToQemu::new();
+        let chunk = vec![0; MAX_CHUNK];
+        let fit = TO_QEMU_LIMIT / MAX_CHUNK;
+        for _ in 0..fit {
+            assert_eq!(to_qemu.send(chunk.clone()), Ok(()));
+        }
+        assert_eq!(to_qemu.send(chunk.clone()), Err(Overloaded));
+        // QEMU took one: there is room for one more.
+        from_client.written(MAX_CHUNK);
+        assert_eq!(to_qemu.send(chunk.clone()), Ok(()));
+        assert_eq!(to_qemu.send(chunk), Err(Overloaded));
+    }
+
+    /// What QEMU writes stops being read while the client's connection holds the budget, and
+    /// comes whole and in order once it takes it.
+    #[tokio::test]
+    async fn qemu_waits_for_the_client() {
+        let (ours, mut qemu) = UnixStream::pair().unwrap();
+        let (_to_qemu, from_client) = ToQemu::new();
+        let (events_tx, mut events) = mpsc::unbounded_channel();
+        tokio::spawn(relay(ours, from_client, events_tx, 1, 0, ()));
+        let sent: Vec<u8> = (0..3 * TO_CLIENT_BUDGET).map(|i| i as u8).collect();
+        let writer = {
+            let sent = sent.clone();
+            tokio::spawn(async move { qemu.write_all(&sent).await.map(|()| qemu) })
+        };
+
+        // Nothing taken: the events stop at the budget.
+        let mut held = Vec::new();
+        let mut received = Vec::new();
+        while let Ok(Some(event)) =
+            tokio::time::timeout(std::time::Duration::from_millis(200), events.recv()).await
+        {
+            let Event::Data { bytes, held: h, .. } = event else {
+                panic!("the slot closed");
+            };
+            received.extend_from_slice(&bytes);
+            held.push(h);
+        }
+        assert!(received.len() <= TO_CLIENT_BUDGET, "{}", received.len());
+        assert!(
+            received.len() > TO_CLIENT_BUDGET - MAX_CHUNK,
+            "{}",
+            received.len()
+        );
+
+        // Taken as it comes: the rest follows.
+        drop(held);
+        while received.len() < sent.len() {
+            match events.recv().await.unwrap() {
+                Event::Data { bytes, .. } => received.extend_from_slice(&bytes),
+                Event::Closed { .. } => panic!("the slot closed"),
+            }
+        }
+        assert!(received == sent);
+        writer.await.unwrap().unwrap();
+    }
+
+    /// What the client sends reaches QEMU, and no longer counts once written.
+    #[tokio::test]
+    async fn the_client_s_bytes_reach_qemu() {
+        let (ours, mut qemu) = UnixStream::pair().unwrap();
+        let (to_qemu, from_client) = ToQemu::new();
+        let (events_tx, _events) = mpsc::unbounded_channel();
+        tokio::spawn(relay(ours, from_client, events_tx, 1, 0, ()));
+        to_qemu.send(b"hello".to_vec()).unwrap();
+        let mut got = [0; 5];
+        qemu.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"hello");
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while to_qemu.waiting.load(Ordering::Acquire) != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the written bytes still counted");
     }
 }
