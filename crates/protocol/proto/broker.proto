@@ -103,9 +103,6 @@ message Connect {
   // The user may watch the VM's session as a shadow client (qdw.v1.Hello shadow), with the
   // consent of the user signed in to the guest, and ask to control it too.
   bool may_shadow = 6;
-  // The user may attach their USB devices to the VM (qdw.v1.UsbAttach). Ignored for a shadow
-  // client.
-  bool usb = 7;
 }
 
 message User {

@@ -169,9 +169,9 @@ message SessionDescription {
   // client, a user without the right to, or a VM whose manager the server cannot ask.
   repeated PowerAction power_actions = 6;
   // In the server's offer: how many USB devices the client may attach at once (the VM's
-  // usb-redir slots, data channel "usb"). 0 for a shadow client, a user without the right to,
-  // or a VM without slots: the client then offers none, and leaves its devices to its own
-  // machine.
+  // usb-redir slots, data channel "usb"). 0 for a shadow client or a VM without slots: the
+  // client then offers none, and leaves its devices to its own machine. The VM's definition
+  // decides whether its users attach USB devices, and which (its slots and their filter).
   uint32 usb_slots = 7;
 }
 

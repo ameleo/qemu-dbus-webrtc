@@ -718,10 +718,13 @@ device that makes many small ones works only on a link with a low latency.
 
 A VM has a fixed number of USB slots: `usb-redir` devices whose character device is on the
 D-Bus display, named `org.qemu.usbredir` (see [USB devices](docs/guests.md#usb-devices)). A slot
-stays out of the guest's sight until it opens. The offer tells the client how many it may use
-(`usb_slots`): none for a shadow client, a user without the right (an account's `usb = true`, or
-the broker's `Connect.usb`), a server without accounts, or a VM without slots. The client offers a
-device (`UsbAttach`), the server opens a free slot (D-Bus `Register` with one end of a socket
+stays out of the guest's sight until it opens. Whether a VM's users attach USB devices, and which,
+is for the VM's definition to say (its slots, and a `<redirfilter>`), not for the server's
+configuration nor the broker. Inside the guest, its own policies apply to these devices as to any
+USB device: device installation restrictions, removable storage access, BitLocker To Go.
+
+The offer tells the client how many devices it may attach (`usb_slots`): none for a shadow client
+or a VM without slots. The client offers a device (`UsbAttach`), the server opens a free slot (D-Bus `Register` with one end of a socket
 pair) and relays the bytes both ways (`UsbData`), in order, in pieces of at most 60 KiB. The client
 is the usbredir usb-host, QEMU the usb-guest. Closing the server's end of the socket takes the
 device out of the guest and frees the slot: when the client takes the device back (`UsbDetach`),

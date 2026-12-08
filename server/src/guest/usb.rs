@@ -53,8 +53,8 @@ impl Usb {
         }
     }
 
-    /// The devices of a viewer: none unless it may attach some (`allowed`, the user with the
-    /// right to). Its events, its devices' bytes and closings, come in [`UsbFollow`].
+    /// The devices of a viewer: none unless it may attach some (`allowed`: the user, not a
+    /// shadow client). Its events, its devices' bytes and closings, come in [`UsbFollow`].
     pub fn viewer(
         self: &Arc<Self>,
         allowed: bool,
@@ -205,9 +205,9 @@ impl ViewerUsb {
         let device = attach.device;
         let described = described(&attach);
         if !self.allowed {
-            info!(device = described, "USB device refused: not allowed");
+            info!(device = described, "USB device refused: a shadow client");
             self.audit.usb(true, &described, None, false);
-            return refused(device, "attaching USB devices is not allowed");
+            return refused(device, "a shadow client attaches no USB device");
         }
         if self.devices.contains_key(&device) {
             return refused(device, "a device of this id is attached already");

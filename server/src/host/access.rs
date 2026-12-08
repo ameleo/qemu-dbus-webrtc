@@ -50,8 +50,6 @@ pub struct Account {
     /// It may watch the sessions of the VMs it opens, and ask to control them, with the consent
     /// of the user signed in to the guest. Not unless said.
     pub shadow: bool,
-    /// It may attach its USB devices to the VMs it opens. Not unless said.
-    pub usb: bool,
 }
 
 impl Account {
@@ -73,7 +71,6 @@ impl Account {
             grant,
             power: false,
             shadow: false,
-            usb: false,
         })
     }
 }

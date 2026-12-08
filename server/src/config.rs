@@ -153,9 +153,6 @@ struct AccountFile {
     /// It may watch their sessions, and ask to control them, with the guest's user's consent.
     #[serde(default)]
     shadow: bool,
-    /// It may attach its USB devices to them.
-    #[serde(default)]
-    usb: bool,
 }
 
 /// Who may open a VM's console.
@@ -529,7 +526,6 @@ pub fn parse(args: Vec<String>) -> Result<Config> {
                     .with_context(|| format!("in the [[account]] of {user}"))?;
                 new.power = account.power;
                 new.shadow = account.shadow;
-                new.usb = account.usb;
                 accounts.push(new);
             }
             if accounts.is_empty() {
@@ -660,7 +656,7 @@ mod tests {
         let config = parse_with(&format!(
             "[auth]\nuser = \"admin\"\npassword = \"{admin}\"\n\
              [[account]]\nuser = \"alice\"\npassword = \"{alice}\"\nvms = [\"win11\"]\n\
-             power = true\nshadow = true\nusb = true\n"
+             power = true\nshadow = true\n"
         ))
         .unwrap();
         let Auth::Password(accounts) = config.auth().unwrap() else {
@@ -677,9 +673,6 @@ mod tests {
         // Watching too.
         assert!(accounts.check("alice", "secret").unwrap().shadow);
         assert!(!accounts.check("admin", "root").unwrap().shadow);
-        // And USB devices.
-        assert!(accounts.check("alice", "secret").unwrap().usb);
-        assert!(!accounts.check("admin", "root").unwrap().usb);
         // Accounts alone, without [auth]'s user.
         let alone =
             format!("[[account]]\nuser = \"alice\"\npassword = \"{alice}\"\nvms = [\"*\"]\n");

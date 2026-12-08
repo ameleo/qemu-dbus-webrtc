@@ -358,7 +358,6 @@ async fn relay(
         shadow: connect.shadow,
         power: connect.power,
         may_shadow: connect.may_shadow,
-        usb: connect.usb,
     };
     if let Err(e) = session::open(socket, &vms, admission, &connect.vm_uuid, vms.stopping()).await {
         warn!(error = %format!("{e:#}"), "relayed session ended");
@@ -560,7 +559,6 @@ mod tests {
                     shadow: false,
                     power: false,
                     may_shadow: false,
-                    usb: false,
                 })),
             };
             let request = BrokerMessage {

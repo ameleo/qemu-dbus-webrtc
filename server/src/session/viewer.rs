@@ -174,8 +174,10 @@ pub(crate) async fn viewer(
     // In the audit trail once the session started (for a shadow client, once the guest's user
     // agreed), and out when this is dropped, however it ends.
     let session_audit = audited.session(shadow);
-    // The user's USB devices, if it may attach some, as many at once as the VM has slots.
-    let usb_allowed = !shadow && rights.usb;
+    // The user's USB devices, as many at once as the VM has slots: the VM's definition decides
+    // (its usb-redir slots, and their filter), and the guest's own policies. Not a shadow
+    // client's.
+    let usb_allowed = !shadow;
     let usb_slots = if usb_allowed {
         shared.usb.slots().await
     } else {

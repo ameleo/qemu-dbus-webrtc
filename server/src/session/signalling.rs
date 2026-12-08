@@ -28,8 +28,6 @@ pub(crate) struct Rights {
     pub(crate) power: bool,
     /// Watch the VM's session, with its guest user's consent.
     pub(crate) may_shadow: bool,
-    /// Attach its USB devices to the VM.
-    pub(crate) usb: bool,
     /// Its user's name, which the guest's user is shown when asked.
     pub(crate) who: String,
 }
@@ -64,8 +62,6 @@ pub enum Admission<'a> {
         power: bool,
         /// The user may watch the VM's session, with its guest user's consent.
         may_shadow: bool,
-        /// The user may attach USB devices to the VM, as the broker says.
-        usb: bool,
     },
 }
 
@@ -97,17 +93,12 @@ pub async fn open(
             shadow: view_only,
             power,
             may_shadow,
-            usb,
         } => {
             shadow |= view_only;
-            info!(
-                id,
-                user, shadow, power, may_shadow, usb, "relayed by the broker"
-            );
+            info!(id, user, shadow, power, may_shadow, "relayed by the broker");
             let rights = Rights {
                 power,
                 may_shadow,
-                usb,
                 who: user,
             };
             (
@@ -151,7 +142,6 @@ pub async fn open(
                         let rights = Rights {
                             power: a.power,
                             may_shadow: a.shadow,
-                            usb: a.usb,
                             who: a.user.clone(),
                         };
                         (a.grant.clone(), rights)
@@ -177,7 +167,6 @@ pub async fn open(
                 user = hello.user,
                 power = grant.1.power,
                 may_shadow = grant.1.may_shadow,
-                usb = grant.1.usb,
                 "logged in"
             );
             let (grant, rights) = grant;
