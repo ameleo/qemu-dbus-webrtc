@@ -19,7 +19,6 @@ use crate::config::VmConfig;
 use crate::guest::agent;
 use crate::guest::cameras;
 use crate::guest::clipboard;
-use crate::guest::drives;
 use crate::guest::printers;
 use crate::session::audio;
 use crate::session::input;
@@ -302,7 +301,6 @@ async fn start_in(
         tokio::sync::watch::channel(vec![pointer::Pointer::default(); screens.len()]);
     // The clipboard, through the guest agent, if the VM has one.
     let clipboard = clipboard::Clipboard::new();
-    let drives = drives::Drives::new();
     let printers = printers::Printers::new();
     let cameras = cameras::Cameras::new();
     let usb = crate::guest::usb::Usb::new(vm_connection.clone());
@@ -319,7 +317,6 @@ async fn start_in(
                 link: agent_link,
                 mouse: agent_mouse.clone(),
                 clipboard: clipboard.clone(),
-                drives: drives.clone(),
                 printers: printers.clone(),
                 cameras: cameras.clone(),
                 consents: consents.clone(),
@@ -355,7 +352,6 @@ async fn start_in(
         pointer_mode: pointer_mode.clone(),
         encode_latency,
         clipboard: clipboard.clone(),
-        drives: drives.clone(),
         printers: printers.clone(),
         cameras: cameras.clone(),
         usb,

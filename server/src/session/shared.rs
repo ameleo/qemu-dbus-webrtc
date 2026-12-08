@@ -14,7 +14,6 @@ use std::sync::Arc;
 
 use crate::guest::cameras::Cameras;
 use crate::guest::clipboard::Clipboard;
-use crate::guest::drives::Drives;
 use crate::guest::printers::Printers;
 use crate::session::audio::Mic;
 use crate::session::input::AgentMouse;
@@ -63,7 +62,6 @@ pub struct Shared {
     /// the mean and the longest, `None` for a screen not encoded then (see `EncodeLatency`).
     pub encode_latency: watch::Receiver<Vec<Option<(std::time::Duration, std::time::Duration)>>>,
     pub clipboard: Arc<Clipboard>,
-    pub drives: Arc<Drives>,
     pub printers: Arc<Printers>,
     pub cameras: Arc<Cameras>,
     /// The VM's usb-redir slots, for the user's USB devices.

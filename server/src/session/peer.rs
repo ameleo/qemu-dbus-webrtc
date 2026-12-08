@@ -67,7 +67,7 @@ const PLAYOUT_DELAY: (u64, u64) = (0, 0);
 const DISCONNECTED_GRACE: Duration = Duration::from_secs(10);
 
 /// What the data channels may hold for sending, all together, until the client acknowledges
-/// it: the largest message must fit (a drive's 1 MiB reads, with their header).
+/// it: a print job's window (`PRINTER_WINDOW`, 1 MiB) must fit, with the other channels'.
 const MAX_BUFFERED: usize = 2 * 1024 * 1024;
 
 /// str0m's deadlines already reached that the session handles in a row before it waits: a

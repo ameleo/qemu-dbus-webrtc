@@ -4,8 +4,8 @@ A WebRTC remote console for QEMU virtual machines. It runs on the host, attaches
 through QEMU's `-display dbus` interface, and streams the display, keyboard, mouse and audio to a
 web browser or a native client.
 
-No guest software is required. An optional guest agent adds clipboard, file transfer, drive,
-printer and camera redirection.
+No guest software is required. An optional guest agent adds clipboard, file transfer, printer
+and camera redirection.
 
 > **Status: early development, not yet recommended for production.** It runs day to day on the
 > author's hosts. Do not expose it directly to the internet yet: see [Security](#security).
@@ -77,8 +77,6 @@ The guest agent implements the
 
 - **Clipboard:** text and images, in both directions.
 - **File copy and paste** in both directions, with Explorer's progress dialog (native client).
-- **Drive redirection:** client folders or disks as guest drive letters, as in RDP (native
-  client).
 - **Printer redirection:** client printers in the guest, with their driver's options and settings
   dialog. Jobs print on the client (native client on Windows).
 - **Camera redirection:** client cameras in the guest, with their controls (brightness, focus,
@@ -94,8 +92,7 @@ Agents, both under the GPL version 3:
 - [qdw-agent-linux](https://github.com/ameleo/qdw-agent-linux) for Linux
   guests;
 - [qdw-agent-win](https://github.com/ameleo/qdw-agent-win) for Windows
-  guests. Client drives also need Dokany, and client printers need the agent's Print Support App
-  (see its README).
+  guests. Client printers need the agent's Print Support App (see its README).
 
 ### Clients
 

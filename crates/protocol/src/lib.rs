@@ -6,7 +6,6 @@
 //! This crate holds the Rust types generated from it, with [`prost::Message`] to encode and
 //! decode them.
 
-pub mod drive;
 pub mod fragment;
 pub mod printer;
 
@@ -44,9 +43,6 @@ pub const CLIPBOARD_CHANNEL: &str = "clipboard";
 /// The data channel of what the client wants of its session: [`v1::ControlMessage`] messages.
 pub const CONTROL_CHANNEL: &str = "control";
 
-/// The data channel of the client's drives, both ways: [`v1::DriveMessage`] messages.
-pub const DRIVE_CHANNEL: &str = "drive";
-
 /// The data channel of the client's printers, both ways: [`v1::PrinterMessage`] messages.
 pub const PRINTER_CHANNEL: &str = "printer";
 
@@ -64,9 +60,6 @@ pub const MAX_CAMERA_STREAMS: usize = 4;
 /// The most bytes of a print job the server sends before the client acknowledges them:
 /// 1 MiB.
 pub const PRINTER_WINDOW: u32 = 1024 * 1024;
-
-/// The most a drive read or write carries: 1 MiB.
-pub const MAX_DRIVE_IO: u32 = 1024 * 1024;
 
 /// The largest data chunk of a [`v1::ClipboardData`], a [`v1::ClipboardFileData`] or a
 /// [`v1::UsbData`]: 60 KiB.

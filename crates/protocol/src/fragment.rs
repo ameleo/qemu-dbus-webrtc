@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! Messages over a data channel that may not fit in one: those larger than [`MAX_CHUNK`] go in
-//! fragments. The drive and printer messages have a fragment variant for this.
+//! fragments. The printer messages have a fragment variant for this.
 
 use prost::Message;
 
 use crate::MAX_CHUNK;
-use crate::v1::{
-    DriveFragment, DriveMessage, PrinterFragment, PrinterMessage, drive_message, printer_message,
-};
+use crate::v1::{PrinterFragment, PrinterMessage, printer_message};
 
 /// A message type with a fragment variant.
 pub trait Fragmented: Message + Default + Sized {
@@ -17,27 +15,6 @@ pub trait Fragmented: Message + Default + Sized {
     fn fragment(part: Vec<u8>, last: bool) -> Self;
     /// The fragment this message is, if it is one: `(part, last)`.
     fn into_fragment(self) -> Result<(Vec<u8>, bool), Self>;
-}
-
-impl Fragmented for DriveMessage {
-    /// A read or write of 1 MiB with room to spare.
-    const MAX: usize = 4 * 1024 * 1024;
-
-    fn fragment(part: Vec<u8>, last: bool) -> Self {
-        Self {
-            message: Some(drive_message::Message::Fragment(DriveFragment {
-                part,
-                last,
-            })),
-        }
-    }
-
-    fn into_fragment(self) -> Result<(Vec<u8>, bool), Self> {
-        match self.message {
-            Some(drive_message::Message::Fragment(f)) => Ok((f.part, f.last)),
-            message => Err(Self { message }),
-        }
-    }
 }
 
 impl Fragmented for PrinterMessage {
@@ -139,35 +116,29 @@ impl<M: Fragmented> Reassembler<M> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::v1::{DriveReply, DriveRequest, DriveWrite, drive_reply, drive_request};
+    use crate::v1::{PrinterJobAck, PrinterJobData};
 
-    fn write(size: usize) -> DriveMessage {
-        DriveMessage {
-            message: Some(drive_message::Message::Request(DriveRequest {
-                request_id: 7,
-                drive_id: 1,
-                operation: Some(drive_request::Operation::Write(DriveWrite {
-                    file_id: 3,
-                    offset: 0,
-                    data: vec![0xAB; size],
-                })),
+    fn job_data(size: usize) -> PrinterMessage {
+        PrinterMessage {
+            message: Some(printer_message::Message::JobData(PrinterJobData {
+                job_id: 2,
+                data: vec![0x5A; size],
             })),
         }
     }
 
     #[test]
     fn small_messages_go_whole() {
-        let message = DriveMessage {
-            message: Some(drive_message::Message::Reply(DriveReply {
-                request_id: 1,
-                status: 0,
-                result: Some(drive_reply::Result::Written(5)),
+        let message = PrinterMessage {
+            message: Some(printer_message::Message::JobAck(PrinterJobAck {
+                job_id: 1,
+                bytes: 5,
             })),
         };
         let parts = encode(&message);
         assert_eq!(parts.len(), 1);
         assert_eq!(
-            Reassembler::<DriveMessage>::default()
+            Reassembler::<PrinterMessage>::default()
                 .push(&parts[0])
                 .unwrap(),
             Some(message)
@@ -176,11 +147,11 @@ mod tests {
 
     #[test]
     fn large_messages_go_in_fragments() {
-        let message = write(1024 * 1024);
+        let message = job_data(1024 * 1024);
         let parts = encode(&message);
         assert!(parts.len() > 16);
         assert!(parts.iter().all(|p| p.len() <= MAX_CHUNK + 16));
-        let mut reassembler = Reassembler::<DriveMessage>::default();
+        let mut reassembler = Reassembler::<PrinterMessage>::default();
         let (last, first) = parts.split_last().unwrap();
         for part in first {
             assert_eq!(reassembler.push(part).unwrap(), None);
@@ -189,14 +160,8 @@ mod tests {
     }
 
     #[test]
-    fn printer_messages_too() {
-        use crate::v1::{PrinterJobData, printer_message};
-        let message = PrinterMessage {
-            message: Some(printer_message::Message::JobData(PrinterJobData {
-                job_id: 2,
-                data: vec![0x5A; 256 * 1024],
-            })),
-        };
+    fn one_fragment_per_chunk() {
+        let message = job_data(256 * 1024);
         let parts = encode(&message);
         assert_eq!(parts.len(), 5);
         let mut reassembler = Reassembler::<PrinterMessage>::default();
