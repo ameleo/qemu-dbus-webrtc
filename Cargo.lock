@@ -2253,12 +2253,12 @@ dependencies = [
 [[package]]
 name = "qdw-video"
 version = "0.2.0"
-source = "git+https://github.com/ameleo/qdw-video?tag=v0.2.0#df182bdcf2a3a72a4556ce74b9edc4513483c031"
+source = "git+https://github.com/ameleo/qdw-video?branch=h264-decoder#c6f3252ceea6eb5007f7dc4a3bef1a8d10c37ea9"
 
 [[package]]
 name = "qdw-video-software"
 version = "0.2.0"
-source = "git+https://github.com/ameleo/qdw-video?tag=v0.2.0#df182bdcf2a3a72a4556ce74b9edc4513483c031"
+source = "git+https://github.com/ameleo/qdw-video?branch=h264-decoder#c6f3252ceea6eb5007f7dc4a3bef1a8d10c37ea9"
 dependencies = [
  "bindgen",
  "pkg-config",
@@ -2268,7 +2268,7 @@ dependencies = [
 [[package]]
 name = "qdw-video-vaapi"
 version = "0.2.0"
-source = "git+https://github.com/ameleo/qdw-video?tag=v0.2.0#df182bdcf2a3a72a4556ce74b9edc4513483c031"
+source = "git+https://github.com/ameleo/qdw-video?branch=h264-decoder#c6f3252ceea6eb5007f7dc4a3bef1a8d10c37ea9"
 dependencies = [
  "bindgen",
  "pkg-config",
@@ -2297,6 +2297,7 @@ dependencies = [
  "qdw-protocol",
  "qdw-qemu",
  "qdw-screen",
+ "qdw-video-vaapi",
  "qdw-web",
  "rcgen",
  "reqwest",

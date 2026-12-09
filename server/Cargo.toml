@@ -22,6 +22,7 @@ qdw-protocol = { workspace = true, features = ["broker"] }
 qdw-web.workspace = true
 qdw-qemu.workspace = true
 qdw-screen.workspace = true
+qdw-video-vaapi.workspace = true
 rustix = { workspace = true, features = ["fs", "net"] }
 ring.workspace = true
 prometheus-client.workspace = true
