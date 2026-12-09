@@ -255,6 +255,9 @@ const FORMAT_YUY2: u8 = 2;
 /// take H.264 or nothing.
 const OFFER_PATTERN: bool = false;
 
+/// The interfaces' protocol of a UVC 1.5 function.
+const PC_PROTOCOL_15: u8 = 0x01;
+
 const STRING_MANUFACTURER: u8 = 1;
 const STRING_PRODUCT: u8 = 2;
 const STRING_SERIAL: u8 = 3;
@@ -382,12 +385,13 @@ fn configuration_descriptor(sizes: &[FrameSize]) -> Vec<u8> {
     let mut body = Vec::new();
     // Interface association: interfaces 0 and 1, video interface collection.
     body.extend_from_slice(&[8, 0x0B, 0, 2, 0x0E, 0x03, 0, STRING_PRODUCT]);
-    // VideoControl interface, no endpoint.
-    body.extend_from_slice(&[9, 4, 0, 0, 0, 0x0E, 0x01, 0, STRING_PRODUCT]);
+    // VideoControl interface, no endpoint; UVC 1.5 protocol (PC_PROTOCOL_15), which UVC 1.5
+    // requires of both interfaces.
+    body.extend_from_slice(&[9, 4, 0, 0, 0, 0x0E, 0x01, PC_PROTOCOL_15, STRING_PRODUCT]);
     body.extend_from_slice(&vc_header);
     body.extend_from_slice(&terminals);
     // VideoStreaming interface, one endpoint.
-    body.extend_from_slice(&[9, 4, 1, 0, 1, 0x0E, 0x02, 0, 0]);
+    body.extend_from_slice(&[9, 4, 1, 0, 1, 0x0E, 0x02, PC_PROTOCOL_15, 0]);
     body.extend_from_slice(&vs_header);
     body.extend_from_slice(&formats);
     body.extend_from_slice(&[7, 5, VIDEO_ENDPOINT, 0x02]);
@@ -443,7 +447,9 @@ fn interface_info() -> Vec<u8> {
     numbers[1] = 1;
     classes[..2].copy_from_slice(&[0x0E, 0x0E]);
     subclasses[..2].copy_from_slice(&[0x01, 0x02]);
-    for array in [numbers, classes, subclasses, [0u8; 32]] {
+    let mut protocols = [0u8; 32];
+    protocols[..2].copy_from_slice(&[PC_PROTOCOL_15, PC_PROTOCOL_15]);
+    for array in [numbers, classes, subclasses, protocols] {
         body.extend_from_slice(&array);
     }
     body
@@ -1193,6 +1199,11 @@ mod tests {
         assert_eq!(
             usize::from(u16::from_le_bytes([d[vs + 4], d[vs + 5]])),
             d.len() - 7 - vs
+        );
+        // Both interfaces have the UVC 1.5 protocol.
+        assert_eq!(
+            (d[9 + 8 + 7], d[vs - 9 + 7]),
+            (PC_PROTOCOL_15, PC_PROTOCOL_15)
         );
         // The H.264 format and frame descriptors have the sizes of the payload's tables.
         let h264 = vs + usize::from(d[vs]);
