@@ -395,7 +395,11 @@ impl Controls {
                     if client.capabilities & MANUAL == 0 {
                         return None;
                     }
-                    asked.push((source, MANUAL, to_client(uvc, value), value));
+                    // The half that changed: Windows sets both at once.
+                    let wanted = to_client(uvc, value);
+                    if wanted != client.value || client.mode != MANUAL {
+                        asked.push((source, MANUAL, wanted, value));
+                    }
                 }
             }
         } else {
@@ -535,6 +539,11 @@ mod tests {
             Some(vec![INFO_GET | INFO_SET | INFO_DISABLED])
         );
         assert_eq!(c.get(1, 0x02, GET_CUR), Some(vec![2]));
+        // Pan moves, tilt (absent) stays: only pan goes.
+        let mut pan_tilt = (-7200i32).to_le_bytes().to_vec();
+        pan_tilt.extend_from_slice(&0i32.to_le_bytes());
+        let sets = c.set(1, 0x0D, &pan_tilt).unwrap();
+        assert_eq!((sets.len(), sets[0].property, sets[0].value), (1, 3, -2));
         // Shutter priority is not offered; a control the client lacks stalls.
         assert_eq!(c.set(1, 0x02, &[4]), None);
         assert_eq!(c.get(4, 0x03, GET_CUR), None);
