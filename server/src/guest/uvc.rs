@@ -235,7 +235,12 @@ fn hello() -> Vec<u8> {
 /// The bulk IN endpoint that carries the video.
 const VIDEO_ENDPOINT: u8 = 0x81;
 const BULK_MAX_PACKET: u16 = 512;
-/// The UVC clock, in Hz: the payload headers carry no time, it is only declared.
+/// The most bytes of one bulk payload, its header included: a frame goes in several, as real
+/// bulk cameras send it.
+const MAX_PAYLOAD: usize = 32 * 1024;
+/// The payload header: its length and flags, the presentation time, the source clock.
+const HEADER: usize = 12;
+/// The UVC clock, in Hz: the payload headers' times count in it.
 const CLOCK_HZ: u32 = 48_000_000;
 
 /// YUY2's GUID ({32595559-0000-0010-8000-00AA00389B71}), as the descriptor carries it.
@@ -478,6 +483,11 @@ struct Device {
     /// The frame id bit of the payload headers: toggles at each frame.
     fid: bool,
     frames: u64,
+    /// Where the device clock starts, and the presentation time of the frame being sent.
+    epoch: std::time::Instant,
+    pts: u32,
+    /// DIAGNOSTIC: bulk requests, their last length, cancels, payloads and frames sent.
+    stats: [u64; 5],
 }
 
 impl Device {
@@ -496,6 +506,9 @@ impl Device {
             frame: None,
             fid: false,
             frames: 0,
+            epoch: std::time::Instant::now(),
+            pts: 0,
+            stats: [0; 5],
         }
     }
 
@@ -524,6 +537,10 @@ impl Device {
         let id = packet.id;
         let body = packet.body;
         let byte = |i: usize| body.get(i).copied().unwrap_or(0);
+        // DIAGNOSTIC: every packet of the usb-guest but bulk requests.
+        if packet.kind != packet::BULK_PACKET {
+            info!(camera = self.name, kind = packet.kind, id, body = ?&body[..body.len().min(24)], "UVC usbredir packet");
+        }
         Ok(match packet.kind {
             packet::HELLO => self.describe(),
             packet::RESET => {
@@ -592,6 +609,7 @@ impl Device {
             }
             packet::CANCEL_DATA_PACKET => match self.requests.iter().position(|r| r.id == id) {
                 Some(at) => {
+                    self.stats[2] += 1;
                     self.requests.remove(at);
                     vec![self.bulk_reply(id, status::CANCELLED, &[])]
                 }
@@ -608,6 +626,8 @@ impl Device {
                 if body[0] != VIDEO_ENDPOINT || self.configuration != 1 {
                     vec![self.bulk_reply_on(body[0], id, status::STALL, &[])]
                 } else {
+                    self.stats[0] += 1;
+                    self.stats[1] = length as u64;
                     self.requests.push_back(Request { id, length });
                     self.serve()
                 }
@@ -669,7 +689,7 @@ impl Device {
                 header[8..10].copy_from_slice(&(written as u16).to_le_bytes());
             }
             None => {
-                debug!(
+                info!(
                     request_type,
                     request, value, index, "control transfer stalled"
                 );
@@ -815,7 +835,7 @@ impl Device {
         p.extend_from_slice(&frame.interval.to_le_bytes());
         p.extend_from_slice(&[0; 10]); // key frame rate to delay: the device's own
         p.extend_from_slice(&frame.bytes().to_le_bytes());
-        p.extend_from_slice(&(frame.bytes() + 2).to_le_bytes());
+        p.extend_from_slice(&(MAX_PAYLOAD as u32).to_le_bytes());
         p.extend_from_slice(&CLOCK_HZ.to_le_bytes());
         p.extend_from_slice(&[0x03, 0, 0, 0]); // FID and EOF are used
         p
@@ -888,19 +908,34 @@ impl Device {
             let Some(request) = self.requests.pop_front() else {
                 break;
             };
-            let room = request.length.saturating_sub(2);
+            let room = request.length.min(MAX_PAYLOAD).saturating_sub(HEADER);
             let part = room.min(frame.len() - *sent);
             let end = *sent + part == frame.len();
-            let mut payload = Vec::with_capacity(2 + part);
-            // Header: its length, then end of header, end of frame, frame id.
-            payload.push(2);
-            payload.push(0x80 | u8::from(end) << 1 | u8::from(self.fid));
+            // The device clock, and the 1 ms frame number of the bus (11 bits).
+            let elapsed = self.epoch.elapsed();
+            let clock = (elapsed.as_nanos() * u128::from(CLOCK_HZ) / 1_000_000_000) as u32;
+            let sof = (elapsed.as_millis() & 0x7FF) as u16;
+            if *sent == 0 {
+                self.pts = clock;
+            }
+            let mut payload = Vec::with_capacity(HEADER + part);
+            // Header: its length; end of header, source clock, presentation time, end of
+            // frame, frame id; the presentation time; the source clock and frame number.
+            payload.push(HEADER as u8);
+            payload.push(0x80 | 0x08 | 0x04 | u8::from(end) << 1 | u8::from(self.fid));
+            payload.extend_from_slice(&self.pts.to_le_bytes());
+            payload.extend_from_slice(&clock.to_le_bytes());
+            payload.extend_from_slice(&sof.to_le_bytes());
             payload.extend_from_slice(&frame[*sent..*sent + part]);
             *sent += part;
             let data = payload;
             if end {
                 self.frame = None;
                 self.fid = !self.fid;
+            }
+            self.stats[3] += 1;
+            if end {
+                self.stats[4] += 1;
             }
             out.push(self.bulk_reply(request.id, status::SUCCESS, &data));
         }
@@ -979,6 +1014,8 @@ async fn play(
     // When the guest last asked for H.264.
     let mut last_wanted = Instant::now();
     let mut check = tokio::time::interval(Duration::from_millis(250));
+    let mut ticks = 0u64;
+    let mut logged = [0u64; 5];
     loop {
         let streaming = device.streaming();
         let pattern = matches!(streaming, Some((FORMAT_YUY2, _)));
@@ -1009,7 +1046,17 @@ async fn play(
                 next_frame = (next_frame + interval).max(Instant::now());
                 device.tick()
             }
-            _ = check.tick() => Vec::new(),
+            _ = check.tick() => {
+                ticks += 1;
+                if ticks.is_multiple_of(8) && device.stats != logged {
+                    logged = device.stats;
+                    let [requests, length, cancels, payloads, frames] = logged;
+                    info!(camera = device.name, requests, length, cancels, payloads, frames,
+                        waiting = device.requests.len(), queued = device.units.len(),
+                        streaming = ?device.committed, "UVC camera stats");
+                }
+                Vec::new()
+            }
         };
         for packet in out {
             stream.write_all(&packet).await?;
@@ -1173,11 +1220,11 @@ mod tests {
         assert_eq!(device.streaming().unwrap().1.width, 1280);
 
         let frame = 1280 * 720 * 2;
-        let request = 512 * 1024;
+        let request = MAX_PAYLOAD;
         let mut got = 0;
         let mut last = 0;
         let mut payloads = 0;
-        for id in 0..10 {
+        for id in 0..1000 {
             let mut body = vec![VIDEO_ENDPOINT, 0];
             body.extend_from_slice(&((request & 0xFFFF) as u16).to_le_bytes());
             body.extend_from_slice(&0u32.to_le_bytes());
@@ -1195,8 +1242,9 @@ mod tests {
             }
             for reply in out {
                 let payload = &reply[12 + 10..];
-                assert_eq!(payload[0], 2);
-                got += payload.len() - 2;
+                assert_eq!(payload[0], HEADER as u8);
+                assert!(payload.len() <= MAX_PAYLOAD);
+                got += payload.len() - HEADER;
                 last = payload[1];
                 payloads += 1;
             }
@@ -1205,8 +1253,9 @@ mod tests {
             }
         }
         assert_eq!(got, frame);
-        assert_eq!(payloads, frame.div_ceil(request - 2));
-        assert_eq!(last, 0x80 | 0x02);
+        assert_eq!(payloads, frame.div_ceil(request - HEADER));
+        // End of header, source clock, presentation time, end of frame; first frame id.
+        assert_eq!(last, 0x80 | 0x08 | 0x04 | 0x02);
     }
 
     fn bulk_request(id: u64, length: usize) -> Packet {
@@ -1244,15 +1293,16 @@ mod tests {
         );
         let (out, _) = device.unit(idr.clone());
         assert_eq!(out.len(), 1);
-        assert_eq!(&out[0][12 + 10..], [&[2, 0x80 | 0x02][..], &idr].concat());
+        let payload = &out[0][12 + 10..];
+        assert_eq!((payload[0], payload[1] & 0x03), (HEADER as u8, 0x02));
+        assert_eq!(&payload[HEADER..], idr);
         let (out, _) = device.unit(slice.clone());
         assert!(out.is_empty(), "waits for a request");
         let out = device.packet(bulk_request(2, 65_536)).unwrap();
         // The next frame: the frame id toggled.
-        assert_eq!(
-            &out[0][12 + 10..],
-            [&[2, 0x80 | 0x02 | 1][..], &slice].concat()
-        );
+        let payload = &out[0][12 + 10..];
+        assert_eq!(payload[1] & 0x03, 0x02 | 1);
+        assert_eq!(&payload[HEADER..], slice);
     }
 
     #[test]
