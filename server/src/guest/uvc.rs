@@ -102,6 +102,51 @@ impl FrameSize {
     }
 }
 
+/// H.264 levels (table A-1): `level_idc`, MaxMBPS, MaxFS and MaxBR in 1000 bits/s, the
+/// Baseline profiles' cpbBrVclFactor (A.3.1). Level 1b, which Baseline signals with a
+/// constraint flag, is left out.
+const H264_LEVELS: [(u8, u64, u64, u32); 16] = [
+    (10, 1_485, 99, 64),
+    (11, 3_000, 396, 192),
+    (12, 6_000, 396, 384),
+    (13, 11_880, 396, 768),
+    (20, 11_880, 396, 2_000),
+    (21, 19_800, 792, 4_000),
+    (22, 20_250, 1_620, 4_000),
+    (30, 40_500, 1_620, 10_000),
+    (31, 108_000, 3_600, 14_000),
+    (32, 216_000, 5_120, 20_000),
+    (40, 245_760, 8_192, 20_000),
+    (41, 245_760, 8_192, 50_000),
+    (42, 522_240, 8_704, 50_000),
+    (50, 589_824, 22_080, 135_000),
+    (51, 983_040, 36_864, 240_000),
+    (52, 2_073_600, 36_864, 240_000),
+];
+
+/// The lowest H.264 level for a frame size at its frame rate (A.3.1: the frame's macroblocks
+/// within MaxFS, each side within Sqrt(MaxFS * 8), the macroblocks a second within MaxMBPS),
+/// and the level's highest bit rate in bits a second. 1920x1080 at 120 frames a second, the
+/// most [`FrameSize::new`] lets in, needs 5.1.
+fn h264_level(size: FrameSize) -> (u8, u32) {
+    let width = u64::from(size.width).div_ceil(16);
+    let height = u64::from(size.height).div_ceil(16);
+    let frame = width * height;
+    // Rounded down: the interval itself is rounded down from the client's exact rate (30
+    // frames a second: 333 333), and 720p at 30 would otherwise exceed 3.1 by a fraction.
+    let per_second = frame * 10_000_000 / u64::from(size.interval);
+    let &(level, _, _, max_bit_rate) = H264_LEVELS
+        .iter()
+        .find(|&&(_, max_mbps, max_fs, _)| {
+            frame <= max_fs
+                && width * width <= max_fs * 8
+                && height * height <= max_fs * 8
+                && per_second <= max_mbps
+        })
+        .unwrap_or(&H264_LEVELS[H264_LEVELS.len() - 1]);
+    (level, max_bit_rate * 1000)
+}
+
 /// The sizes the camera offers, from the client's: the valid ones, without repeats, at most
 /// [`MAX_FRAMES`].
 pub fn frame_sizes(sizes: impl IntoIterator<Item = Option<FrameSize>>) -> Vec<FrameSize> {
@@ -421,15 +466,9 @@ fn configuration_descriptor(
         formats.extend_from_slice(&(peak_macroblocks.div_ceil(1000) as u16).to_le_bytes());
         formats.extend_from_slice(&[0; 38]);
         for (i, size) in sizes.iter().enumerate() {
-            // Up to 20 Mbit/s: what a client camera sends at most.
-            let bits_per_second: u32 = 20_000_000;
-            let pixels = u32::from(size.width) * u32::from(size.height);
-            // The lowest level for the size at 30 frames a second: 3.0, 3.1, 4.0.
-            let level: u8 = match pixels {
-                0..=414_720 => 30,
-                414_721..=921_600 => 31,
-                _ => 40,
-            };
+            let (level, max_bit_rate) = h264_level(*size);
+            // Up to 20 Mbit/s, what a client camera sends at most, within the level's.
+            let bits_per_second = max_bit_rate.min(20_000_000);
             formats.extend_from_slice(&[44 + 4, 0x24, 0x14, i as u8 + 1]);
             formats.extend_from_slice(&size.width.to_le_bytes());
             formats.extend_from_slice(&size.height.to_le_bytes());
@@ -1572,6 +1611,24 @@ mod tests {
     }
 
     /// Up to 120 frames a second, whose NV12 bit rate the descriptor holds at 1920x1080.
+    #[test]
+    fn h264_levels_follow_table_a1() {
+        let level = |width, height, fps| {
+            let size = FrameSize::new(0, width, height, fps, 1).expect("a valid size");
+            h264_level(size)
+        };
+        assert_eq!(level(320, 240, 30), (13, 768_000));
+        assert_eq!(level(640, 480, 30), (30, 10_000_000));
+        assert_eq!(level(1280, 720, 30), (31, 14_000_000));
+        assert_eq!(level(1280, 720, 60), (32, 20_000_000));
+        assert_eq!(level(1920, 1080, 30), (40, 20_000_000));
+        assert_eq!(level(1920, 1080, 60), (42, 50_000_000));
+        assert_eq!(level(1920, 1080, 120), (51, 240_000_000));
+        // A wide frame passes on its side, not its area: 1920 is 120 macroblocks, beyond
+        // Sqrt(1620 * 8) = 113 of level 3.
+        assert_eq!(level(1920, 64, 30), (31, 14_000_000));
+    }
+
     #[test]
     fn frame_rates_fit() {
         let at = |fps| FrameSize::new(0, 1920, 1080, fps, 1);
