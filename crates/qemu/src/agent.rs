@@ -83,7 +83,9 @@ async fn wait_port(
 }
 
 /// Wait until a state is `wanted`: as `told` says it changes (`None` for news of something
-/// else), or as `read` finds it every `period`. Returns when `told` ends too.
+/// else), or as `read` finds it every `period`. Returns when `told` ends too. `told` is
+/// followed while a read is pending: on a D-Bus connection, news left unread would fill their
+/// queue and stop the connection from reading anything, the read's own answer included.
 async fn wait_state<F>(
     told: impl futures_util::Stream<Item = Option<bool>>,
     mut read: impl FnMut() -> F,
@@ -95,6 +97,8 @@ async fn wait_state<F>(
     let mut told = std::pin::pin!(told);
     let mut poll = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // One read at a time; the next tick waits for it to end.
+    let mut reading: Option<std::pin::Pin<Box<F>>> = None;
     loop {
         tokio::select! {
             state = told.next() => match state {
@@ -102,11 +106,13 @@ async fn wait_state<F>(
                 Some(_) => {}
                 None => return,
             },
-            _ = poll.tick() => {
-                if read().await == Some(wanted) {
+            state = async { reading.as_mut().expect("a pending read").await }, if reading.is_some() => {
+                reading = None;
+                if state == Some(wanted) {
                     return;
                 }
             }
+            _ = poll.tick(), if reading.is_none() => reading = Some(Box::pin(read())),
         }
     }
 }
@@ -201,6 +207,30 @@ mod tests {
         )
         .await
         .expect("the told change was missed");
+    }
+
+    /// News keep being followed while a read is pending: one that never answers does not
+    /// hold up the wait.
+    #[tokio::test(start_paused = true)]
+    async fn news_are_followed_during_a_read() {
+        let told = futures_util::stream::once(async {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            Some(true)
+        })
+        .chain(futures_util::stream::pending());
+        let reads = std::cell::Cell::new(0);
+        let read = || {
+            reads.set(reads.get() + 1);
+            std::future::pending::<Option<bool>>()
+        };
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            wait_state(told, read, true, Duration::from_secs(5)),
+        )
+        .await
+        .expect("the news were not followed during the read");
+        // The read still pending at 10 s, no other was started.
+        assert_eq!(reads.get(), 1);
     }
 
     /// The VM's connection gone, the wait ends.
