@@ -120,6 +120,11 @@ impl Usb {
         )
     }
 
+    /// PROTOTYPE: whether a camera of a viewer that left waits for its client in the guest.
+    pub fn keeps_cameras(&self) -> bool {
+        !self.parked.lock().unwrap().is_empty()
+    }
+
     /// PROTOTYPE: keep a camera whose viewer left in the guest for [`CAMERA_KEPT`], for the
     /// account's next viewer; then unplug it. One of the same name parked already is
     /// unplugged.
