@@ -35,7 +35,7 @@ type Frame = (u32, u64, Vec<u8>);
 /// Whether an H.264 access unit (Annex B: each NAL unit after a 0x000001 start code) decodes
 /// on its own: it has a sequence parameter set (nal_unit_type 7) or an IDR slice (5) before its
 /// first other slice (1). The agent's contract puts the SPS and PPS before each IDR.
-fn keyframe(au: &[u8]) -> bool {
+pub(crate) fn keyframe(au: &[u8]) -> bool {
     let mut i = 0;
     while i + 3 < au.len() {
         if au[i..i + 3] == [0, 0, 1] {

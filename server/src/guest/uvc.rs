@@ -5,15 +5,18 @@
 //! usb-host, the side that owns the device, and plays the device itself. The guest takes it
 //! with its own UVC driver (usbvideo.sys, uvcvideo).
 //!
-//! PROTOTYPE: the camera streams a test pattern in uncompressed YUY2, in the sizes the client
-//! announced; the client's own video does not reach it yet.
+//! PROTOTYPE: the camera has two formats in the sizes the client announced. The first is
+//! H.264, as a frame-based format: the client's own video, relayed as it comes, without
+//! transcoding. The second is uncompressed YUY2 with a test pattern: an application showing the
+//! pattern did not take H.264.
 //!
 //! The usbredir side follows the protocol description, version 0.7 (usbredir's
 //! usb-redirection-protocol.md); the device side follows the USB 2.0 specification (chapter 9)
 //! and the USB Device Class Definition for Video Devices, revision 1.1, with its uncompressed
-//! payload format. One configuration: a VideoControl interface with a camera terminal and a
+//! and frame-based payload formats. One configuration: a VideoControl interface with a camera terminal and a
 //! streaming output terminal, and a VideoStreaming interface with one bulk IN endpoint. Each
-//! bulk transfer is one payload: a 2-byte header, then part of a frame.
+//! bulk transfer is one payload: a 2-byte header, then part of a frame (an access unit for
+//! H.264).
 
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -21,6 +24,7 @@ use std::time::Duration;
 use anyhow::{Result, bail};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
+use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
@@ -35,9 +39,11 @@ const MAX_HEIGHT: u32 = 1080;
 /// The most frame sizes offered.
 const MAX_FRAMES: usize = 8;
 
-/// A frame size the camera offers, and its frame interval in 100 ns units.
+/// A frame size the camera offers, and its frame interval in 100 ns units. `format`: its index
+/// in the client's announcement, which the client streams in H.264.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FrameSize {
+    pub format: u32,
     pub width: u16,
     pub height: u16,
     pub interval: u32,
@@ -46,7 +52,13 @@ pub struct FrameSize {
 impl FrameSize {
     /// A size of the client's camera, if the camera can offer it: even, within 1920x1080, at
     /// least 1 frame a second.
-    pub fn new(width: u32, height: u32, fps_numerator: u32, fps_denominator: u32) -> Option<Self> {
+    pub fn new(
+        format: u32,
+        width: u32,
+        height: u32,
+        fps_numerator: u32,
+        fps_denominator: u32,
+    ) -> Option<Self> {
         if width == 0
             || height == 0
             || !width.is_multiple_of(2)
@@ -59,6 +71,7 @@ impl FrameSize {
         }
         let interval = u64::from(fps_denominator) * 10_000_000 / u64::from(fps_numerator);
         Some(Self {
+            format,
             width: width as u16,
             height: height as u16,
             interval: u32::try_from(interval)
@@ -230,6 +243,15 @@ const YUY2: [u8; 16] = [
     0x59, 0x55, 0x59, 0x32, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
 ];
 
+/// H.264's GUID ({34363248-0000-0010-8000-00AA00389B71}), as the descriptor carries it.
+const H264: [u8; 16] = [
+    0x48, 0x32, 0x36, 0x34, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
+];
+
+/// The formats' indexes: H.264 first, the format applications take by default.
+const FORMAT_H264: u8 = 1;
+const FORMAT_YUY2: u8 = 2;
+
 const STRING_MANUFACTURER: u8 = 1;
 const STRING_PRODUCT: u8 = 2;
 const STRING_SERIAL: u8 = 3;
@@ -273,8 +295,28 @@ fn configuration_descriptor(sizes: &[FrameSize]) -> Vec<u8> {
     vc_header.extend_from_slice(&CLOCK_HZ.to_le_bytes());
     vc_header.extend_from_slice(&[1, 1]); // one streaming interface: 1
 
-    // VideoStreaming: input header, YUY2 format, its frames, color matching.
-    let mut formats = vec![27, 0x24, 0x04, 1, sizes.len() as u8];
+    // VideoStreaming: input header, then each format with its frames and color matching.
+    // BT.709 primaries and transfer, SMPTE 170M (BT.601) matrix: the class's defaults.
+    let color = [6, 0x24, 0x0D, 1, 1, 4];
+    // H.264, frame-based: variable size frames, no bytes per line.
+    let mut formats = vec![28, 0x24, 0x10, FORMAT_H264, sizes.len() as u8];
+    formats.extend_from_slice(&H264);
+    formats.extend_from_slice(&[16, 1, 0, 0, 0, 0, 1]);
+    for (i, size) in sizes.iter().enumerate() {
+        // Up to 20 Mbit/s: what a client camera sends at most.
+        let bits_per_second: u32 = 20_000_000;
+        formats.extend_from_slice(&[30, 0x24, 0x11, i as u8 + 1, 0]);
+        formats.extend_from_slice(&size.width.to_le_bytes());
+        formats.extend_from_slice(&size.height.to_le_bytes());
+        formats.extend_from_slice(&(bits_per_second / 20).to_le_bytes());
+        formats.extend_from_slice(&bits_per_second.to_le_bytes());
+        formats.extend_from_slice(&size.interval.to_le_bytes());
+        formats.push(1); // one discrete interval
+        formats.extend_from_slice(&0u32.to_le_bytes());
+        formats.extend_from_slice(&size.interval.to_le_bytes());
+    }
+    formats.extend_from_slice(&color);
+    formats.extend_from_slice(&[27, 0x24, 0x04, FORMAT_YUY2, sizes.len() as u8]);
     formats.extend_from_slice(&YUY2);
     formats.extend_from_slice(&[16, 1, 0, 0, 0, 0]);
     for (i, size) in sizes.iter().enumerate() {
@@ -289,13 +331,12 @@ fn configuration_descriptor(sizes: &[FrameSize]) -> Vec<u8> {
         formats.push(1); // one discrete interval
         formats.extend_from_slice(&size.interval.to_le_bytes());
     }
-    // BT.709 primaries and transfer, SMPTE 170M (BT.601) matrix: the class's defaults.
-    formats.extend_from_slice(&[6, 0x24, 0x0D, 1, 1, 4]);
-    let mut vs_header = vec![14, 0x24, 0x01, 1];
-    vs_header.extend_from_slice(&((14 + formats.len()) as u16).to_le_bytes());
+    formats.extend_from_slice(&color);
+    let mut vs_header = vec![15, 0x24, 0x01, 2];
+    vs_header.extend_from_slice(&((15 + formats.len()) as u16).to_le_bytes());
     // Endpoint, no dynamic format change, terminal 2, no still image, no trigger, one
     // control byte per format: no control.
-    vs_header.extend_from_slice(&[VIDEO_ENDPOINT, 0, 2, 0, 0, 0, 1, 0]);
+    vs_header.extend_from_slice(&[VIDEO_ENDPOINT, 0, 2, 0, 0, 0, 1, 0, 0]);
 
     let mut body = Vec::new();
     // Interface association: interfaces 0 and 1, video interface collection.
@@ -403,6 +444,20 @@ struct Request {
     length: usize,
 }
 
+/// What the guest asks of the client's camera.
+#[derive(Debug, PartialEq)]
+pub enum Call {
+    /// Stream in this format of the client's announcement.
+    Start(u32),
+    Stop,
+    /// The guest needs a keyframe.
+    Keyframe,
+}
+
+/// Access units waiting for the guest, at most: past that, it takes them more slowly than
+/// they come, and they are dropped until a keyframe.
+const QUEUED_UNITS: usize = 8;
+
 /// The camera as the guest sees it.
 struct Device {
     name: String,
@@ -410,10 +465,14 @@ struct Device {
     sizes: Vec<FrameSize>,
     ids64: bool,
     configuration: u8,
-    /// The frame size (an index in `sizes`) last probed, and committed.
-    probed: usize,
-    committed: Option<usize>,
+    /// The format and frame size (an index in `sizes`) last probed, and committed.
+    probed: (u8, usize),
+    committed: Option<(u8, usize)>,
     requests: VecDeque<Request>,
+    /// H.264 access units of the client, waiting for the guest.
+    units: VecDeque<Vec<u8>>,
+    /// No access unit goes to the guest before a keyframe: at the start, after a drop.
+    broken: bool,
     /// The frame being sent, and how much of it went.
     frame: Option<(Vec<u8>, usize)>,
     /// The frame id bit of the payload headers: toggles at each frame.
@@ -429,9 +488,11 @@ impl Device {
             sizes,
             ids64: false,
             configuration: 0,
-            probed: 0,
+            probed: (FORMAT_H264, 0),
             committed: None,
             requests: VecDeque::new(),
+            units: VecDeque::new(),
+            broken: true,
             frame: None,
             fid: false,
             frames: 0,
@@ -446,6 +507,7 @@ impl Device {
     fn stop(&mut self) {
         self.committed = None;
         self.frame = None;
+        self.units.clear();
     }
 
     /// The device's description, after the hellos: endpoints, interfaces, then the device.
@@ -660,8 +722,8 @@ impl Device {
                         Some(self.probe(self.committed.unwrap_or(self.probed)))
                     }
                     request::GET_CUR => Some(self.probe(self.probed)),
-                    request::GET_MIN | request::GET_DEF => Some(self.probe(0)),
-                    request::GET_MAX => Some(self.probe(self.sizes.len() - 1)),
+                    request::GET_MIN | request::GET_DEF => Some(self.probe((self.probed.0, 0))),
+                    request::GET_MAX => Some(self.probe((self.probed.0, self.sizes.len() - 1))),
                     request::GET_RES => Some(vec![0; PROBE_LENGTH]),
                     request::GET_LEN => Some((PROBE_LENGTH as u16).to_le_bytes().to_vec()),
                     request::GET_INFO => Some(vec![0x03]),
@@ -706,8 +768,11 @@ impl Device {
                 if index as u8 == 1
                     && (selector == request::VS_PROBE || selector == request::VS_COMMIT) =>
             {
-                // bFrameIndex, 1-based, in the format's frames; what is out of range takes the
-                // first.
+                // bFormatIndex and bFrameIndex, 1-based; what is out of range takes the first.
+                let format = match data.get(2).copied() {
+                    Some(FORMAT_YUY2) => FORMAT_YUY2,
+                    _ => FORMAT_H264,
+                };
                 let frame = usize::from(data.get(3).copied().unwrap_or(1));
                 let size = if (1..=self.sizes.len()).contains(&frame) {
                     frame - 1
@@ -715,18 +780,24 @@ impl Device {
                     0
                 };
                 if selector == request::VS_PROBE {
-                    self.probed = size;
+                    self.probed = (format, size);
                 } else {
                     let size_of = self.sizes[size];
                     info!(
                         camera = self.name,
+                        format = if format == FORMAT_H264 {
+                            "H.264"
+                        } else {
+                            "YUY2"
+                        },
                         width = size_of.width,
                         height = size_of.height,
                         interval = size_of.interval,
                         "UVC camera committed"
                     );
-                    self.committed = Some(size);
+                    self.committed = Some((format, size));
                     self.frame = None;
+                    self.units.clear();
                 }
                 true
             }
@@ -734,14 +805,15 @@ impl Device {
         }
     }
 
-    /// The streaming parameters for the frame size `size`.
-    fn probe(&self, size: usize) -> Vec<u8> {
+    /// The streaming parameters for a format and frame size. An H.264 frame is never larger
+    /// than an uncompressed one: the same bounds hold.
+    fn probe(&self, (format, size): (u8, usize)) -> Vec<u8> {
         let frame = self.sizes[size];
         let mut p = Vec::with_capacity(PROBE_LENGTH);
         p.extend_from_slice(&1u16.to_le_bytes()); // bmHint: the frame interval is fixed
-        p.extend_from_slice(&[1, size as u8 + 1]);
+        p.extend_from_slice(&[format, size as u8 + 1]);
         p.extend_from_slice(&frame.interval.to_le_bytes());
-        p.extend_from_slice(&[0; 10]); // key frame rate to delay: not for uncompressed video
+        p.extend_from_slice(&[0; 10]); // key frame rate to delay: the device's own
         p.extend_from_slice(&frame.bytes().to_le_bytes());
         p.extend_from_slice(&(frame.bytes() + 2).to_le_bytes());
         p.extend_from_slice(&CLOCK_HZ.to_le_bytes());
@@ -749,14 +821,49 @@ impl Device {
         p
     }
 
-    /// The frame size streaming now, if one is.
-    fn streaming(&self) -> Option<FrameSize> {
-        self.committed.map(|size| self.sizes[size])
+    /// The format and frame size streaming now, if one is.
+    fn streaming(&self) -> Option<(u8, FrameSize)> {
+        self.committed
+            .map(|(format, size)| (format, self.sizes[size]))
     }
 
-    /// Time for a new frame: started if the guest waits for one and the last one went.
+    /// The client's format the guest takes now: H.264 committed, and video asked for.
+    fn wanted(&self) -> Option<u32> {
+        match self.streaming() {
+            Some((FORMAT_H264, size)) if !self.requests.is_empty() => Some(size.format),
+            _ => None,
+        }
+    }
+
+    /// An access unit of the client: to the guest, if it streams H.264. Also whether a
+    /// keyframe is needed.
+    fn unit(&mut self, unit: Vec<u8>) -> (Vec<Vec<u8>>, bool) {
+        if !matches!(self.streaming(), Some((FORMAT_H264, _))) {
+            return (Vec::new(), false);
+        }
+        if self.broken {
+            if !super::cameras::keyframe(&unit) {
+                return (Vec::new(), false);
+            }
+            self.broken = false;
+        }
+        if self.units.len() >= QUEUED_UNITS {
+            warn!(
+                camera = self.name,
+                "the guest takes the camera's frames too slowly: dropped until a keyframe"
+            );
+            self.units.clear();
+            self.broken = true;
+            return (Vec::new(), true);
+        }
+        self.units.push_back(unit);
+        (self.serve(), false)
+    }
+
+    /// Time for a new frame of the test pattern: started if the guest waits for one and the
+    /// last one went.
     fn tick(&mut self) -> Vec<Vec<u8>> {
-        let Some(size) = self.streaming() else {
+        let Some((FORMAT_YUY2, size)) = self.streaming() else {
             return Vec::new();
         };
         if self.frame.is_none() && !self.requests.is_empty() {
@@ -769,7 +876,15 @@ impl Device {
     /// Answer the waiting requests with the frame being sent, a payload each.
     fn serve(&mut self) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
-        while let Some((frame, sent)) = &mut self.frame {
+        loop {
+            if self.frame.is_none()
+                && let Some(unit) = self.units.pop_front()
+            {
+                self.frame = Some((unit, 0));
+            }
+            let Some((frame, sent)) = &mut self.frame else {
+                break;
+            };
             let Some(request) = self.requests.pop_front() else {
                 break;
             };
@@ -820,26 +935,53 @@ fn test_pattern(size: FrameSize, frame: u64) -> Vec<u8> {
     frame
 }
 
+/// How long the guest may ask for no H.264 before the client stops streaming: between a
+/// request answered and the next, none waits.
+const IDLE_STOP: Duration = Duration::from_secs(1);
+
 /// Play the camera on a usb-redir slot's `stream` until the slot closes or the task is
-/// aborted. `serial`: the camera's USB serial number, which lets the guest know it again.
-pub async fn run(stream: UnixStream, name: String, serial: String, sizes: Vec<FrameSize>) {
+/// aborted. `serial`: the camera's USB serial number, which lets the guest know it again. The
+/// client's H.264 access units come in `units`; what the guest asks of the client goes out in
+/// `calls`.
+pub async fn run(
+    stream: UnixStream,
+    name: String,
+    serial: String,
+    sizes: Vec<FrameSize>,
+    units: mpsc::Receiver<Vec<u8>>,
+    calls: mpsc::UnboundedSender<Call>,
+) {
     if sizes.is_empty() {
         return;
     }
-    if let Err(e) = play(stream, Device::new(name.clone(), serial, sizes)).await {
-        warn!(camera = name, error = %format!("{e:#}"), "UVC camera ended");
-    } else {
-        info!(camera = name, "UVC camera slot closed");
+    let device = Device::new(name.clone(), serial, sizes);
+    let mut started = None;
+    match play(stream, device, units, &calls, &mut started).await {
+        Err(e) => warn!(camera = name, error = %format!("{e:#}"), "UVC camera ended"),
+        Ok(()) => info!(camera = name, "UVC camera slot closed"),
+    }
+    if started.is_some() {
+        let _ = calls.send(Call::Stop);
     }
 }
 
-async fn play(mut stream: UnixStream, mut device: Device) -> Result<()> {
+async fn play(
+    mut stream: UnixStream,
+    mut device: Device,
+    mut units: mpsc::Receiver<Vec<u8>>,
+    calls: &mpsc::UnboundedSender<Call>,
+    started: &mut Option<u32>,
+) -> Result<()> {
     stream.write_all(&hello()).await?;
     let mut buffer = Vec::new();
     let mut chunk = vec![0u8; 64 * 1024];
     let mut next_frame = Instant::now();
+    // When the guest last asked for H.264.
+    let mut last_wanted = Instant::now();
+    let mut check = tokio::time::interval(Duration::from_millis(250));
     loop {
         let streaming = device.streaming();
+        let pattern = matches!(streaming, Some((FORMAT_YUY2, _)));
         let wake = next_frame;
         let out = tokio::select! {
             read = stream.read(&mut chunk) => {
@@ -854,14 +996,47 @@ async fn play(mut stream: UnixStream, mut device: Device) -> Result<()> {
                 }
                 out
             }
-            () = tokio::time::sleep_until(wake), if streaming.is_some() => {
-                let interval = Duration::from_nanos(u64::from(streaming.unwrap().interval) * 100);
+            Some(unit) = units.recv() => {
+                let (out, keyframe) = device.unit(unit);
+                if keyframe {
+                    let _ = calls.send(Call::Keyframe);
+                }
+                out
+            }
+            () = tokio::time::sleep_until(wake), if pattern => {
+                let interval = streaming.map_or(333_333, |(_, size)| size.interval);
+                let interval = Duration::from_nanos(u64::from(interval) * 100);
                 next_frame = (next_frame + interval).max(Instant::now());
                 device.tick()
             }
+            _ = check.tick() => Vec::new(),
         };
         for packet in out {
             stream.write_all(&packet).await?;
+        }
+        // The client streams the format the guest takes, from a keyframe; and stops a while
+        // after the guest stopped asking.
+        let wanted = device.wanted();
+        if wanted.is_some() {
+            last_wanted = Instant::now();
+        }
+        match (wanted, *started) {
+            (Some(format), current) if current != Some(format) => {
+                info!(
+                    camera = device.name,
+                    format, "UVC camera asks for the client's video"
+                );
+                device.broken = true;
+                *started = Some(format);
+                let _ = calls.send(Call::Start(format));
+                let _ = calls.send(Call::Keyframe);
+            }
+            (None, Some(_)) if last_wanted.elapsed() >= IDLE_STOP => {
+                info!(camera = device.name, "UVC camera no longer asks for video");
+                *started = None;
+                let _ = calls.send(Call::Stop);
+            }
+            _ => {}
         }
     }
 }
@@ -872,10 +1047,10 @@ mod tests {
 
     fn sizes() -> Vec<FrameSize> {
         frame_sizes([
-            FrameSize::new(640, 480, 30, 1),
-            FrameSize::new(1280, 720, 30, 1),
-            FrameSize::new(1280, 720, 15, 1),
-            FrameSize::new(3840, 2160, 30, 1),
+            FrameSize::new(0, 640, 480, 30, 1),
+            FrameSize::new(1, 1280, 720, 30, 1),
+            FrameSize::new(2, 1280, 720, 15, 1),
+            FrameSize::new(3, 3840, 2160, 30, 1),
         ])
     }
 
@@ -903,14 +1078,25 @@ mod tests {
         }
         assert_eq!(at, d.len());
         // Configuration, association, VC interface + header + 2 terminals, VS interface +
-        // header + format + 2 frames + color, endpoint.
-        assert_eq!(kinds.len(), 13);
+        // header + 2 x (format + 2 frames + color), endpoint.
+        assert_eq!(kinds.len(), 17);
+        let subtypes: Vec<u8> = kinds
+            .iter()
+            .filter(|(kind, _)| *kind == 0x24)
+            .filter_map(|(_, subtype)| *subtype)
+            .collect();
+        assert_eq!(
+            subtypes,
+            [
+                0x01, 0x02, 0x03, 0x01, 0x10, 0x11, 0x11, 0x0D, 0x04, 0x05, 0x05, 0x0D
+            ]
+        );
         // The VC header's total length: from it to the end of the terminals.
         let vc = 9 + 8 + 9;
         assert_eq!(u16::from_le_bytes([d[vc + 5], d[vc + 6]]), 13 + 18 + 9);
         // The VS input header's: from it to the endpoint.
         let vs = vc + 13 + 18 + 9 + 9;
-        assert_eq!(d[vs + 2], 0x01);
+        assert_eq!((d[vs + 2], d[vs + 3]), (0x01, 2));
         assert_eq!(
             usize::from(u16::from_le_bytes([d[vs + 4], d[vs + 5]])),
             d.len() - 7 - vs
@@ -970,7 +1156,7 @@ mod tests {
         let mut device = Device::new("cam".into(), "1".into(), sizes());
         device.configuration = 1;
         let mut probe = vec![0u8; PROBE_LENGTH];
-        probe[2] = 1;
+        probe[2] = FORMAT_YUY2;
         probe[3] = 2;
         assert_eq!(
             control(&mut device, 0x21, request::SET_CUR, 0x0100, 1, &probe, 34).0,
@@ -984,7 +1170,7 @@ mod tests {
             1280 * 720 * 2
         );
         control(&mut device, 0x21, request::SET_CUR, 0x0200, 1, &read, 34);
-        assert_eq!(device.streaming().unwrap().width, 1280);
+        assert_eq!(device.streaming().unwrap().1.width, 1280);
 
         let frame = 1280 * 720 * 2;
         let request = 512 * 1024;
@@ -1021,6 +1207,52 @@ mod tests {
         assert_eq!(got, frame);
         assert_eq!(payloads, frame.div_ceil(request - 2));
         assert_eq!(last, 0x80 | 0x02);
+    }
+
+    fn bulk_request(id: u64, length: usize) -> Packet {
+        let mut body = vec![VIDEO_ENDPOINT, 0];
+        body.extend_from_slice(&((length & 0xFFFF) as u16).to_le_bytes());
+        body.extend_from_slice(&0u32.to_le_bytes());
+        body.extend_from_slice(&((length >> 16) as u16).to_le_bytes());
+        Packet {
+            kind: packet::BULK_PACKET,
+            id,
+            body,
+        }
+    }
+
+    /// The guest commits H.264: it asks for the client's format of the size, and gets its
+    /// access units from a keyframe, one each, whole and marked.
+    #[test]
+    fn h264_relays_access_units() {
+        let mut device = Device::new("cam".into(), "1".into(), sizes());
+        device.configuration = 1;
+        let mut commit = vec![0u8; PROBE_LENGTH];
+        commit[2] = FORMAT_H264;
+        commit[3] = 2;
+        control(&mut device, 0x21, request::SET_CUR, 0x0200, 1, &commit, 34);
+        assert_eq!(device.wanted(), None, "no video asked for yet");
+        assert!(device.packet(bulk_request(1, 65_536)).unwrap().is_empty());
+        assert_eq!(device.wanted(), Some(1), "the client's format of 1280x720");
+
+        let slice = vec![0, 0, 1, 0x41, 9, 9];
+        let idr = vec![0, 0, 0, 1, 0x67, 1, 0, 0, 1, 0x68, 2, 0, 0, 1, 0x65, 3];
+        assert_eq!(
+            device.unit(slice.clone()),
+            (Vec::new(), false),
+            "before a keyframe"
+        );
+        let (out, _) = device.unit(idr.clone());
+        assert_eq!(out.len(), 1);
+        assert_eq!(&out[0][12 + 10..], [&[2, 0x80 | 0x02][..], &idr].concat());
+        let (out, _) = device.unit(slice.clone());
+        assert!(out.is_empty(), "waits for a request");
+        let out = device.packet(bulk_request(2, 65_536)).unwrap();
+        // The next frame: the frame id toggled.
+        assert_eq!(
+            &out[0][12 + 10..],
+            [&[2, 0x80 | 0x02 | 1][..], &slice].concat()
+        );
     }
 
     #[test]

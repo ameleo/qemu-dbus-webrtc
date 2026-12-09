@@ -79,6 +79,7 @@ impl Usb {
         audit: audit::Devices,
     ) -> (ViewerUsb, UsbFollow) {
         let (events_tx, events) = mpsc::unbounded_channel();
+        let (camera_calls_tx, camera_calls) = mpsc::unbounded_channel();
         let viewer = ViewerUsb {
             usb: self.clone(),
             allowed,
@@ -87,8 +88,15 @@ impl Usb {
             next_serial: 0,
             events: events_tx,
             cameras: HashMap::new(),
+            camera_calls: camera_calls_tx,
         };
-        (viewer, UsbFollow { events })
+        (
+            viewer,
+            UsbFollow {
+                events,
+                camera_calls,
+            },
+        )
     }
 
     /// Take a free slot and open it, under the id of the slot. A slot is free when no viewer of
@@ -128,6 +136,8 @@ impl Drop for Taken {
 /// What a viewer's devices bring, for its loop.
 pub struct UsbFollow {
     pub events: mpsc::UnboundedReceiver<Event>,
+    /// PROTOTYPE: what the guest asks of the client's cameras played as UVC devices.
+    pub camera_calls: mpsc::UnboundedReceiver<(u32, super::uvc::Call)>,
 }
 
 /// What comes from a device's slot. `serial` tells which attachment of the device it is: an
@@ -170,8 +180,19 @@ pub struct ViewerUsb {
     next_serial: u64,
     events: mpsc::UnboundedSender<Event>,
     /// PROTOTYPE: the client's cameras played as UVC devices, by the client's id of the
-    /// camera: aborted when it goes.
-    cameras: HashMap<u32, tokio::task::AbortHandle>,
+    /// camera.
+    cameras: HashMap<u32, UvcCamera>,
+    camera_calls: mpsc::UnboundedSender<(u32, super::uvc::Call)>,
+}
+
+/// PROTOTYPE: a client's camera played as a UVC device.
+struct UvcCamera {
+    /// Aborted when the camera goes, which frees its slot.
+    task: tokio::task::AbortHandle,
+    /// The client's access units, for the device.
+    units: mpsc::Sender<Vec<u8>>,
+    /// The camera track the client streams it on, while it does.
+    mid: Option<String>,
 }
 
 /// The bytes of a device for QEMU, to its relay, counted until written: at most
@@ -419,24 +440,66 @@ impl ViewerUsb {
             "UVC camera plugged"
         );
         let serial = format!("QDW{id:04}");
+        let (units_tx, units) = mpsc::channel(32);
+        let (calls_tx, mut calls) = mpsc::unbounded_channel();
+        let camera_calls = self.camera_calls.clone();
         let task = tokio::spawn(async move {
-            super::uvc::run(stream, name, serial, sizes).await;
+            let forward = async {
+                while let Some(call) = calls.recv().await {
+                    let _ = camera_calls.send((id, call));
+                }
+            };
+            tokio::join!(
+                super::uvc::run(stream, name, serial, sizes, units, calls_tx),
+                forward
+            );
             drop(taken);
         });
-        self.cameras.insert(id, task.abort_handle());
+        self.cameras.insert(
+            id,
+            UvcCamera {
+                task: task.abort_handle(),
+                units: units_tx,
+                mid: None,
+            },
+        );
     }
 
     /// PROTOTYPE: the client's camera `id` leaves the guest.
     pub fn camera_removed(&mut self, id: u32) {
-        if let Some(task) = self.cameras.remove(&id) {
-            task.abort();
+        if let Some(camera) = self.cameras.remove(&id) {
+            camera.task.abort();
+        }
+    }
+
+    /// PROTOTYPE: the client streams camera `id` on the track of `mid`, or no longer does.
+    pub fn camera_track(&mut self, id: u32, mid: Option<String>) {
+        if let Some(camera) = self.cameras.get_mut(&id) {
+            camera.mid = mid;
+        }
+    }
+
+    /// PROTOTYPE: the track camera `id` streams on.
+    pub fn camera_mid(&self, id: u32) -> Option<String> {
+        self.cameras.get(&id).and_then(|c| c.mid.clone())
+    }
+
+    /// PROTOTYPE: an access unit came on the camera track of `mid`: to the UVC device it feeds,
+    /// if one does. Dropped if the device is behind: it asks for a keyframe.
+    pub fn camera_unit(&self, mid: &str, unit: &[u8]) {
+        if let Some(camera) = self
+            .cameras
+            .values()
+            .find(|c| c.mid.as_deref() == Some(mid))
+        {
+            let _ = camera.units.try_send(unit.to_vec());
         }
     }
 
     /// The session ends: every device leaves the guest.
     pub fn release(&mut self) {
-        for (_, task) in self.cameras.drain() {
-            task.abort();
+        for (_, camera) in self.cameras.drain() {
+            camera.task.abort();
         }
         let devices: Vec<u32> = self.devices.keys().copied().collect();
         for device in devices {

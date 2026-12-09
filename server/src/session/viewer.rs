@@ -611,8 +611,8 @@ async fn run(
                         use qdw_protocol::v1::{CameraMessage, camera_message::Message as M};
                         match CameraMessage::decode(&bytes[..]).ok().and_then(|m| m.message) {
                             Some(M::Announce(a)) => {
-                                let sizes = crate::guest::uvc::frame_sizes(a.formats.iter().map(|f| {
-                                    crate::guest::uvc::FrameSize::new(f.width, f.height, f.fps_numerator, f.fps_denominator)
+                                let sizes = crate::guest::uvc::frame_sizes(a.formats.iter().enumerate().map(|(i, f)| {
+                                    crate::guest::uvc::FrameSize::new(i as u32, f.width, f.height, f.fps_numerator, f.fps_denominator)
                                 }));
                                 usb.camera(a.id, a.name.clone(), sizes).await;
                             }
@@ -626,6 +626,7 @@ async fn run(
                 }
                 Some(Signal::CameraFrame { mid, timestamp_us, data }) => {
                     if user {
+                        usb.camera_unit(&mid, &data);
                         cameras.frame(&mid, timestamp_us, data, session);
                     }
                 }
@@ -759,6 +760,33 @@ async fn run(
             Some(message) = follow.printers.outgoing.recv() => session.send(Channel::Printer, message),
             Some(call) = follow.cameras.calls.recv() => send_all(session, Channel::Camera, cameras.call(call, session)),
             Some(message) = follow.cameras.outgoing.recv() => session.send(Channel::Camera, message),
+            // PROTOTYPE: the client's cameras played as UVC devices.
+            Some((id, call)) = follow.usb.camera_calls.recv() => {
+                use crate::guest::cameras::CameraCall;
+                use crate::guest::uvc::Call;
+                match call {
+                    Call::Start(format) => {
+                        let messages = cameras.call(CameraCall::Start { client_id: id, format }, session);
+                        for message in &messages {
+                            use qdw_protocol::Message as _;
+                            use qdw_protocol::v1::{CameraMessage, camera_message::Message as M};
+                            if let Ok(CameraMessage { message: Some(M::Start(start)) }) = CameraMessage::decode(&message[..]) {
+                                usb.camera_track(id, Some(start.mid));
+                            }
+                        }
+                        send_all(session, Channel::Camera, messages);
+                    }
+                    Call::Stop => {
+                        usb.camera_track(id, None);
+                        send_all(session, Channel::Camera, cameras.call(CameraCall::Stop { client_id: id }, session));
+                    }
+                    Call::Keyframe => {
+                        if let Some(mid) = usb.camera_mid(id) {
+                            session.camera_keyframe(&mid);
+                        }
+                    }
+                }
+            }
             Some(event) = follow.usb.events.recv() => {
                 for (message, held) in usb.event(event) {
                     match held {
