@@ -14,10 +14,15 @@
 //! The usbredir side follows the protocol description, version 0.7 (usbredir's
 //! usb-redirection-protocol.md); the device side follows the USB 2.0 specification (chapter 9)
 //! and the USB Device Class Definition for Video Devices, revision 1.5, with its uncompressed
-//! and H.264 payload formats. One configuration: a VideoControl interface with a camera terminal and a
-//! streaming output terminal, and a VideoStreaming interface with one bulk IN endpoint. Each
+//! and H.264 payload formats. One configuration: a VideoControl interface with a camera terminal, a
+//! processing unit (the client's controls: [`controls`]), an encoding unit and a streaming
+//! output terminal, and a VideoStreaming interface with one bulk IN endpoint. Each
 //! bulk transfer is one payload: a 12-byte header, then part of a frame (an access unit for
 //! H.264).
+
+mod controls;
+
+pub use controls::{Control, Set as ControlSet};
 
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -103,6 +108,36 @@ pub fn frame_sizes(sizes: impl IntoIterator<Item = Option<FrameSize>>) -> Vec<Fr
     }
     kept.truncate(MAX_FRAMES);
     kept
+}
+
+/// The client's controls the camera takes: those whose numbers fit.
+pub fn controls(announced: &[qdw_protocol::v1::CameraControl]) -> Vec<Control> {
+    announced
+        .iter()
+        .filter_map(|c| {
+            Some(Control {
+                set: u8::try_from(c.set).ok()?,
+                property: u8::try_from(c.property).ok()?,
+                capabilities: u8::try_from(c.capabilities).ok()?,
+                min: c.min,
+                max: c.max.max(c.min),
+                step: c.step,
+                default: c.default,
+                mode: u8::try_from(c.mode).ok()?,
+                value: c.value,
+            })
+        })
+        .collect()
+}
+
+/// A control's value the client says, if its numbers fit.
+pub fn control_value(value: &qdw_protocol::v1::CameraControlValue) -> Option<ControlSet> {
+    Some(ControlSet {
+        set: u8::try_from(value.set).ok()?,
+        property: u8::try_from(value.property).ok()?,
+        mode: u8::try_from(value.mode).ok()?,
+        value: value.value,
+    })
 }
 
 // --- usbredir ---------------------------------------------------------------------------------
@@ -294,15 +329,51 @@ fn qualifier_descriptor() -> Vec<u8> {
 }
 
 /// The configuration, with all its interfaces, class descriptors and endpoint.
-fn configuration_descriptor(sizes: &[FrameSize]) -> Vec<u8> {
-    // VideoControl: header, camera input terminal (1), output terminal (2).
+fn configuration_descriptor(sizes: &[FrameSize], controls: &controls::Controls) -> Vec<u8> {
+    // VideoControl: header, camera input terminal (1), processing unit (4), encoding unit (3),
+    // output terminal (2).
     let mut terminals = Vec::new();
-    // Camera terminal: no control.
-    terminals.extend_from_slice(&[18, 0x24, 0x02, 1]);
+    // Camera terminal (table 3-6), with the client's camera controls; its zoom's range as
+    // the objective focal lengths, no ocular one.
+    terminals.extend_from_slice(&[18, 0x24, 0x02, controls::CAMERA_TERMINAL]);
     terminals.extend_from_slice(&0x0201u16.to_le_bytes()); // ITT_CAMERA
-    terminals.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0]);
-    // Encoding unit (3), fed by the camera terminal: no control.
-    terminals.extend_from_slice(&[13, 0x24, 0x07, 3, 1, 0, 3, 0, 0, 0, 0, 0, 0]);
+    terminals.extend_from_slice(&[0, 0]);
+    let (focal_min, focal_max) = controls.focal_lengths();
+    terminals.extend_from_slice(&focal_min.to_le_bytes());
+    terminals.extend_from_slice(&focal_max.to_le_bytes());
+    terminals.extend_from_slice(&0u16.to_le_bytes());
+    terminals.push(3);
+    terminals.extend_from_slice(&controls.bitmap(controls::CAMERA_TERMINAL));
+    // Processing unit (table 3-8), fed by the camera terminal, with the client's processing
+    // controls: no digital multiplier, no string, no analog video standard.
+    terminals.extend_from_slice(&[
+        13,
+        0x24,
+        0x05,
+        controls::PROCESSING_UNIT,
+        controls::CAMERA_TERMINAL,
+        0,
+        0,
+        3,
+    ]);
+    terminals.extend_from_slice(&controls.bitmap(controls::PROCESSING_UNIT));
+    terminals.extend_from_slice(&[0, 0]);
+    // Encoding unit (3), fed by the processing unit: no control.
+    terminals.extend_from_slice(&[
+        13,
+        0x24,
+        0x07,
+        3,
+        controls::PROCESSING_UNIT,
+        0,
+        3,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ]);
     // Streaming output terminal, fed by the encoding unit.
     terminals.extend_from_slice(&[9, 0x24, 0x03, 2]);
     terminals.extend_from_slice(&0x0101u16.to_le_bytes()); // TT_STREAMING
@@ -516,6 +587,8 @@ pub enum Call {
     Stop,
     /// The guest needs a keyframe.
     Keyframe,
+    /// Set a control.
+    Control(ControlSet),
 }
 
 /// Access units waiting for the guest, at most: past that, it takes them more slowly than
@@ -527,6 +600,9 @@ struct Device {
     name: String,
     serial: String,
     sizes: Vec<FrameSize>,
+    controls: controls::Controls,
+    /// Controls the guest set, for the client.
+    sets: Vec<ControlSet>,
     ids64: bool,
     configuration: u8,
     /// The format and frame size (an index in `sizes`) last probed, and committed.
@@ -548,11 +624,13 @@ struct Device {
 }
 
 impl Device {
-    fn new(name: String, serial: String, sizes: Vec<FrameSize>) -> Self {
+    fn new(name: String, serial: String, sizes: Vec<FrameSize>, controls: Vec<Control>) -> Self {
         Self {
             name,
             serial,
             sizes,
+            controls: controls::Controls::new(controls),
+            sets: Vec::new(),
             ids64: false,
             configuration: 0,
             probed: (format_of(1), 0),
@@ -768,7 +846,7 @@ impl Device {
                 let [kind, which] = value.to_be_bytes();
                 match kind {
                     1 => Some(device_descriptor()),
-                    2 => Some(configuration_descriptor(&self.sizes)),
+                    2 => Some(configuration_descriptor(&self.sizes, &self.controls)),
                     3 => match which {
                         0 => Some(vec![4, 3, 0x09, 0x04]), // US English
                         STRING_MANUFACTURER => Some(string_descriptor("Ameleo")),
@@ -810,6 +888,11 @@ impl Device {
                     _ => None,
                 }
             }
+            // The camera terminal's and processing unit's controls.
+            (0xA1, _) if interface == 0 => {
+                let [entity, _] = index.to_be_bytes();
+                self.controls.get(entity, selector, request)
+            }
             _ => None,
         }
     }
@@ -831,6 +914,16 @@ impl Device {
                     self.frame = None;
                 }
                 true
+            }
+            (0x21, request::SET_CUR) if index as u8 == 0 => {
+                let [entity, _] = index.to_be_bytes();
+                match self.controls.set(entity, selector, data) {
+                    Some(sets) => {
+                        self.sets.extend(sets);
+                        true
+                    }
+                    None => false,
+                }
             }
             (0x21, request::SET_CUR)
                 if index as u8 == 1
@@ -1005,22 +1098,25 @@ const IDLE_STOP: Duration = Duration::from_secs(1);
 
 /// Play the camera on a usb-redir slot's `stream` until the slot closes or the task is
 /// aborted. `serial`: the camera's USB serial number, which lets the guest know it again. The
-/// client's H.264 access units come in `units`; what the guest asks of the client goes out in
-/// `calls`.
+/// client's H.264 access units come in `units`, its controls' values in `changes`; what the
+/// guest asks of the client goes out in `calls`.
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     stream: UnixStream,
     name: String,
     serial: String,
     sizes: Vec<FrameSize>,
+    controls: Vec<Control>,
     units: mpsc::Receiver<Vec<u8>>,
+    changes: mpsc::UnboundedReceiver<ControlSet>,
     calls: mpsc::UnboundedSender<Call>,
 ) {
     if sizes.is_empty() {
         return;
     }
-    let device = Device::new(name.clone(), serial, sizes);
+    let device = Device::new(name.clone(), serial, sizes, controls);
     let mut started = None;
-    match play(stream, device, units, &calls, &mut started).await {
+    match play(stream, device, units, changes, &calls, &mut started).await {
         Err(e) => warn!(camera = name, error = %format!("{e:#}"), "UVC camera ended"),
         Ok(()) => info!(camera = name, "UVC camera slot closed"),
     }
@@ -1129,6 +1225,7 @@ async fn play(
     mut stream: UnixStream,
     mut device: Device,
     mut units: mpsc::Receiver<Vec<u8>>,
+    mut changes: mpsc::UnboundedReceiver<ControlSet>,
     calls: &mpsc::UnboundedSender<Call>,
     started: &mut Option<u32>,
 ) -> Result<()> {
@@ -1193,11 +1290,18 @@ async fn play(
                     Vec::new()
                 }
             },
+            Some(change) = changes.recv() => {
+                device.controls.changed(change.set, change.property, change.mode, change.value);
+                Vec::new()
+            }
             // To stop the client's video a while after the guest stopped asking.
             _ = check.tick() => Vec::new(),
         };
         for packet in out {
             stream.write_all(&packet).await?;
+        }
+        for set in device.sets.drain(..) {
+            let _ = calls.send(Call::Control(set));
         }
         // The client streams the format the guest takes, from a keyframe; and stops a while
         // after the guest stopped asking.
@@ -1251,7 +1355,7 @@ mod tests {
     /// total length; the class headers' total lengths cover their descriptors.
     #[test]
     fn configuration_adds_up() {
-        let d = configuration_descriptor(&sizes());
+        let d = configuration_descriptor(&sizes(), &controls::Controls::new(Vec::new()));
         assert_eq!(usize::from(u16::from_le_bytes([d[2], d[3]])), d.len());
         let mut at = 0;
         let mut kinds = Vec::new();
@@ -1262,10 +1366,10 @@ mod tests {
             at += length;
         }
         assert_eq!(at, d.len());
-        // Configuration, association, VC interface + header + terminal, unit, terminal, VS
+        // Configuration, association, VC interface + header + terminal, two units, terminal, VS
         // interface + header + H.264 (format, 2 frames, color) + NV12 (the same), endpoint.
         let formats = 2;
-        assert_eq!(kinds.len(), 10 + 4 * usize::from(formats));
+        assert_eq!(kinds.len(), 11 + 4 * usize::from(formats));
         let subtypes: Vec<u8> = kinds
             .iter()
             .filter(|(kind, _)| *kind == 0x24)
@@ -1274,15 +1378,18 @@ mod tests {
         assert_eq!(
             subtypes,
             [
-                0x01, 0x02, 0x07, 0x03, 0x01, 0x13, 0x14, 0x14, 0x0D, 0x04, 0x05, 0x05, 0x0D
+                0x01, 0x02, 0x05, 0x07, 0x03, 0x01, 0x13, 0x14, 0x14, 0x0D, 0x04, 0x05, 0x05, 0x0D
             ]
         );
         // The VC header: UVC 1.5, its total length from it to the end of the terminals.
         let vc = 9 + 8 + 9;
         assert_eq!(u16::from_le_bytes([d[vc + 3], d[vc + 4]]), 0x0150);
-        assert_eq!(u16::from_le_bytes([d[vc + 5], d[vc + 6]]), 13 + 18 + 13 + 9);
+        assert_eq!(
+            u16::from_le_bytes([d[vc + 5], d[vc + 6]]),
+            13 + 18 + 13 + 13 + 9
+        );
         // The VS input header's: from it to the endpoint.
-        let vs = vc + 13 + 18 + 13 + 9 + 9;
+        let vs = vc + 13 + 18 + 13 + 13 + 9 + 9;
         assert_eq!((d[vs + 2], d[vs + 3]), (0x01, formats));
         assert_eq!(
             usize::from(u16::from_le_bytes([d[vs + 4], d[vs + 5]])),
@@ -1359,7 +1466,7 @@ mod tests {
     /// last one marked.
     #[test]
     fn a_frame_streams() {
-        let mut device = Device::new("cam".into(), "1".into(), sizes());
+        let mut device = Device::new("cam".into(), "1".into(), sizes(), Vec::new());
         device.configuration = 1;
         let mut probe = vec![0u8; PROBE_LENGTH];
         probe[2] = FORMAT_NV12;
@@ -1440,7 +1547,7 @@ mod tests {
     /// access units from a keyframe, one each, whole and marked.
     #[test]
     fn h264_relays_access_units() {
-        let mut device = Device::new("cam".into(), "1".into(), sizes());
+        let mut device = Device::new("cam".into(), "1".into(), sizes(), Vec::new());
         device.configuration = 1;
         let mut commit = vec![0u8; PROBE_LENGTH];
         commit[2] = FORMAT_H264;
@@ -1490,7 +1597,7 @@ mod tests {
 
     #[test]
     fn a_waiting_request_is_cancelled() {
-        let mut device = Device::new("cam".into(), "1".into(), sizes());
+        let mut device = Device::new("cam".into(), "1".into(), sizes(), Vec::new());
         device.configuration = 1;
         let mut body = vec![VIDEO_ENDPOINT, 0, 0, 2, 0, 0, 0, 0, 0, 0];
         body[2..4].copy_from_slice(&512u16.to_le_bytes());

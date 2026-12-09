@@ -614,9 +614,15 @@ async fn run(
                                 let sizes = crate::guest::uvc::frame_sizes(a.formats.iter().enumerate().map(|(i, f)| {
                                     crate::guest::uvc::FrameSize::new(i as u32, f.width, f.height, f.fps_numerator, f.fps_denominator)
                                 }));
-                                usb.camera(a.id, a.name.clone(), sizes).await;
+                                let controls = crate::guest::uvc::controls(&a.controls);
+                                usb.camera(a.id, a.name.clone(), sizes, controls).await;
                             }
                             Some(M::Remove(r)) => usb.camera_removed(r.id),
+                            Some(M::ControlValue(v)) => {
+                                if let Some(value) = crate::guest::uvc::control_value(&v) {
+                                    usb.camera_control(v.id, value);
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -784,6 +790,16 @@ async fn run(
                         if let Some(mid) = usb.camera_mid(id) {
                             session.camera_keyframe(&mid);
                         }
+                    }
+                    Call::Control(set) => {
+                        let call = CameraCall::Control {
+                            client_id: id,
+                            set: set.set,
+                            property: set.property,
+                            mode: set.mode,
+                            value: set.value,
+                        };
+                        send_all(session, Channel::Camera, cameras.call(call, session));
                     }
                 }
             }

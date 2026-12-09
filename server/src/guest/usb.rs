@@ -191,6 +191,8 @@ struct UvcCamera {
     task: tokio::task::AbortHandle,
     /// The client's access units, for the device.
     units: mpsc::Sender<Vec<u8>>,
+    /// The client's controls' values, for the device.
+    changes: mpsc::UnboundedSender<super::uvc::ControlSet>,
     /// The camera track the client streams it on, while it does.
     mid: Option<String>,
 }
@@ -418,7 +420,13 @@ impl ViewerUsb {
     }
 
     /// PROTOTYPE: show the client's camera `id` in the guest as a UVC camera, in a free slot.
-    pub async fn camera(&mut self, id: u32, name: String, sizes: Vec<super::uvc::FrameSize>) {
+    pub async fn camera(
+        &mut self,
+        id: u32,
+        name: String,
+        sizes: Vec<super::uvc::FrameSize>,
+        controls: Vec<super::uvc::Control>,
+    ) {
         if !self.allowed || sizes.is_empty() || self.cameras.contains_key(&id) {
             return;
         }
@@ -443,6 +451,7 @@ impl ViewerUsb {
         // Told apart from the agent's camera of the same name.
         let name = format!("{name} (USB)");
         let (units_tx, units) = mpsc::channel(32);
+        let (changes_tx, changes) = mpsc::unbounded_channel();
         let (calls_tx, mut calls) = mpsc::unbounded_channel();
         let camera_calls = self.camera_calls.clone();
         let task = tokio::spawn(async move {
@@ -452,7 +461,9 @@ impl ViewerUsb {
                 }
             };
             tokio::join!(
-                super::uvc::run(stream, name, serial, sizes, units, calls_tx),
+                super::uvc::run(
+                    stream, name, serial, sizes, controls, units, changes, calls_tx
+                ),
                 forward
             );
             drop(taken);
@@ -462,6 +473,7 @@ impl ViewerUsb {
             UvcCamera {
                 task: task.abort_handle(),
                 units: units_tx,
+                changes: changes_tx,
                 mid: None,
             },
         );
@@ -478,6 +490,13 @@ impl ViewerUsb {
     pub fn camera_track(&mut self, id: u32, mid: Option<String>) {
         if let Some(camera) = self.cameras.get_mut(&id) {
             camera.mid = mid;
+        }
+    }
+
+    /// PROTOTYPE: the client says the mode and value of one of camera `id`'s controls.
+    pub fn camera_control(&self, id: u32, value: super::uvc::ControlSet) {
+        if let Some(camera) = self.cameras.get(&id) {
+            let _ = camera.changes.send(value);
         }
     }
 
