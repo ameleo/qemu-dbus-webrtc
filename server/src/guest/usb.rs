@@ -73,6 +73,12 @@ struct Parked {
     generation: u64,
 }
 
+/// Whether a camera's controls are those of a camera parked before, whatever their modes and
+/// values, in the same order.
+fn same_controls(parked: &[super::uvc::Control], announced: &[super::uvc::Control]) -> bool {
+    parked.len() == announced.len() && parked.iter().zip(announced).all(|(a, b)| a.same_as(b))
+}
+
 /// Remove the entry of `key` if it is still the one of `generation`.
 fn expire<T>(
     parked: &mut HashMap<(String, String), T>,
@@ -287,9 +293,10 @@ struct UvcCamera {
     /// Where what the guest asks of the camera goes: the client's id of the camera and its
     /// viewer's channel; none while the camera waits for its viewer to come back.
     calls_to: CallsTo,
-    /// Its name and sizes as the client announced them.
+    /// Its name, sizes and controls as the client announced them.
     name: String,
     sizes: Vec<super::uvc::FrameSize>,
+    controls: Vec<super::uvc::Control>,
     /// The camera track the client streams it on, while it does.
     mid: Option<String>,
 }
@@ -517,8 +524,8 @@ impl ViewerUsb {
     }
 
     /// Show the client's camera `id` in the guest as a UVC camera, in a free slot;
-    /// or, if this account's last viewer left it in the guest with the same sizes, take that
-    /// one back.
+    /// or, if this account's last viewer left it in the guest with the same sizes and
+    /// controls, take that one back: the guest read its descriptors already.
     pub async fn camera(
         &mut self,
         id: u32,
@@ -530,22 +537,32 @@ impl ViewerUsb {
             return Err("this client may not bring cameras".into());
         }
         if sizes.is_empty() {
-            return Err("no format the guest takes (even sizes up to 3840x2160)".into());
+            return Err(
+                "no format the guest takes (even sizes up to 1920x1080, 1 to 120 frames a second)"
+                    .into(),
+            );
         }
         if self.cameras.contains_key(&id) {
             return Err("this camera id is announced already".into());
         }
         let key = (self.account.clone(), name.clone());
-        let parked = {
-            let mut parked = self.usb.parked.lock().unwrap();
-            match parked.get(&key) {
-                // Not one whose slot closed meanwhile (the VM stopped).
-                Some(p) if p.camera.sizes == sizes && !p.camera.task.is_finished() => {
-                    parked.remove(&key)
-                }
-                _ => None,
+        let parked = self.usb.parked.lock().unwrap().remove(&key);
+        // Not one whose slot closed meanwhile (the VM stopped).
+        let parked = parked.and_then(|p| {
+            let same = p.camera.sizes == sizes
+                && same_controls(&p.camera.controls, &controls)
+                && !p.camera.task.is_finished();
+            if !same {
+                // Another camera now under that name: the guest's one goes, this one comes.
+                info!(
+                    camera = name,
+                    "UVC camera unplugged: its client came back changed"
+                );
+                p.expiry.abort();
+                p.camera.task.abort();
             }
-        };
+            same.then_some(p)
+        });
         if let Some(parked) = parked {
             parked.expiry.abort();
             info!(camera = name, "UVC camera taken back");
@@ -584,6 +601,7 @@ impl ViewerUsb {
         let forward_to = calls_to.clone();
         let device_sizes = sizes.clone();
         let kept_sizes = sizes;
+        let kept_controls = controls.clone();
         let task = tokio::spawn(async move {
             let forward = async {
                 while let Some(call) = calls.recv().await {
@@ -616,6 +634,7 @@ impl ViewerUsb {
                 calls_to,
                 name,
                 sizes: kept_sizes,
+                controls: kept_controls,
                 mid: None,
             },
         );

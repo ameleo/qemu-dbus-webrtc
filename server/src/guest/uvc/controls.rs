@@ -41,6 +41,25 @@ pub struct Control {
     pub value: i32,
 }
 
+impl Control {
+    /// Whether `other` is the same control, whatever their modes and values: the guest's
+    /// descriptors and answers hold for both.
+    pub fn same_as(&self, other: &Control) -> bool {
+        let shape = |c: &Control| {
+            (
+                c.set,
+                c.property,
+                c.capabilities,
+                c.min,
+                c.max,
+                c.step,
+                c.default,
+            )
+        };
+        shape(self) == shape(other)
+    }
+}
+
 /// What the guest asks of a control: the client's control, its mode and value.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Set {
@@ -486,6 +505,18 @@ mod tests {
             control(2, 2, -64, 64, 0),
             control(2, 4, -180, 180, 0),
         ])
+    }
+
+    /// Controls are the same whatever their modes and values, not across another range.
+    #[test]
+    fn controls_compare_by_shape() {
+        let a = control(2, 2, -10, 10, 0);
+        let mut b = a;
+        b.mode = AUTO;
+        b.value = 7;
+        assert!(a.same_as(&b));
+        assert!(!a.same_as(&control(2, 2, -10, 20, 0)));
+        assert!(!a.same_as(&control(2, 3, -10, 10, 0)));
     }
 
     #[test]
