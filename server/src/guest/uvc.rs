@@ -614,8 +614,14 @@ struct Device {
     units: VecDeque<Vec<u8>>,
     /// No access unit goes to the guest before a keyframe: at the start, after a drop.
     broken: bool,
-    /// The frame being sent, and how much of it went.
+    /// The frame being sent, and how much of it went into payloads.
     frame: Option<(Vec<u8>, usize)>,
+    /// The payload being sent (header and data), and how much of it went: a payload is one
+    /// bulk transfer, which can take several of the guest's requests.
+    payload: Option<(Vec<u8>, usize)>,
+    /// A payload shorter than the most ended exactly at the end of a request: the next
+    /// request ends its transfer with a zero-length packet.
+    close_payload: bool,
     /// The frame id bit of the payload headers: toggles at each frame.
     fid: bool,
     /// Where the device clock starts, and the presentation time of the frame being sent.
@@ -639,6 +645,8 @@ impl Device {
             units: VecDeque::new(),
             broken: true,
             frame: None,
+            payload: None,
+            close_payload: false,
             fid: false,
             epoch: std::time::Instant::now(),
             pts: 0,
@@ -652,7 +660,7 @@ impl Device {
     /// The device is gone or was reset: no stream.
     fn stop(&mut self) {
         self.committed = None;
-        self.frame = None;
+        self.drop_frame();
         self.units.clear();
     }
 
@@ -911,7 +919,7 @@ impl Device {
             // stream (the guest's way to stop a bulk camera).
             (0x00..=0x02, 1 | 3) => {
                 if request_type == 0x02 && request == 1 && index as u8 == VIDEO_ENDPOINT {
-                    self.frame = None;
+                    self.drop_frame();
                 }
                 true
             }
@@ -954,7 +962,7 @@ impl Device {
                         "UVC camera committed"
                     );
                     self.committed = Some((format, size));
-                    self.frame = None;
+                    self.drop_frame();
                     self.units.clear();
                 }
                 true
@@ -1046,45 +1054,79 @@ impl Device {
         }
     }
 
-    /// Answer the waiting requests with the frame being sent, a payload each.
+    /// No frame is being sent anymore.
+    fn drop_frame(&mut self) {
+        self.frame = None;
+        self.payload = None;
+        self.close_payload = false;
+    }
+
+    /// The next payload of the frame being sent, if there is one: a header, then as much of
+    /// the frame as fits in [`MAX_PAYLOAD`].
+    fn next_payload(&mut self) -> Option<Vec<u8>> {
+        if self.frame.is_none()
+            && let Some(unit) = self.units.pop_front()
+        {
+            self.frame = Some((unit, 0));
+        }
+        let (frame, sent) = self.frame.as_mut()?;
+        let part = (MAX_PAYLOAD - HEADER).min(frame.len() - *sent);
+        let end = *sent + part == frame.len();
+        // The device clock, and the 1 ms frame number of the bus (11 bits).
+        let elapsed = self.epoch.elapsed();
+        let clock = (elapsed.as_nanos() * u128::from(CLOCK_HZ) / 1_000_000_000) as u32;
+        let sof = (elapsed.as_millis() & 0x7FF) as u16;
+        if *sent == 0 {
+            self.pts = clock;
+        }
+        let mut payload = Vec::with_capacity(HEADER + part);
+        // Header: its length; end of header, source clock, presentation time, end of frame,
+        // frame id; the presentation time; the source clock and frame number.
+        payload.push(HEADER as u8);
+        payload.push(0x80 | 0x08 | 0x04 | u8::from(end) << 1 | u8::from(self.fid));
+        payload.extend_from_slice(&self.pts.to_le_bytes());
+        payload.extend_from_slice(&clock.to_le_bytes());
+        payload.extend_from_slice(&sof.to_le_bytes());
+        payload.extend_from_slice(&frame[*sent..*sent + part]);
+        *sent += part;
+        if end {
+            self.frame = None;
+            self.fid = !self.fid;
+        }
+        Some(payload)
+    }
+
+    /// Answer the waiting requests with the payloads of the frame being sent.
+    ///
+    /// A payload is one bulk transfer (UVC 1.5, 2.4.3.2), which ends when it reaches the
+    /// guest's request length or a short packet: a payload longer than a request goes on in
+    /// the next ones, with no header of its own; one that is shorter than the most
+    /// (dwMaxPayloadTransferSize, [`MAX_PAYLOAD`]) but fills a request exactly is closed by a
+    /// zero-length packet, as Linux's driver reads a full request as more to come.
     fn serve(&mut self) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
-        loop {
-            if self.frame.is_none()
-                && let Some(unit) = self.units.pop_front()
-            {
-                self.frame = Some((unit, 0));
+        while let Some(request) = self.requests.front() {
+            let length = request.length;
+            if self.close_payload {
+                let request = self.requests.pop_front().unwrap();
+                self.close_payload = false;
+                out.push(self.bulk_reply(request.id, status::SUCCESS, &[]));
+                continue;
             }
-            let Some((frame, sent)) = &mut self.frame else {
-                break;
-            };
-            let Some(request) = self.requests.pop_front() else {
-                break;
-            };
-            let room = request.length.min(MAX_PAYLOAD).saturating_sub(HEADER);
-            let part = room.min(frame.len() - *sent);
-            let end = *sent + part == frame.len();
-            // The device clock, and the 1 ms frame number of the bus (11 bits).
-            let elapsed = self.epoch.elapsed();
-            let clock = (elapsed.as_nanos() * u128::from(CLOCK_HZ) / 1_000_000_000) as u32;
-            let sof = (elapsed.as_millis() & 0x7FF) as u16;
-            if *sent == 0 {
-                self.pts = clock;
+            if self.payload.is_none() {
+                match self.next_payload() {
+                    Some(payload) => self.payload = Some((payload, 0)),
+                    None => break,
+                }
             }
-            let mut payload = Vec::with_capacity(HEADER + part);
-            // Header: its length; end of header, source clock, presentation time, end of
-            // frame, frame id; the presentation time; the source clock and frame number.
-            payload.push(HEADER as u8);
-            payload.push(0x80 | 0x08 | 0x04 | u8::from(end) << 1 | u8::from(self.fid));
-            payload.extend_from_slice(&self.pts.to_le_bytes());
-            payload.extend_from_slice(&clock.to_le_bytes());
-            payload.extend_from_slice(&sof.to_le_bytes());
-            payload.extend_from_slice(&frame[*sent..*sent + part]);
+            let request = self.requests.pop_front().unwrap();
+            let (payload, sent) = self.payload.as_mut().unwrap();
+            let part = length.min(payload.len() - *sent);
+            let data = payload[*sent..*sent + part].to_vec();
             *sent += part;
-            let data = payload;
-            if end {
-                self.frame = None;
-                self.fid = !self.fid;
+            if *sent == payload.len() {
+                self.close_payload = part == length && payload.len() < MAX_PAYLOAD;
+                self.payload = None;
             }
             out.push(self.bulk_reply(request.id, status::SUCCESS, &data));
         }
@@ -1592,6 +1634,47 @@ mod tests {
         assert_eq!(
             fit(frame, (2, 4)),
             [0, 2, 0, 2, 4, 6, 4, 6, 100, 101, 100, 101]
+        );
+    }
+
+    /// Requests smaller than a payload, as Linux's driver makes them (16 KiB): a payload
+    /// goes on in the next request without a header, and one that fills a request exactly
+    /// is closed by a zero-length packet.
+    #[test]
+    fn payloads_span_requests() {
+        let mut device = Device::new("cam".into(), "1".into(), sizes(), Vec::new());
+        device.configuration = 1;
+        let mut commit = vec![0u8; PROBE_LENGTH];
+        commit[2] = FORMAT_H264;
+        commit[3] = 2;
+        control(&mut device, 0x21, request::SET_CUR, 0x0200, 1, &commit, 34);
+        let request = 16 * 1024;
+        // A keyframe of a payload and a half: 32 KiB, then 16 KiB exactly.
+        let mut unit = vec![0, 0, 1, 0x65];
+        unit.resize(MAX_PAYLOAD - HEADER + request - HEADER, 7);
+        assert!(device.unit(unit.clone()).0.is_empty());
+        let mut replies = Vec::new();
+        for id in 0..5 {
+            replies.extend(device.packet(bulk_request(id, request)).unwrap());
+        }
+        let data: Vec<&[u8]> = replies.iter().map(|r| &r[12 + 10..]).collect();
+        assert_eq!(
+            data.iter().map(|d| d.len()).collect::<Vec<_>>(),
+            [request, request, request, 0],
+            "the first payload in two requests, the second in one, then its end"
+        );
+        // Headers at the start of each payload only; the second one ends the frame.
+        assert_eq!((data[0][0], data[0][1] & 0x02), (HEADER as u8, 0));
+        assert_eq!(&data[1][..4], &unit[request - HEADER..request - HEADER + 4]);
+        assert_eq!((data[2][0], data[2][1] & 0x02), (HEADER as u8, 0x02));
+        let mut got = data[0][HEADER..].to_vec();
+        got.extend_from_slice(data[1]);
+        got.extend_from_slice(&data[2][HEADER..]);
+        assert_eq!(got, unit);
+        assert_eq!(
+            device.requests.len(),
+            1,
+            "the last request waits for a frame"
         );
     }
 
