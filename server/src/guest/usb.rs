@@ -18,7 +18,7 @@
 //! sends what nobody asked for) is taken out.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -54,6 +54,8 @@ pub struct Usb {
     /// [`CAMERA_KEPT`], by account and camera name: the account's next viewer that announces
     /// the same camera takes them back.
     parked: Mutex<HashMap<(String, String), Parked>>,
+    /// The generation of the next camera parked, so that an expiry removes only its own.
+    parkings: AtomicU64,
 }
 
 /// How long a camera stays in the guest after its viewer left (the client closed, the link
@@ -66,6 +68,23 @@ struct Parked {
     camera: UvcCamera,
     /// The task that unplugs it when the time is up.
     expiry: tokio::task::AbortHandle,
+    /// Told apart from a camera parked later under the same key: an expiry past its sleep
+    /// is not stopped by `abort`, and must not remove its successor.
+    generation: u64,
+}
+
+/// Remove the entry of `key` if it is still the one of `generation`.
+fn expire<T>(
+    parked: &mut HashMap<(String, String), T>,
+    key: &(String, String),
+    generation: u64,
+    generation_of: impl Fn(&T) -> u64,
+) -> Option<T> {
+    if generation_of(parked.get(key)?) == generation {
+        parked.remove(key)
+    } else {
+        None
+    }
 }
 
 impl Usb {
@@ -74,6 +93,7 @@ impl Usb {
             vm,
             taken: Mutex::default(),
             parked: Mutex::default(),
+            parkings: AtomicU64::new(0),
         })
     }
 
@@ -134,9 +154,13 @@ impl Usb {
         let key = (account.to_owned(), camera.name.clone());
         let usb = self.clone();
         let expired = key.clone();
+        let generation = self.parkings.fetch_add(1, Ordering::Relaxed);
         let expiry = tokio::spawn(async move {
             tokio::time::sleep(CAMERA_KEPT).await;
-            if let Some(parked) = usb.parked.lock().unwrap().remove(&expired) {
+            let gone = expire(&mut usb.parked.lock().unwrap(), &expired, generation, |p| {
+                p.generation
+            });
+            if let Some(parked) = gone {
                 info!(
                     camera = expired.1,
                     "UVC camera unplugged: its client did not come back"
@@ -153,6 +177,7 @@ impl Usb {
             Parked {
                 camera,
                 expiry: expiry.abort_handle(),
+                generation,
             },
         );
         if let Some(replaced) = replaced {
@@ -735,6 +760,19 @@ async fn relay<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An expiry removes the camera it was started for, not one parked after it under the
+    /// same key.
+    #[test]
+    fn an_expiry_removes_only_its_own() {
+        let key = ("user".to_string(), "Camera".to_string());
+        let mut parked = HashMap::from([(key.clone(), 2u64)]);
+        assert_eq!(expire(&mut parked, &key, 1, |&g| g), None);
+        assert_eq!(parked.get(&key), Some(&2));
+        assert_eq!(expire(&mut parked, &key, 2, |&g| g), Some(2));
+        assert!(parked.is_empty());
+        assert_eq!(expire(&mut parked, &key, 2, |&g| g), None);
+    }
 
     #[test]
     fn a_device_as_described() {
