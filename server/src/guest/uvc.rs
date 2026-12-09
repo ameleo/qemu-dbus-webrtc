@@ -639,8 +639,11 @@ struct Device {
     /// Frames waiting for the guest: H.264 access units of the client, or the last NV12 frame
     /// decoded.
     units: VecDeque<Vec<u8>>,
-    /// No access unit goes to the guest before a keyframe: at the start, after a drop.
+    /// No access unit goes to the guest before a keyframe: at the start, after a drop, after
+    /// a commit.
     broken: bool,
+    /// A keyframe to ask the client for: the guest committed a stream, which starts at one.
+    keyframe_wanted: bool,
     /// The frame being sent, and how much of it went into payloads.
     frame: Option<(Vec<u8>, usize)>,
     /// The payload being sent (header and data), and how much of it went: a payload is one
@@ -678,6 +681,7 @@ impl Device {
             requests: VecDeque::new(),
             units: VecDeque::new(),
             broken: true,
+            keyframe_wanted: false,
             frame: None,
             payload: None,
             close_payload: false,
@@ -1002,6 +1006,10 @@ impl Device {
                     self.committed = Some((format, size));
                     self.drop_frame();
                     self.units.clear();
+                    // A new stream for the guest's decoder, or for ours after H.264: from an
+                    // IDR picture, which the client sends only when asked.
+                    self.broken = true;
+                    self.keyframe_wanted = true;
                 }
                 true
             }
@@ -1466,6 +1474,9 @@ async fn play(
         for set in device.sets.drain(..) {
             let _ = calls.send(Call::Control(set));
         }
+        if std::mem::take(&mut device.keyframe_wanted) {
+            let _ = calls.send(Call::Keyframe);
+        }
         // The client streams the format the guest takes, from a keyframe; and stops a while
         // after the guest stopped asking.
         let wanted = device.wanted();
@@ -1821,6 +1832,14 @@ mod tests {
         let payload = &out[0][12 + 10..];
         assert_eq!(payload[1] & 0x03, 0x02 | 1);
         assert_eq!(&payload[HEADER..], slice);
+
+        // Committed again (the application restarted): from an IDR picture, asked for.
+        device.keyframe_wanted = false;
+        control(&mut device, 0x21, request::SET_CUR, 0x0200, 1, &commit, 34);
+        assert!(device.keyframe_wanted);
+        assert!(device.packet(bulk_request(3, 65_536)).unwrap().is_empty());
+        assert_eq!(device.unit(slice.clone()), (Vec::new(), false));
+        assert_eq!(device.unit(idr.clone()).0.len(), 1);
     }
 
     /// A picture of another size is scaled to the nearest sample, both planes.
