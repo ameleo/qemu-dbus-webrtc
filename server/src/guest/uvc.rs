@@ -587,6 +587,10 @@ mod request {
     pub const VC_REQUEST_ERROR_CODE: u8 = 2;
 }
 
+/// The most bulk requests of the usb-guest that wait for video: far more than a UVC driver
+/// posts (Linux's five), so that only a guest that floods the endpoint meets a stall.
+const MAX_REQUESTS: usize = 256;
+
 /// A bulk IN request of the usb-guest, waiting for video: its id and how many bytes it takes.
 #[derive(Debug)]
 struct Request {
@@ -797,7 +801,10 @@ impl Device {
                 }
                 let length = usize::from(u16::from_le_bytes([body[2], body[3]]))
                     | usize::from(u16::from_le_bytes([body[8], body[9]])) << 16;
-                if body[0] != VIDEO_ENDPOINT || self.configuration != 1 {
+                if body[0] != VIDEO_ENDPOINT
+                    || self.configuration != 1
+                    || self.requests.len() >= MAX_REQUESTS
+                {
                     vec![self.bulk_reply_on(body[0], id, status::STALL, &[])]
                 } else {
                     self.requests.push_back(Request { id, length });
@@ -1898,6 +1905,20 @@ mod tests {
             1,
             "the last request waits for a frame"
         );
+    }
+
+    /// Requests past [`MAX_REQUESTS`] are stalled, not kept.
+    #[test]
+    fn requests_are_bounded() {
+        let mut device = Device::new("cam".into(), "1".into(), sizes(), Vec::new(), true);
+        device.configuration = 1;
+        for id in 0..MAX_REQUESTS as u64 {
+            assert!(device.packet(bulk_request(id, 512)).unwrap().is_empty());
+        }
+        let out = device.packet(bulk_request(999, 512)).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0][12 + 1], status::STALL);
+        assert_eq!(device.requests.len(), MAX_REQUESTS);
     }
 
     #[test]
