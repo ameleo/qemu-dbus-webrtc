@@ -306,6 +306,15 @@ impl Controls {
         if uvc == Uvc::PanTilt {
             let pan = self.client(Uvc::PanTilt.source());
             let tilt = self.client(TILT);
+            if request == GET_INFO {
+                // One byte for the control (4.1.2, table 4-3): settable if either half is.
+                let info = [pan, tilt]
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|axis| self.value_get(uvc, Some(axis), GET_INFO))
+                    .fold(0, |info, byte| info | byte[0]);
+                return Some(vec![info]);
+            }
             let mut out = self.value_get(uvc, pan, request)?;
             out.extend(self.value_get(uvc, tilt, request)?);
             return Some(out);
@@ -498,6 +507,8 @@ mod tests {
         let mut pan_tilt = 7200i32.to_le_bytes().to_vec();
         pan_tilt.extend_from_slice(&0i32.to_le_bytes());
         assert_eq!(c.get(1, 0x0D, GET_CUR), Some(pan_tilt));
+        // One GET_INFO byte, though tilt is absent: get and set.
+        assert_eq!(c.get(1, 0x0D, GET_INFO), Some(vec![INFO_GET | INFO_SET]));
         // Hue -180° = -18000.
         assert_eq!(
             c.get(4, 0x06, GET_MIN),
