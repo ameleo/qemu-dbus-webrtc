@@ -688,7 +688,8 @@ uvcvideo).
 3. When a guest application opens a camera, the server tells the client which track and format
    to use.
 4. The client sends H.264 on a WebRTC track. In the H.264 format, the server relays it as
-   received. In the NV12 format, which most applications take, it decodes it on the GPU.
+   received. In the NV12 format, which most applications take, it decodes it on the GPU; a
+   host whose GPU does not decode H.264 offers H.264 alone.
 5. A control changed in the guest goes to the client, and the value the camera took comes back.
 
 A camera whose client went away stays in the guest for 30 seconds: an application that uses it

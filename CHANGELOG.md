@@ -9,8 +9,8 @@ What each release brings. The packages are on the
 
 - **Cameras without the guest agent:** each client camera is a USB webcam (UVC 1.5) that the
   server emulates in one of the VM's `usb-redir` slots, so the guest uses its own UVC driver.
-  It offers the client's H.264 as it comes and NV12 decoded on the host's GPU, with the client's
-  controls. A camera whose client went away stays in the guest for 30 seconds, for the same user
+  It offers the client's H.264 as it comes and, when the host's GPU decodes H.264, NV12, with
+  the client's controls. A camera whose client went away stays in the guest for 30 seconds, for the same user
   to come back with it. A VM needs a slot per camera, and a `<redirfilter>` must let in the video
   class (`0x0e`). `CameraAdded` now says whether a slot took the camera.
 

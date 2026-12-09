@@ -69,8 +69,8 @@ especially welcome. To give feedback or contribute, see [CONTRIBUTING.md](CONTRI
   many devices it takes, and which ([docs/guests.md](docs/guests.md#usb-devices)).
 - **Camera redirection:** client cameras in the guest as USB webcams (UVC 1.5), with their
   controls (brightness, focus, zoom), without the guest agent. Each camera takes one of the VM's
-  USB slots. The guest gets the client's H.264, or NV12 decoded on the host's GPU. A camera
-  streams only while a guest application uses it.
+  USB slots. The guest gets the client's H.264, or NV12 when the host's GPU decodes H.264. A
+  camera streams only while a guest application uses it.
 - **Metrics** for Prometheus, in the OpenMetrics text format: sessions, media paths, encoding,
   network (`[metrics] listen`, off by default).
 

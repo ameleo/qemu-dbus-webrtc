@@ -295,13 +295,15 @@ const NV12: [u8; 16] = [
     0x4E, 0x56, 0x31, 0x32, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
 ];
 
-/// The formats' indexes in the descriptors (bFormatIndex). What is out of range takes NV12.
+/// The formats' indexes in the descriptors (bFormatIndex). NV12 is offered only when the
+/// host's GPU decodes H.264.
 const FORMAT_H264: u8 = 1;
 const FORMAT_NV12: u8 = 2;
 
-/// The format of a descriptors' index.
-fn format_of(index: u8) -> u8 {
-    if index == FORMAT_H264 {
+/// The format of a descriptors' index: what is out of range, or NV12 not offered, takes the
+/// last format offered.
+fn format_of(index: u8, nv12: bool) -> u8 {
+    if index == FORMAT_H264 || !nv12 {
         FORMAT_H264
     } else {
         FORMAT_NV12
@@ -337,7 +339,11 @@ fn qualifier_descriptor() -> Vec<u8> {
 }
 
 /// The configuration, with all its interfaces, class descriptors and endpoint.
-fn configuration_descriptor(sizes: &[FrameSize], controls: &controls::Controls) -> Vec<u8> {
+fn configuration_descriptor(
+    sizes: &[FrameSize],
+    controls: &controls::Controls,
+    nv12: bool,
+) -> Vec<u8> {
     // VideoControl: header, camera input terminal (1), processing unit (4), encoding unit (3),
     // output terminal (2).
     let mut terminals = Vec::new();
@@ -447,8 +453,8 @@ fn configuration_descriptor(sizes: &[FrameSize], controls: &controls::Controls) 
         }
         formats.extend_from_slice(&color);
     }
-    let count = 2;
-    {
+    let count = 1 + u8::from(nv12);
+    if nv12 {
         // Uncompressed NV12 (Uncompressed Payload, table 3-1): 12 bits per pixel, default
         // frame 1, no aspect ratio, not interlaced, no copy protection.
         formats.extend_from_slice(&[27, 0x24, 0x04, FORMAT_NV12, sizes.len() as u8]);
@@ -619,6 +625,8 @@ struct Device {
     name: String,
     serial: String,
     sizes: Vec<FrameSize>,
+    /// Whether NV12 is offered: the host's GPU decodes H.264.
+    nv12: bool,
     controls: controls::Controls,
     /// Controls the guest set, for the client.
     sets: Vec<ControlSet>,
@@ -649,16 +657,23 @@ struct Device {
 }
 
 impl Device {
-    fn new(name: String, serial: String, sizes: Vec<FrameSize>, controls: Vec<Control>) -> Self {
+    fn new(
+        name: String,
+        serial: String,
+        sizes: Vec<FrameSize>,
+        controls: Vec<Control>,
+        nv12: bool,
+    ) -> Self {
         Self {
             name,
             serial,
             sizes,
+            nv12,
             controls: controls::Controls::new(controls),
             sets: Vec::new(),
             ids64: false,
             configuration: 0,
-            probed: (format_of(1), 0),
+            probed: (format_of(1, nv12), 0),
             committed: None,
             requests: VecDeque::new(),
             units: VecDeque::new(),
@@ -873,7 +888,11 @@ impl Device {
                 let [kind, which] = value.to_be_bytes();
                 match kind {
                     1 => Some(device_descriptor()),
-                    2 => Some(configuration_descriptor(&self.sizes, &self.controls)),
+                    2 => Some(configuration_descriptor(
+                        &self.sizes,
+                        &self.controls,
+                        self.nv12,
+                    )),
                     3 => match which {
                         0 => Some(vec![4, 3, 0x09, 0x04]), // US English
                         STRING_MANUFACTURER => Some(string_descriptor("Ameleo")),
@@ -957,7 +976,7 @@ impl Device {
                     && (selector == request::VS_PROBE || selector == request::VS_COMMIT) =>
             {
                 // bFormatIndex and bFrameIndex, 1-based; what is out of range takes the first.
-                let format = format_of(data.get(2).copied().unwrap_or(1));
+                let format = format_of(data.get(2).copied().unwrap_or(1), self.nv12);
                 let frame = usize::from(data.get(3).copied().unwrap_or(1));
                 let size = if (1..=self.sizes.len()).contains(&frame) {
                     frame - 1
@@ -1175,9 +1194,29 @@ pub async fn run(
     if sizes.is_empty() {
         return;
     }
-    let device = Device::new(name.clone(), serial, sizes, controls);
+    // NV12 only if the host's GPU decodes H.264: an application that took it would otherwise
+    // wait for frames that never come.
+    let decoder = match tokio::task::spawn_blocking(|| H264Decoder::open(None)).await {
+        Ok(Ok(decoder)) => Some(decoder),
+        Ok(Err(e)) => {
+            warn!(camera = name, error = %e, "no GPU decodes H.264: the camera offers H.264 only");
+            None
+        }
+        Err(_) => None,
+    };
+    let device = Device::new(name.clone(), serial, sizes, controls, decoder.is_some());
     let mut started = None;
-    match play(stream, device, units, changes, &calls, &mut started).await {
+    match play(
+        stream,
+        device,
+        decoder,
+        units,
+        changes,
+        &calls,
+        &mut started,
+    )
+    .await
+    {
         Err(e) => warn!(camera = name, error = %format!("{e:#}"), "UVC camera ended"),
         Ok(()) => info!(camera = name, "UVC camera slot closed"),
     }
@@ -1252,23 +1291,13 @@ const KEYFRAME_RETRY: Duration = Duration::from_secs(1);
 /// until `units` closes. Run on a thread of its own: decoding blocks.
 fn decode(
     name: &str,
+    mut decoder: H264Decoder,
     mut units: mpsc::Receiver<(Vec<u8>, (u16, u16))>,
     out: mpsc::Sender<Decoded>,
 ) {
-    let mut decoder: Option<H264Decoder> = None;
     // When the decoder last asked for a keyframe, while it waits for one.
     let mut lost: Option<std::time::Instant> = None;
     while let Some((unit, size)) = units.blocking_recv() {
-        let decoder = match &mut decoder {
-            Some(decoder) => decoder,
-            None => match H264Decoder::open(None) {
-                Ok(opened) => decoder.insert(opened),
-                Err(e) => {
-                    warn!(camera = name, error = %e, "no GPU decodes the camera's H.264");
-                    return;
-                }
-            },
-        };
         let sent = match decoder.decode(&unit) {
             Ok(frames) => {
                 lost = None;
@@ -1329,22 +1358,26 @@ fn fit(frame: qdw_video_vaapi::DecodedFrame, (width, height): (u16, u16)) -> Vec
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn play(
     mut stream: UnixStream,
     mut device: Device,
+    decoder: Option<H264Decoder>,
     mut units: Units,
     mut changes: mpsc::UnboundedReceiver<Change>,
     calls: &mpsc::UnboundedSender<Call>,
     started: &mut Option<u32>,
 ) -> Result<()> {
-    // The decoder, for NV12: it opens the GPU at the first access unit, and ends when
-    // `to_decoder` goes, with this function.
+    // The decoder, for NV12, on a thread of its own: it ends when `to_decoder` goes, with
+    // this function.
     let (to_decoder, decoder_units) = mpsc::channel(DECODER_QUEUE);
     let (decoder_out, mut decoded) = mpsc::channel(2);
-    let name = device.name.clone();
-    std::thread::Builder::new()
-        .name("uvc-decoder".into())
-        .spawn(move || decode(&name, decoder_units, decoder_out))?;
+    if let Some(decoder) = decoder {
+        let name = device.name.clone();
+        std::thread::Builder::new()
+            .name("uvc-decoder".into())
+            .spawn(move || decode(&name, decoder, decoder_units, decoder_out))?;
+    }
 
     stream.write_all(&hello()).await?;
     let mut buffer = Vec::new();
@@ -1384,8 +1417,11 @@ async fn play(
                                     device.broken = true;
                                     let _ = calls.send(Call::Keyframe);
                                 }
-                                // No GPU decodes it: said once by the decoder.
-                                Err(mpsc::error::TrySendError::Closed(_)) => {}
+                                // The decoder stopped (it panicked): rather than let the
+                                // guest wait for frames, the camera goes.
+                                Err(mpsc::error::TrySendError::Closed(_)) => {
+                                    bail!("the camera's decoder stopped");
+                                }
                             }
                         }
                         Vec::new()
@@ -1531,9 +1567,25 @@ mod tests {
 
     /// Every descriptor's length is its first byte, and they fill the configuration to its
     /// total length; the class headers' total lengths cover their descriptors.
+    /// Without a GPU that decodes H.264, the camera offers H.264 alone, and a probe of any
+    /// other format takes it.
+    #[test]
+    fn without_a_decoder_h264_only() {
+        let d = configuration_descriptor(&sizes(), &controls::Controls::new(Vec::new()), false);
+        assert_eq!(usize::from(u16::from_le_bytes([d[2], d[3]])), d.len());
+        let vs = 9 + 8 + 9 + 13 + 18 + 13 + 13 + 9 + 9;
+        assert_eq!((d[vs + 2], d[vs + 3]), (0x01, 1), "one format");
+        assert!(!d.windows(NV12.len()).any(|w| w == NV12));
+        assert_eq!(format_of(FORMAT_NV12, false), FORMAT_H264);
+        assert_eq!(format_of(FORMAT_NV12, true), FORMAT_NV12);
+        assert_eq!(format_of(0, true), FORMAT_NV12);
+        let device = Device::new("cam".into(), "1".into(), sizes(), Vec::new(), false);
+        assert_eq!(device.probed.0, FORMAT_H264);
+    }
+
     #[test]
     fn configuration_adds_up() {
-        let d = configuration_descriptor(&sizes(), &controls::Controls::new(Vec::new()));
+        let d = configuration_descriptor(&sizes(), &controls::Controls::new(Vec::new()), true);
         assert_eq!(usize::from(u16::from_le_bytes([d[2], d[3]])), d.len());
         let mut at = 0;
         let mut kinds = Vec::new();
@@ -1644,7 +1696,7 @@ mod tests {
     /// last one marked.
     #[test]
     fn a_frame_streams() {
-        let mut device = Device::new("cam".into(), "1".into(), sizes(), Vec::new());
+        let mut device = Device::new("cam".into(), "1".into(), sizes(), Vec::new(), true);
         device.configuration = 1;
         let mut probe = vec![0u8; PROBE_LENGTH];
         probe[2] = FORMAT_NV12;
@@ -1740,7 +1792,7 @@ mod tests {
 
     #[test]
     fn h264_relays_access_units() {
-        let mut device = Device::new("cam".into(), "1".into(), sizes(), Vec::new());
+        let mut device = Device::new("cam".into(), "1".into(), sizes(), Vec::new(), true);
         device.configuration = 1;
         let mut commit = vec![0u8; PROBE_LENGTH];
         commit[2] = FORMAT_H264;
@@ -1793,7 +1845,7 @@ mod tests {
     /// is closed by a zero-length packet.
     #[test]
     fn payloads_span_requests() {
-        let mut device = Device::new("cam".into(), "1".into(), sizes(), Vec::new());
+        let mut device = Device::new("cam".into(), "1".into(), sizes(), Vec::new(), true);
         device.configuration = 1;
         let mut commit = vec![0u8; PROBE_LENGTH];
         commit[2] = FORMAT_H264;
@@ -1831,7 +1883,7 @@ mod tests {
 
     #[test]
     fn a_waiting_request_is_cancelled() {
-        let mut device = Device::new("cam".into(), "1".into(), sizes(), Vec::new());
+        let mut device = Device::new("cam".into(), "1".into(), sizes(), Vec::new(), true);
         device.configuration = 1;
         let mut body = vec![VIDEO_ENDPOINT, 0, 0, 2, 0, 0, 0, 0, 0, 0];
         body[2..4].copy_from_slice(&512u16.to_le_bytes());
