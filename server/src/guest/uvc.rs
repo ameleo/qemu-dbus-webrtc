@@ -35,10 +35,11 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
-/// pid.codes' vendor id and one of its test product ids: for the prototype only, a product id
-/// of our own is needed before this ships.
-const VENDOR_ID: u16 = 0x1209;
-const PRODUCT_ID: u16 = 0x0001;
+/// The vendor id QEMU gives its own USB devices (0x46f4, the CRC-16 of "QEMU", which usb.ids
+/// lists as QEMU; not assigned by the USB-IF), with a product id far from QEMU's, which go
+/// from 0x0001 (usb-storage) to 0x0005 (u2f-key) in QEMU 11.
+const VENDOR_ID: u16 = 0x46f4;
+const PRODUCT_ID: u16 = 0x0100;
 
 /// The largest frame offered: 1920x1080.
 const MAX_WIDTH: u32 = 1920;
