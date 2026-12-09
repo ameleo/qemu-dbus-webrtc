@@ -253,7 +253,27 @@ const FORMAT_H264: u8 = 1;
 const FORMAT_YUY2: u8 = 2;
 /// PROTOTYPE: whether the test pattern is offered too. Without it, the guest's applications
 /// take H.264 or nothing.
-const OFFER_PATTERN: bool = false;
+const OFFER_PATTERN: bool = true;
+/// PROTOTYPE: whether H.264 is offered.
+const OFFER_H264: bool = true;
+
+/// The descriptors' index of a format: the offered ones, numbered from 1.
+fn format_index(format: u8) -> u8 {
+    if format == FORMAT_YUY2 && OFFER_H264 {
+        2
+    } else {
+        1
+    }
+}
+
+/// The format of a descriptors' index.
+fn format_of(index: u8) -> u8 {
+    match index {
+        1 if OFFER_H264 => FORMAT_H264,
+        _ if OFFER_PATTERN => FORMAT_YUY2,
+        _ => FORMAT_H264,
+    }
+}
 
 /// The interfaces' protocol of a UVC 1.5 function.
 const PC_PROTOCOL_15: u8 = 0x01;
@@ -316,47 +336,51 @@ fn configuration_descriptor(sizes: &[FrameSize]) -> Vec<u8> {
         })
         .max()
         .unwrap_or(0);
-    let mut formats = vec![52, 0x24, 0x13, FORMAT_H264, sizes.len() as u8];
-    // Default frame 1, a frame to answer a command, one slice per frame, IDR frames with
-    // SPS and PPS, no resolution scaling, reserved, variable bit rate.
-    formats.extend_from_slice(&[1, 1, 0, 0x02, 0, 0, 0x01]);
-    // Macroblocks a second, in thousands, for one stream; none for the other layouts.
-    formats.extend_from_slice(&(peak_macroblocks.div_ceil(1000) as u16).to_le_bytes());
-    formats.extend_from_slice(&[0; 38]);
-    for (i, size) in sizes.iter().enumerate() {
-        // Up to 20 Mbit/s: what a client camera sends at most.
-        let bits_per_second: u32 = 20_000_000;
-        let pixels = u32::from(size.width) * u32::from(size.height);
-        // The lowest level for the size at 30 frames a second: 3.0, 3.1, 4.0.
-        let level: u8 = match pixels {
-            0..=414_720 => 30,
-            414_721..=921_600 => 31,
-            _ => 40,
-        };
-        formats.extend_from_slice(&[44 + 4, 0x24, 0x14, i as u8 + 1]);
-        formats.extend_from_slice(&size.width.to_le_bytes());
-        formats.extend_from_slice(&size.height.to_le_bytes());
-        formats.extend_from_slice(&1u16.to_le_bytes()); // square samples
-        formats.extend_from_slice(&1u16.to_le_bytes());
-        // Constrained Baseline: what the client's WebRTC sends (profile-level-id 42e0..).
-        formats.extend_from_slice(&0x42E0u16.to_le_bytes());
-        formats.push(level);
-        formats.extend_from_slice(&0u16.to_le_bytes()); // constrained toolset: reserved
-        // Usages: real-time mode 0, and file storage I and P, which every device has.
-        formats.extend_from_slice(&0x0001_0001u32.to_le_bytes());
-        // CAVLC only, no picture reordering: Constrained Baseline.
-        formats.extend_from_slice(&0x0021u16.to_le_bytes());
-        formats.extend_from_slice(&[0; 8]); // no SVC, no MVC
-        formats.extend_from_slice(&(bits_per_second / 20).to_le_bytes());
-        formats.extend_from_slice(&bits_per_second.to_le_bytes());
-        formats.extend_from_slice(&size.interval.to_le_bytes());
-        formats.push(1); // one interval
-        formats.extend_from_slice(&size.interval.to_le_bytes());
+    let mut formats = Vec::new();
+    if OFFER_H264 {
+        formats.extend_from_slice(&[52, 0x24, 0x13, FORMAT_H264, sizes.len() as u8]);
+        // Default frame 1, a frame to answer a command, one slice per frame, IDR frames with
+        // SPS and PPS, no resolution scaling, reserved, variable bit rate.
+        formats.extend_from_slice(&[1, 1, 0, 0x02, 0, 0, 0x01]);
+        // Macroblocks a second, in thousands, for one stream; none for the other layouts.
+        formats.extend_from_slice(&(peak_macroblocks.div_ceil(1000) as u16).to_le_bytes());
+        formats.extend_from_slice(&[0; 38]);
+        for (i, size) in sizes.iter().enumerate() {
+            // Up to 20 Mbit/s: what a client camera sends at most.
+            let bits_per_second: u32 = 20_000_000;
+            let pixels = u32::from(size.width) * u32::from(size.height);
+            // The lowest level for the size at 30 frames a second: 3.0, 3.1, 4.0.
+            let level: u8 = match pixels {
+                0..=414_720 => 30,
+                414_721..=921_600 => 31,
+                _ => 40,
+            };
+            formats.extend_from_slice(&[44 + 4, 0x24, 0x14, i as u8 + 1]);
+            formats.extend_from_slice(&size.width.to_le_bytes());
+            formats.extend_from_slice(&size.height.to_le_bytes());
+            formats.extend_from_slice(&1u16.to_le_bytes()); // square samples
+            formats.extend_from_slice(&1u16.to_le_bytes());
+            // Constrained Baseline, what the client's WebRTC sends, as the payload specification
+            // writes it (table 3-2): 0x4240, though the stream's own constraint flags are 0xE0.
+            formats.extend_from_slice(&0x4240u16.to_le_bytes());
+            formats.push(level);
+            formats.extend_from_slice(&0u16.to_le_bytes()); // constrained toolset: reserved
+            // Usages: real-time mode 0, and file storage I and P, which every device has.
+            formats.extend_from_slice(&0x0001_0001u32.to_le_bytes());
+            // CAVLC only, no picture reordering: Constrained Baseline.
+            formats.extend_from_slice(&0x0021u16.to_le_bytes());
+            formats.extend_from_slice(&[0; 8]); // no SVC, no MVC
+            formats.extend_from_slice(&(bits_per_second / 20).to_le_bytes());
+            formats.extend_from_slice(&bits_per_second.to_le_bytes());
+            formats.extend_from_slice(&size.interval.to_le_bytes());
+            formats.push(1); // one interval
+            formats.extend_from_slice(&size.interval.to_le_bytes());
+        }
+        formats.extend_from_slice(&color);
     }
-    formats.extend_from_slice(&color);
-    let count = if OFFER_PATTERN { 2 } else { 1 };
+    let count = u8::from(OFFER_H264) + u8::from(OFFER_PATTERN);
     if OFFER_PATTERN {
-        formats.extend_from_slice(&[27, 0x24, 0x04, FORMAT_YUY2, sizes.len() as u8]);
+        formats.extend_from_slice(&[27, 0x24, 0x04, format_index(FORMAT_YUY2), sizes.len() as u8]);
         formats.extend_from_slice(&YUY2);
         formats.extend_from_slice(&[16, 1, 0, 0, 0, 0]);
         for (i, size) in sizes.iter().enumerate() {
@@ -540,7 +564,7 @@ impl Device {
             sizes,
             ids64: false,
             configuration: 0,
-            probed: (FORMAT_H264, 0),
+            probed: (format_of(1), 0),
             committed: None,
             requests: VecDeque::new(),
             units: VecDeque::new(),
@@ -831,10 +855,7 @@ impl Device {
                     && (selector == request::VS_PROBE || selector == request::VS_COMMIT) =>
             {
                 // bFormatIndex and bFrameIndex, 1-based; what is out of range takes the first.
-                let format = match data.get(2).copied() {
-                    Some(FORMAT_YUY2) => FORMAT_YUY2,
-                    _ => FORMAT_H264,
-                };
+                let format = format_of(data.get(2).copied().unwrap_or(1));
                 let frame = usize::from(data.get(3).copied().unwrap_or(1));
                 let size = if (1..=self.sizes.len()).contains(&frame) {
                     frame - 1
@@ -873,7 +894,7 @@ impl Device {
         let frame = self.sizes[size];
         let mut p = Vec::with_capacity(PROBE_LENGTH);
         p.extend_from_slice(&1u16.to_le_bytes()); // bmHint: the frame interval is fixed
-        p.extend_from_slice(&[format, size as u8 + 1]);
+        p.extend_from_slice(&[format_index(format), size as u8 + 1]);
         p.extend_from_slice(&frame.interval.to_le_bytes());
         p.extend_from_slice(&[0; 10]); // key frame rate to delay: the device's own
         p.extend_from_slice(&frame.bytes().to_le_bytes());
@@ -1177,14 +1198,17 @@ mod tests {
         assert_eq!(at, d.len());
         // Configuration, association, VC interface + header + terminal, unit, terminal, VS
         // interface + header + H.264 (format, 2 frames, color) [+ YUY2 (the same)], endpoint.
-        let formats: u8 = if OFFER_PATTERN { 2 } else { 1 };
+        let formats = u8::from(OFFER_H264) + u8::from(OFFER_PATTERN);
         assert_eq!(kinds.len(), 10 + 4 * usize::from(formats));
         let subtypes: Vec<u8> = kinds
             .iter()
             .filter(|(kind, _)| *kind == 0x24)
             .filter_map(|(_, subtype)| *subtype)
             .collect();
-        let mut expected = vec![0x01, 0x02, 0x07, 0x03, 0x01, 0x13, 0x14, 0x14, 0x0D];
+        let mut expected = vec![0x01, 0x02, 0x07, 0x03, 0x01];
+        if OFFER_H264 {
+            expected.extend_from_slice(&[0x13, 0x14, 0x14, 0x0D]);
+        }
         if OFFER_PATTERN {
             expected.extend_from_slice(&[0x04, 0x05, 0x05, 0x0D]);
         }
@@ -1206,9 +1230,11 @@ mod tests {
             (PC_PROTOCOL_15, PC_PROTOCOL_15)
         );
         // The H.264 format and frame descriptors have the sizes of the payload's tables.
-        let h264 = vs + usize::from(d[vs]);
-        assert_eq!((d[h264], d[h264 + 2]), (52, 0x13));
-        assert_eq!((d[h264 + 52], d[h264 + 54]), (48, 0x14));
+        if OFFER_H264 {
+            let h264 = vs + usize::from(d[vs]);
+            assert_eq!((d[h264], d[h264 + 2]), (52, 0x13));
+            assert_eq!((d[h264 + 52], d[h264 + 54]), (48, 0x14));
+        }
     }
 
     #[test]
@@ -1264,7 +1290,7 @@ mod tests {
         let mut device = Device::new("cam".into(), "1".into(), sizes());
         device.configuration = 1;
         let mut probe = vec![0u8; PROBE_LENGTH];
-        probe[2] = FORMAT_YUY2;
+        probe[2] = format_index(FORMAT_YUY2);
         probe[3] = 2;
         assert_eq!(
             control(&mut device, 0x21, request::SET_CUR, 0x0100, 1, &probe, 34).0,
@@ -1335,6 +1361,9 @@ mod tests {
     /// access units from a keyframe, one each, whole and marked.
     #[test]
     fn h264_relays_access_units() {
+        if !OFFER_H264 {
+            return;
+        }
         let mut device = Device::new("cam".into(), "1".into(), sizes());
         device.configuration = 1;
         let mut commit = vec![0u8; PROBE_LENGTH];
