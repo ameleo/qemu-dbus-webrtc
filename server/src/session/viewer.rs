@@ -172,6 +172,7 @@ pub(crate) async fn viewer(
     let _video = crate::metrics::session_video(&shared.uuid, shadow);
     // In the audit trail once the session started (for a shadow client, once the guest's user
     // agreed), and out when this is dropped, however it ends.
+    let account = audited.account().to_owned();
     let session_audit = audited.session(shadow);
     // The user's USB devices, as many at once as the VM has slots: the VM's definition decides
     // (its usb-redir slots, and their filter), and the guest's own policies. Not a shadow
@@ -182,7 +183,9 @@ pub(crate) async fn viewer(
     } else {
         0
     };
-    let (usb, usb_follow) = shared.usb.viewer(usb_allowed, session_audit.devices());
+    let (usb, usb_follow) = shared
+        .usb
+        .viewer(usb_allowed, account, session_audit.devices());
     let (clipboard, clip) = shared.clipboard.viewer();
     let (printers, printers_follow) = shared.printers.viewer();
     let (cameras, cameras_follow) = shared.cameras.viewer();

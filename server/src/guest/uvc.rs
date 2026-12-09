@@ -579,6 +579,16 @@ struct Request {
     length: usize,
 }
 
+/// What comes from the client for the device.
+#[derive(Debug)]
+pub enum Change {
+    /// A control's mode and value now.
+    Control(ControlSet),
+    /// The client came back (a new viewer of the same user), with its controls now: it streams
+    /// again what the guest takes, from a keyframe.
+    Back(Vec<Control>),
+}
+
 /// What the guest asks of the client's camera.
 #[derive(Debug, PartialEq)]
 pub enum Call {
@@ -1150,7 +1160,7 @@ pub async fn run(
     sizes: Vec<FrameSize>,
     controls: Vec<Control>,
     units: mpsc::Receiver<Vec<u8>>,
-    changes: mpsc::UnboundedReceiver<ControlSet>,
+    changes: mpsc::UnboundedReceiver<Change>,
     calls: mpsc::UnboundedSender<Call>,
 ) {
     if sizes.is_empty() {
@@ -1267,7 +1277,7 @@ async fn play(
     mut stream: UnixStream,
     mut device: Device,
     mut units: mpsc::Receiver<Vec<u8>>,
-    mut changes: mpsc::UnboundedReceiver<ControlSet>,
+    mut changes: mpsc::UnboundedReceiver<Change>,
     calls: &mpsc::UnboundedSender<Call>,
     started: &mut Option<u32>,
 ) -> Result<()> {
@@ -1333,7 +1343,18 @@ async fn play(
                 }
             },
             Some(change) = changes.recv() => {
-                device.controls.changed(change.set, change.property, change.mode, change.value);
+                match change {
+                    Change::Control(c) => {
+                        device.controls.changed(c.set, c.property, c.mode, c.value);
+                    }
+                    Change::Back(controls) => {
+                        for c in controls {
+                            device.controls.changed(c.set, c.property, c.mode, c.value);
+                        }
+                        // Streamed again below if the guest still takes it.
+                        *started = None;
+                    }
+                }
                 Vec::new()
             }
             // To stop the client's video a while after the guest stopped asking.
