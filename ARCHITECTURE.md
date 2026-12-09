@@ -51,7 +51,7 @@ The server's modules:
 |---|---|
 | `vms` | VM managers (libvirt, Proxmox VE, static list), attaching to a VM, the display loop |
 | `session` | HTTPS server and signaling, each viewer's peer connection, input, screen layout, sound |
-| `guest` | Features that go through the guest agent: clipboard, printers, cameras, consent; and USB devices, through QEMU |
+| `guest` | Features that go through the guest agent: clipboard, printers, consent; and USB devices and cameras, through QEMU |
 | `network` | STUN, TURN credentials, the shared UDP port |
 | `host` | Accounts, the server's certificate, the connection broker and the host's attested certificate |
 | `metrics` | The metrics and their `/metrics` endpoint |
@@ -523,7 +523,7 @@ window. A new client takes over the session, and the previous one is ended with 
 ### When the user leaves
 
 When the user leaves, the server tells the guest agent (`Agent1.Reset`). The agent releases what
-the client brought (clipboard, printers, cameras) and locks the guest's session if a user
+the client brought (clipboard, printers) and locks the guest's session if a user
 is logged on. Whether and how to lock is the agent's decision, not the server's. Without an
 agent, nothing happens.
 
@@ -636,8 +636,8 @@ not use MS-RDPEI, which has a listed patent.
 There is no drive redirection: a client drive open to every guest application would let malware
 spread too easily between the client and the guest.
 
-Clipboard, printers and cameras need the optional guest agent, which provides what QEMU
-alone cannot: these devices as native Windows devices. It speaks D-Bus over a QEMU character
+Clipboard and printers need the optional guest agent, which provides what QEMU alone cannot:
+these devices as native Windows devices. It speaks D-Bus over a QEMU character
 device, and its contract is defined in
 [qdw-agent-protocol](https://github.com/ameleo/qdw-agent-protocol).
 
@@ -677,15 +677,22 @@ Capabilities, tickets and job data are split into data channel messages of at mo
 
 ### Cameras
 
-Camera redirection follows RDP:
+Cameras do not go through the guest agent: each one is a USB webcam (UVC 1.5) that the server
+emulates in one of the VM's `usb-redir` slots, so the guest uses its own UVC driver (usbvideo.sys,
+uvcvideo).
 
 1. The client announces its cameras with their H.264 formats and controls (numbered as in
    MS-RDPECAM).
-2. The guest agent exposes each one in the guest.
+2. The server plugs a UVC camera for each one into a free slot, with the client's sizes and
+   controls, and tells the client whether it could (`CameraAdded`).
 3. When a guest application opens a camera, the server tells the client which track and format
    to use.
-4. The client sends H.264 on a WebRTC track. The server relays it as received, without
-   transcoding.
+4. The client sends H.264 on a WebRTC track. In the H.264 format, the server relays it as
+   received. In the NV12 format, which most applications take, it decodes it on the GPU.
+5. A control changed in the guest goes to the client, and the value the camera took comes back.
+
+A camera whose client went away stays in the guest for 30 seconds: an application that uses it
+sees a pause rather than an unplugged camera if the same user comes back with it.
 
 The offer reserves four receive-only H.264 tracks for cameras, which the client turns to send in
 its answer. The client keeps the camera resolution from the first frame. Otherwise WebRTC would

@@ -50,7 +50,7 @@ pub struct Usb {
     vm: zbus::Connection,
     /// The slots of the VM a viewer's device holds, by id: not offered to another.
     taken: Mutex<HashSet<String>>,
-    /// PROTOTYPE: the cameras of viewers that left, still in the guest for
+    /// The cameras of viewers that left, still in the guest for
     /// [`CAMERA_KEPT`], by account and camera name: the account's next viewer that announces
     /// the same camera takes them back.
     parked: Mutex<HashMap<(String, String), Parked>>,
@@ -61,7 +61,7 @@ pub struct Usb {
 /// comes back within it.
 const CAMERA_KEPT: Duration = Duration::from_secs(30);
 
-/// PROTOTYPE: a camera whose viewer left, until it is taken back or [`CAMERA_KEPT`] ends.
+/// A camera whose viewer left, until it is taken back or [`CAMERA_KEPT`] ends.
 struct Parked {
     camera: UvcCamera,
     /// The task that unplugs it when the time is up.
@@ -120,12 +120,12 @@ impl Usb {
         )
     }
 
-    /// PROTOTYPE: whether a camera of a viewer that left waits for its client in the guest.
+    /// Whether a camera of a viewer that left waits for its client in the guest.
     pub fn keeps_cameras(&self) -> bool {
         !self.parked.lock().unwrap().is_empty()
     }
 
-    /// PROTOTYPE: keep a camera whose viewer left in the guest for [`CAMERA_KEPT`], for the
+    /// Keep a camera whose viewer left in the guest for [`CAMERA_KEPT`], for the
     /// account's next viewer; then unplug it. One of the same name parked already is
     /// unplugged.
     fn park(self: &Arc<Self>, account: &str, mut camera: UvcCamera) {
@@ -198,7 +198,7 @@ impl Drop for Taken {
 /// What a viewer's devices bring, for its loop.
 pub struct UsbFollow {
     pub events: mpsc::UnboundedReceiver<Event>,
-    /// PROTOTYPE: what the guest asks of the client's cameras played as UVC devices.
+    /// What the guest asks of the client's cameras played as UVC devices.
     pub camera_calls: mpsc::UnboundedReceiver<(u32, super::uvc::Call)>,
 }
 
@@ -242,7 +242,7 @@ pub struct ViewerUsb {
     devices: HashMap<u32, Attached>,
     next_serial: u64,
     events: mpsc::UnboundedSender<Event>,
-    /// PROTOTYPE: the client's cameras played as UVC devices, by the client's id of the
+    /// The client's cameras played as UVC devices, by the client's id of the
     /// camera.
     cameras: HashMap<u32, UvcCamera>,
     camera_calls: mpsc::UnboundedSender<(u32, super::uvc::Call)>,
@@ -251,7 +251,7 @@ pub struct ViewerUsb {
 /// Where a camera's calls go: the client's id of the camera and its viewer's channel.
 type CallsTo = Arc<Mutex<Option<(u32, mpsc::UnboundedSender<(u32, super::uvc::Call)>)>>>;
 
-/// PROTOTYPE: a client's camera played as a UVC device.
+/// A client's camera played as a UVC device.
 struct UvcCamera {
     /// Aborted when the camera goes, which frees its slot.
     task: tokio::task::AbortHandle,
@@ -491,7 +491,7 @@ impl ViewerUsb {
         }
     }
 
-    /// PROTOTYPE: show the client's camera `id` in the guest as a UVC camera, in a free slot;
+    /// Show the client's camera `id` in the guest as a UVC camera, in a free slot;
     /// or, if this account's last viewer left it in the guest with the same sizes, take that
     /// one back.
     pub async fn camera(
@@ -500,9 +500,15 @@ impl ViewerUsb {
         name: String,
         sizes: Vec<super::uvc::FrameSize>,
         controls: Vec<super::uvc::Control>,
-    ) {
-        if !self.allowed || sizes.is_empty() || self.cameras.contains_key(&id) {
-            return;
+    ) -> Result<(), String> {
+        if !self.allowed {
+            return Err("this client may not bring cameras".into());
+        }
+        if sizes.is_empty() {
+            return Err("no format the guest takes (even sizes up to 3840x2160)".into());
+        }
+        if self.cameras.contains_key(&id) {
+            return Err("this camera id is announced already".into());
         }
         let key = (self.account.clone(), name.clone());
         let parked = {
@@ -524,17 +530,18 @@ impl ViewerUsb {
                 .changes
                 .send(super::uvc::Change::Back(controls));
             self.cameras.insert(id, parked.camera);
-            return;
+            return Ok(());
         }
         let (taken, stream) = match self.usb.plug().await {
             Ok(Some(plugged)) => plugged,
             Ok(None) => {
                 info!(camera = name, "UVC camera not shown: no free USB slot");
-                return;
+                return Err("no free USB slot in the VM".into());
             }
             Err(e) => {
-                warn!(camera = name, error = %format!("{e:#}"), "UVC camera not shown");
-                return;
+                let e = format!("{e:#}");
+                warn!(camera = name, error = e, "UVC camera not shown");
+                return Err(e);
             }
         };
         info!(
@@ -544,8 +551,7 @@ impl ViewerUsb {
             "UVC camera plugged"
         );
         let serial = format!("QDW{id:04}");
-        // Told apart from the agent's camera of the same name.
-        let shown = format!("{name} (USB)");
+        let shown = name.clone();
         let (units_tx, units) = mpsc::channel(32);
         let (changes_tx, changes) = mpsc::unbounded_channel();
         let (calls_tx, mut calls) = mpsc::unbounded_channel();
@@ -588,35 +594,52 @@ impl ViewerUsb {
                 mid: None,
             },
         );
+        Ok(())
     }
 
-    /// PROTOTYPE: the client's camera `id` leaves the guest.
+    /// The client's camera `id` leaves the guest.
     pub fn camera_removed(&mut self, id: u32) {
         if let Some(camera) = self.cameras.remove(&id) {
             camera.task.abort();
         }
     }
 
-    /// PROTOTYPE: the client streams camera `id` on the track of `mid`, or no longer does.
-    pub fn camera_track(&mut self, id: u32, mid: Option<String>) {
+    /// The guest opened camera `id`: the track the client is to stream it on, its own if it
+    /// streams already, else the first of `mids` no other camera uses; none if all are used.
+    pub fn camera_start(&mut self, id: u32, mids: Vec<String>) -> Option<String> {
+        if let Some(mid) = self.cameras.get(&id)?.mid.clone() {
+            return Some(mid);
+        }
+        let used: HashSet<String> = self
+            .cameras
+            .values()
+            .filter_map(|c| c.mid.clone())
+            .collect();
+        let mid = mids.into_iter().find(|mid| !used.contains(mid))?;
+        self.cameras.get_mut(&id)?.mid = Some(mid.clone());
+        Some(mid)
+    }
+
+    /// The guest closed camera `id`: its track is free.
+    pub fn camera_stopped(&mut self, id: u32) {
         if let Some(camera) = self.cameras.get_mut(&id) {
-            camera.mid = mid;
+            camera.mid = None;
         }
     }
 
-    /// PROTOTYPE: the client says the mode and value of one of camera `id`'s controls.
+    /// The client says the mode and value of one of camera `id`'s controls.
     pub fn camera_control(&self, id: u32, value: super::uvc::ControlSet) {
         if let Some(camera) = self.cameras.get(&id) {
             let _ = camera.changes.send(super::uvc::Change::Control(value));
         }
     }
 
-    /// PROTOTYPE: the track camera `id` streams on.
+    /// The track camera `id` streams on.
     pub fn camera_mid(&self, id: u32) -> Option<String> {
         self.cameras.get(&id).and_then(|c| c.mid.clone())
     }
 
-    /// PROTOTYPE: an access unit came on the camera track of `mid`: to the UVC device it feeds,
+    /// An access unit came on the camera track of `mid`: to the UVC device it feeds,
     /// if one does. Dropped if the device is behind: it asks for a keyframe.
     pub fn camera_unit(&self, mid: &str, unit: &[u8]) {
         if let Some(camera) = self

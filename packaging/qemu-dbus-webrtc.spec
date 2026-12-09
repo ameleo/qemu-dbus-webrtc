@@ -37,8 +37,8 @@ Recommends:     libvirt-dbus
 
 %description
 qemu-dbus-webrtc serves the console of QEMU virtual machines (screens, sound, keyboard and
-pointer, clipboard, drives, printers, cameras) over WebRTC, from QEMU's D-Bus display, with the
-video encoded on the GPU (AV1, HEVC, VP9 through VA-API) or on the CPU (VP9).
+pointer, clipboard, printers, cameras, USB devices) over WebRTC, from QEMU's D-Bus display,
+with the video encoded on the GPU (AV1, HEVC, VP9 through VA-API) or on the CPU (VP9).
 
 %prep
 %autosetup -p1

@@ -1024,7 +1024,7 @@ impl Device {
     /// keyframe.
     fn admit(&mut self, unit: &[u8]) -> bool {
         if self.broken {
-            if !super::cameras::keyframe(unit) {
+            if !keyframe(unit) {
                 return false;
             }
             self.broken = false;
@@ -1393,9 +1393,42 @@ async fn play(
     }
 }
 
+/// Whether an H.264 access unit (Annex B: each NAL unit after a 0x000001 start code) decodes
+/// on its own: it has a sequence parameter set (nal_unit_type 7) or an IDR slice (5) before its
+/// first other slice (1). The client puts the SPS and PPS before each IDR.
+fn keyframe(au: &[u8]) -> bool {
+    let mut i = 0;
+    while i + 3 < au.len() {
+        if au[i..i + 3] == [0, 0, 1] {
+            match au[i + 3] & 0x1f {
+                5 | 7 => return true,
+                1 => return false,
+                _ => {}
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyframes_are_told_apart() {
+        // SPS, PPS, IDR slice; with an access unit delimiter first, and 3-byte start codes.
+        assert!(keyframe(&[
+            0, 0, 0, 1, 0x67, 1, 0, 0, 0, 1, 0x68, 2, 0, 0, 1, 0x65, 3
+        ]));
+        assert!(keyframe(&[0, 0, 1, 0x09, 0xf0, 0, 0, 1, 0x65, 3]));
+        // A non-IDR slice, even with an SPS-looking byte in its data.
+        assert!(!keyframe(&[0, 0, 0, 1, 0x41, 0x67, 0, 0, 1, 0x67]));
+        assert!(!keyframe(&[0, 0, 0, 1]));
+        assert!(!keyframe(&[]));
+    }
 
     fn sizes() -> Vec<FrameSize> {
         frame_sizes([

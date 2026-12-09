@@ -4,8 +4,8 @@ A WebRTC remote console for QEMU virtual machines. It runs on the host, attaches
 through QEMU's `-display dbus` interface, and streams the display, keyboard, mouse and audio to a
 web browser or a native client.
 
-No guest software is required. An optional guest agent adds clipboard, file transfer, printer
-and camera redirection.
+No guest software is required. An optional guest agent adds clipboard, file transfer and printer
+redirection.
 
 > **Status: early development, not yet recommended for production.** It runs day to day on the
 > author's hosts. Do not expose it directly to the internet yet: see [Security](#security).
@@ -67,6 +67,10 @@ especially welcome. To give feedback or contribute, see [CONTRIBUTING.md](CONTRI
 - **USB redirection** (native client): a client's USB device in the guest, with the guest's own
   drivers, first of all security keys (FIDO2, smart card, OTP). The VM's definition decides how
   many devices it takes, and which ([docs/guests.md](docs/guests.md#usb-devices)).
+- **Camera redirection:** client cameras in the guest as USB webcams (UVC 1.5), with their
+  controls (brightness, focus, zoom), without the guest agent. Each camera takes one of the VM's
+  USB slots. The guest gets the client's H.264, or NV12 decoded on the host's GPU. A camera
+  streams only while a guest application uses it.
 - **Metrics** for Prometheus, in the OpenMetrics text format: sessions, media paths, encoding,
   network (`[metrics] listen`, off by default).
 
@@ -79,8 +83,6 @@ The guest agent implements the
 - **File copy and paste** in both directions, with Explorer's progress dialog (native client).
 - **Printer redirection:** client printers in the guest, with their driver's options and settings
   dialog. Jobs print on the client (native client on Windows).
-- **Camera redirection:** client cameras in the guest, with their controls (brightness, focus,
-  zoom). A camera streams H.264 only while a guest application uses it.
 - **Session lock** when the user leaves: at once on a disconnect, or a minute after a lost
   connection that the client did not restore.
 - **Shadowing with consent:** an allowed user can watch the session (`?shadow` in the URL), and

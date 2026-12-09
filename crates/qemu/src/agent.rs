@@ -17,9 +17,8 @@ use anyhow::{Context, Result};
 use futures_util::StreamExt;
 
 pub use qdw_agent_protocol::{
-    AgentProxy, CameraProxy, ClipboardProxy, ConsentProxy, FileClipboardProxy, HOST_PATH,
-    MouseProxy, PORT_NAME, PrinterProxy, camera, camera_control, consent, file_contents, iface,
-    mime, printer,
+    AgentProxy, ClipboardProxy, ConsentProxy, FileClipboardProxy, HOST_PATH, MouseProxy, PORT_NAME,
+    PrinterProxy, consent, file_contents, iface, mime, printer,
 };
 
 /// How long the agent has to answer the D-Bus handshake, once the guest opened its port.

@@ -12,7 +12,6 @@ use qdw_screen::encode::Codec;
 
 use std::sync::Arc;
 
-use crate::guest::cameras::Cameras;
 use crate::guest::clipboard::Clipboard;
 use crate::guest::printers::Printers;
 use crate::session::audio::Mic;
@@ -63,7 +62,6 @@ pub struct Shared {
     pub encode_latency: watch::Receiver<Vec<Option<(std::time::Duration, std::time::Duration)>>>,
     pub clipboard: Arc<Clipboard>,
     pub printers: Arc<Printers>,
-    pub cameras: Arc<Cameras>,
     /// The VM's usb-redir slots, for the user's USB devices.
     pub usb: Arc<crate::guest::usb::Usb>,
     /// The size and place of the guest's screens.
