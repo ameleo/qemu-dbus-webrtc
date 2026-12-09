@@ -28,6 +28,10 @@ const HANDSHAKE_TIME: std::time::Duration = std::time::Duration::from_secs(30);
 /// and the call would hold its caller (a viewer's loop) for ever. Generous: installing a printer
 /// in the guest takes seconds.
 const CALL_TIME: std::time::Duration = std::time::Duration::from_secs(60);
+/// How often the port's state is read again while waiting for it to change: QEMU tells the
+/// changes, but a change it does not tell (its D-Bus properties go out in batches, and one
+/// undone before its batch is sent may never be) must not leave the wait without end.
+const PORT_POLL: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The VM has no agent character device: no agent will ever come.
 #[derive(Debug)]
@@ -43,6 +47,8 @@ impl std::error::Error for NoDevice {}
 
 pub struct Agent {
     pub connection: zbus::Connection,
+    /// The agent's character device, whose port state is read again now and then.
+    chardev: ChardevProxy<'static>,
     /// The changes of the port's properties, followed from before the handshake.
     port: zbus::fdo::PropertiesChangedStream,
 }
@@ -52,18 +58,55 @@ impl Agent {
     /// is over, though QEMU keeps our end of the stream open and nothing fails on it: a new
     /// agent waits for a new handshake.
     pub async fn closed(&mut self) {
-        wait_port(&mut self.port, false).await;
+        wait_port(&self.chardev, &mut self.port, false).await;
     }
 }
 
-/// Wait until the port's `FEOpened` changes to `open`, or the VM's connection ends.
-async fn wait_port(port: &mut zbus::fdo::PropertiesChangedStream, open: bool) {
-    while let Some(signal) = port.next().await {
-        let Ok(args) = signal.args() else { continue };
-        if let Some(value) = args.changed_properties().get("FEOpened")
-            && bool::try_from(value).ok() == Some(open)
-        {
-            return;
+/// Wait until the port's `FEOpened` is `open`, as QEMU tells it or as read every
+/// [`PORT_POLL`], or until the VM's connection ends.
+async fn wait_port(
+    chardev: &ChardevProxy<'static>,
+    port: &mut zbus::fdo::PropertiesChangedStream,
+    open: bool,
+) {
+    let told = port.map(|signal| {
+        let args = signal.args().ok()?;
+        bool::try_from(args.changed_properties().get("FEOpened")?).ok()
+    });
+    wait_state(
+        told,
+        || async { chardev.fe_opened().await.ok() },
+        open,
+        PORT_POLL,
+    )
+    .await;
+}
+
+/// Wait until a state is `wanted`: as `told` says it changes (`None` for news of something
+/// else), or as `read` finds it every `period`. Returns when `told` ends too.
+async fn wait_state<F>(
+    told: impl futures_util::Stream<Item = Option<bool>>,
+    mut read: impl FnMut() -> F,
+    wanted: bool,
+    period: std::time::Duration,
+) where
+    F: std::future::Future<Output = Option<bool>>,
+{
+    let mut told = std::pin::pin!(told);
+    let mut poll = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            state = told.next() => match state {
+                Some(Some(state)) if state == wanted => return,
+                Some(_) => {}
+                None => return,
+            },
+            _ = poll.tick() => {
+                if read().await == Some(wanted) {
+                    return;
+                }
+            }
         }
     }
 }
@@ -85,7 +128,7 @@ pub async fn connect(
         .receive_properties_changed()
         .await?;
     if !chardev.fe_opened().await? {
-        wait_port(&mut port, true).await;
+        wait_port(&chardev, &mut port, true).await;
     }
     let (ours, theirs) = StdUnixStream::pair()?;
     let connection = host(
@@ -105,7 +148,11 @@ pub async fn connect(
         .context("the guest agent did not answer the D-Bus handshake")?;
     registered.context("handing the agent's character device a stream")?;
     let connection = connection.context("D-Bus handshake with the guest agent")?;
-    Ok(Agent { connection, port })
+    Ok(Agent {
+        connection,
+        chardev,
+        port,
+    })
 }
 
 /// The character device of the agent: QEMU names its object after the device's id, so look it
@@ -116,4 +163,56 @@ async fn find_chardev(vm: &zbus::Connection) -> Result<ChardevProxy<'static>> {
         .into_iter()
         .next()
         .ok_or_else(|| NoDevice.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// A change QEMU does not tell is found by reading the state again.
+    #[tokio::test(start_paused = true)]
+    async fn an_untold_change_is_read() {
+        let told = futures_util::stream::pending();
+        let reads = std::cell::Cell::new(0);
+        let read = || {
+            reads.set(reads.get() + 1);
+            let n = reads.get();
+            async move { Some(n >= 3) }
+        };
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            wait_state(told, read, true, Duration::from_secs(5)),
+        )
+        .await
+        .expect("the change was never found");
+        assert_eq!(reads.get(), 3);
+    }
+
+    /// A change QEMU tells ends the wait at once, without reading.
+    #[tokio::test(start_paused = true)]
+    async fn a_told_change_ends_the_wait() {
+        let told = futures_util::stream::iter([None, Some(false), Some(true)])
+            .chain(futures_util::stream::pending());
+        let read = || async { panic!("read while told") };
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            wait_state(told, read, true, Duration::from_secs(5)),
+        )
+        .await
+        .expect("the told change was missed");
+    }
+
+    /// The VM's connection gone, the wait ends.
+    #[tokio::test(start_paused = true)]
+    async fn the_end_of_the_news_ends_the_wait() {
+        let told = futures_util::stream::empty();
+        let read = || async { Some(false) };
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            wait_state(told, read, true, Duration::from_secs(5)),
+        )
+        .await
+        .expect("waited past the end");
+    }
 }
