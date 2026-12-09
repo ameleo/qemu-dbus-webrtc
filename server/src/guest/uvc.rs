@@ -1401,14 +1401,15 @@ async fn play(
 }
 
 /// Whether an H.264 access unit (Annex B: each NAL unit after a 0x000001 start code) decodes
-/// on its own: it has a sequence parameter set (nal_unit_type 7) or an IDR slice (5) before its
-/// first other slice (1). The client puts the SPS and PPS before each IDR.
+/// on its own: it has an IDR slice (nal_unit_type 5) before any other slice (1). A parameter
+/// set alone is not enough: the pictures after it still need their references. The server
+/// puts the SPS and PPS before each IDR (`peer.rs`).
 fn keyframe(au: &[u8]) -> bool {
     let mut i = 0;
     while i + 3 < au.len() {
         if au[i..i + 3] == [0, 0, 1] {
             match au[i + 3] & 0x1f {
-                5 | 7 => return true,
+                5 => return true,
                 1 => return false,
                 _ => {}
             }
@@ -1435,6 +1436,11 @@ mod tests {
         assert!(!keyframe(&[0, 0, 0, 1, 0x41, 0x67, 0, 0, 1, 0x67]));
         assert!(!keyframe(&[0, 0, 0, 1]));
         assert!(!keyframe(&[]));
+        // Parameter sets without an IDR slice, alone or before a non-IDR slice.
+        assert!(!keyframe(&[0, 0, 0, 1, 0x67, 1, 0, 0, 0, 1, 0x68, 2]));
+        assert!(!keyframe(&[
+            0, 0, 0, 1, 0x67, 1, 0, 0, 0, 1, 0x68, 2, 0, 0, 1, 0x41, 3
+        ]));
     }
 
     fn sizes() -> Vec<FrameSize> {
