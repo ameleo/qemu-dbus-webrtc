@@ -10,3 +10,4 @@ pub mod clipboard;
 pub mod consent;
 pub mod printers;
 pub mod usb;
+pub mod uvc;

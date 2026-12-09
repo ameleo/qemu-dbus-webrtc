@@ -86,6 +86,7 @@ impl Usb {
             devices: HashMap::new(),
             next_serial: 0,
             events: events_tx,
+            cameras: HashMap::new(),
         };
         (viewer, UsbFollow { events })
     }
@@ -168,6 +169,9 @@ pub struct ViewerUsb {
     devices: HashMap<u32, Attached>,
     next_serial: u64,
     events: mpsc::UnboundedSender<Event>,
+    /// PROTOTYPE: the client's cameras played as UVC devices, by the client's id of the
+    /// camera: aborted when it goes.
+    cameras: HashMap<u32, tokio::task::AbortHandle>,
 }
 
 /// The bytes of a device for QEMU, to its relay, counted until written: at most
@@ -392,8 +396,48 @@ impl ViewerUsb {
         }
     }
 
+    /// PROTOTYPE: show the client's camera `id` in the guest as a UVC camera, in a free slot.
+    pub async fn camera(&mut self, id: u32, name: String, sizes: Vec<super::uvc::FrameSize>) {
+        if !self.allowed || sizes.is_empty() || self.cameras.contains_key(&id) {
+            return;
+        }
+        let (taken, stream) = match self.usb.plug().await {
+            Ok(Some(plugged)) => plugged,
+            Ok(None) => {
+                info!(camera = name, "UVC camera not shown: no free USB slot");
+                return;
+            }
+            Err(e) => {
+                warn!(camera = name, error = %format!("{e:#}"), "UVC camera not shown");
+                return;
+            }
+        };
+        info!(
+            camera = name,
+            slot = taken.id,
+            sizes = sizes.len(),
+            "UVC camera plugged"
+        );
+        let serial = format!("QDW{id:04}");
+        let task = tokio::spawn(async move {
+            super::uvc::run(stream, name, serial, sizes).await;
+            drop(taken);
+        });
+        self.cameras.insert(id, task.abort_handle());
+    }
+
+    /// PROTOTYPE: the client's camera `id` leaves the guest.
+    pub fn camera_removed(&mut self, id: u32) {
+        if let Some(task) = self.cameras.remove(&id) {
+            task.abort();
+        }
+    }
+
     /// The session ends: every device leaves the guest.
     pub fn release(&mut self) {
+        for (_, task) in self.cameras.drain() {
+            task.abort();
+        }
         let devices: Vec<u32> = self.devices.keys().copied().collect();
         for device in devices {
             self.detach(device);

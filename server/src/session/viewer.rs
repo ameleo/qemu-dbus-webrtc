@@ -605,6 +605,21 @@ async fn run(
                     if !user && !controlling.as_ref().is_some_and(|control| !control.is_over()) => {}
                 Some(Signal::Message(Channel::Clipboard | Channel::Printer | Channel::Camera | Channel::Usb, _)) if !user => {}
                 Some(Signal::Message(Channel::Camera, bytes)) => {
+                    // PROTOTYPE: the camera also as a UVC device, through a usb-redir slot.
+                    {
+                        use qdw_protocol::Message as _;
+                        use qdw_protocol::v1::{CameraMessage, camera_message::Message as M};
+                        match CameraMessage::decode(&bytes[..]).ok().and_then(|m| m.message) {
+                            Some(M::Announce(a)) => {
+                                let sizes = crate::guest::uvc::frame_sizes(a.formats.iter().map(|f| {
+                                    crate::guest::uvc::FrameSize::new(f.width, f.height, f.fps_numerator, f.fps_denominator)
+                                }));
+                                usb.camera(a.id, a.name.clone(), sizes).await;
+                            }
+                            Some(M::Remove(r)) => usb.camera_removed(r.id),
+                            _ => {}
+                        }
+                    }
                     if let Err(e) = cameras.message(&bytes).await {
                         warn!(error = %format!("{e:#}"), "camera");
                     }
