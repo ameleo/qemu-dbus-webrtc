@@ -440,6 +440,8 @@ impl ViewerUsb {
             "UVC camera plugged"
         );
         let serial = format!("QDW{id:04}");
+        // Told apart from the agent's camera of the same name.
+        let name = format!("{name} (USB)");
         let (units_tx, units) = mpsc::channel(32);
         let (calls_tx, mut calls) = mpsc::unbounded_channel();
         let camera_calls = self.camera_calls.clone();

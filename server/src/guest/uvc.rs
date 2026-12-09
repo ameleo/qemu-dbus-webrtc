@@ -1,19 +1,19 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! A camera of the client, shown in the guest as a USB video class (UVC 1.1) camera, without
+//! A camera of the client, shown in the guest as a USB video class (UVC 1.5) camera, without
 //! the guest agent: the server speaks usbredir on one of the VM's usb-redir slots as the
 //! usb-host, the side that owns the device, and plays the device itself. The guest takes it
 //! with its own UVC driver (usbvideo.sys, uvcvideo).
 //!
 //! PROTOTYPE: the camera has two formats in the sizes the client announced. The first is
-//! H.264, as a frame-based format: the client's own video, relayed as it comes, without
+//! H.264, in the UVC 1.5 H.264 payload format: the client's own video, relayed as it comes, without
 //! transcoding. The second is uncompressed YUY2 with a test pattern: an application showing the
 //! pattern did not take H.264.
 //!
 //! The usbredir side follows the protocol description, version 0.7 (usbredir's
 //! usb-redirection-protocol.md); the device side follows the USB 2.0 specification (chapter 9)
-//! and the USB Device Class Definition for Video Devices, revision 1.1, with its uncompressed
-//! and frame-based payload formats. One configuration: a VideoControl interface with a camera terminal and a
+//! and the USB Device Class Definition for Video Devices, revision 1.5, with its uncompressed
+//! and H.264 payload formats. One configuration: a VideoControl interface with a camera terminal and a
 //! streaming output terminal, and a VideoStreaming interface with one bulk IN endpoint. Each
 //! bulk transfer is one payload: a 2-byte header, then part of a frame (an access unit for
 //! H.264).
@@ -248,14 +248,12 @@ const YUY2: [u8; 16] = [
     0x59, 0x55, 0x59, 0x32, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
 ];
 
-/// H.264's GUID ({34363248-0000-0010-8000-00AA00389B71}), as the descriptor carries it.
-const H264: [u8; 16] = [
-    0x48, 0x32, 0x36, 0x34, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
-];
-
 /// The formats' indexes: H.264 first, the format applications take by default.
 const FORMAT_H264: u8 = 1;
 const FORMAT_YUY2: u8 = 2;
+/// PROTOTYPE: whether the test pattern is offered too. Without it, the guest's applications
+/// take H.264 or nothing.
+const OFFER_PATTERN: bool = false;
 
 const STRING_MANUFACTURER: u8 = 1;
 const STRING_PRODUCT: u8 = 2;
@@ -290,12 +288,14 @@ fn configuration_descriptor(sizes: &[FrameSize]) -> Vec<u8> {
     terminals.extend_from_slice(&[18, 0x24, 0x02, 1]);
     terminals.extend_from_slice(&0x0201u16.to_le_bytes()); // ITT_CAMERA
     terminals.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0]);
-    // Streaming output terminal, fed by the camera terminal.
+    // Encoding unit (3), fed by the camera terminal: no control.
+    terminals.extend_from_slice(&[13, 0x24, 0x07, 3, 1, 0, 3, 0, 0, 0, 0, 0, 0]);
+    // Streaming output terminal, fed by the encoding unit.
     terminals.extend_from_slice(&[9, 0x24, 0x03, 2]);
     terminals.extend_from_slice(&0x0101u16.to_le_bytes()); // TT_STREAMING
-    terminals.extend_from_slice(&[0, 1, 0]);
+    terminals.extend_from_slice(&[0, 3, 0]);
     let mut vc_header = vec![13, 0x24, 0x01];
-    vc_header.extend_from_slice(&0x0110u16.to_le_bytes()); // UVC 1.1
+    vc_header.extend_from_slice(&0x0150u16.to_le_bytes()); // UVC 1.5
     vc_header.extend_from_slice(&((13 + terminals.len()) as u16).to_le_bytes());
     vc_header.extend_from_slice(&CLOCK_HZ.to_le_bytes());
     vc_header.extend_from_slice(&[1, 1]); // one streaming interface: 1
@@ -303,45 +303,81 @@ fn configuration_descriptor(sizes: &[FrameSize]) -> Vec<u8> {
     // VideoStreaming: input header, then each format with its frames and color matching.
     // BT.709 primaries and transfer, SMPTE 170M (BT.601) matrix: the class's defaults.
     let color = [6, 0x24, 0x0D, 1, 1, 4];
-    // H.264, frame-based: variable size frames, no bytes per line.
-    let mut formats = vec![28, 0x24, 0x10, FORMAT_H264, sizes.len() as u8];
-    formats.extend_from_slice(&H264);
-    formats.extend_from_slice(&[16, 1, 0, 0, 0, 0, 1]);
+    // H.264 (UVC 1.5 H.264 payload, table 3-1): one stream, no simulcast nor scalability.
+    let peak_macroblocks = sizes
+        .iter()
+        .map(|size| {
+            let macroblocks =
+                u64::from(size.width).div_ceil(16) * u64::from(size.height).div_ceil(16);
+            macroblocks * 10_000_000 / u64::from(size.interval)
+        })
+        .max()
+        .unwrap_or(0);
+    let mut formats = vec![52, 0x24, 0x13, FORMAT_H264, sizes.len() as u8];
+    // Default frame 1, a frame to answer a command, one slice per frame, IDR frames with
+    // SPS and PPS, no resolution scaling, reserved, variable bit rate.
+    formats.extend_from_slice(&[1, 1, 0, 0x02, 0, 0, 0x01]);
+    // Macroblocks a second, in thousands, for one stream; none for the other layouts.
+    formats.extend_from_slice(&(peak_macroblocks.div_ceil(1000) as u16).to_le_bytes());
+    formats.extend_from_slice(&[0; 38]);
     for (i, size) in sizes.iter().enumerate() {
         // Up to 20 Mbit/s: what a client camera sends at most.
         let bits_per_second: u32 = 20_000_000;
-        formats.extend_from_slice(&[30, 0x24, 0x11, i as u8 + 1, 0]);
+        let pixels = u32::from(size.width) * u32::from(size.height);
+        // The lowest level for the size at 30 frames a second: 3.0, 3.1, 4.0.
+        let level: u8 = match pixels {
+            0..=414_720 => 30,
+            414_721..=921_600 => 31,
+            _ => 40,
+        };
+        formats.extend_from_slice(&[44 + 4, 0x24, 0x14, i as u8 + 1]);
         formats.extend_from_slice(&size.width.to_le_bytes());
         formats.extend_from_slice(&size.height.to_le_bytes());
+        formats.extend_from_slice(&1u16.to_le_bytes()); // square samples
+        formats.extend_from_slice(&1u16.to_le_bytes());
+        // Constrained Baseline: what the client's WebRTC sends (profile-level-id 42e0..).
+        formats.extend_from_slice(&0x42E0u16.to_le_bytes());
+        formats.push(level);
+        formats.extend_from_slice(&0u16.to_le_bytes()); // constrained toolset: reserved
+        // Usages: real-time mode 0, and file storage I and P, which every device has.
+        formats.extend_from_slice(&0x0001_0001u32.to_le_bytes());
+        // CAVLC only, no picture reordering: Constrained Baseline.
+        formats.extend_from_slice(&0x0021u16.to_le_bytes());
+        formats.extend_from_slice(&[0; 8]); // no SVC, no MVC
         formats.extend_from_slice(&(bits_per_second / 20).to_le_bytes());
         formats.extend_from_slice(&bits_per_second.to_le_bytes());
         formats.extend_from_slice(&size.interval.to_le_bytes());
-        formats.push(1); // one discrete interval
-        formats.extend_from_slice(&0u32.to_le_bytes());
+        formats.push(1); // one interval
         formats.extend_from_slice(&size.interval.to_le_bytes());
     }
     formats.extend_from_slice(&color);
-    formats.extend_from_slice(&[27, 0x24, 0x04, FORMAT_YUY2, sizes.len() as u8]);
-    formats.extend_from_slice(&YUY2);
-    formats.extend_from_slice(&[16, 1, 0, 0, 0, 0]);
-    for (i, size) in sizes.iter().enumerate() {
-        let bits_per_second = size.bytes() * 8 * (10_000_000 / size.interval);
-        formats.extend_from_slice(&[30, 0x24, 0x05, i as u8 + 1, 0]);
-        formats.extend_from_slice(&size.width.to_le_bytes());
-        formats.extend_from_slice(&size.height.to_le_bytes());
-        formats.extend_from_slice(&bits_per_second.to_le_bytes());
-        formats.extend_from_slice(&bits_per_second.to_le_bytes());
-        formats.extend_from_slice(&size.bytes().to_le_bytes());
-        formats.extend_from_slice(&size.interval.to_le_bytes());
-        formats.push(1); // one discrete interval
-        formats.extend_from_slice(&size.interval.to_le_bytes());
+    let count = if OFFER_PATTERN { 2 } else { 1 };
+    if OFFER_PATTERN {
+        formats.extend_from_slice(&[27, 0x24, 0x04, FORMAT_YUY2, sizes.len() as u8]);
+        formats.extend_from_slice(&YUY2);
+        formats.extend_from_slice(&[16, 1, 0, 0, 0, 0]);
+        for (i, size) in sizes.iter().enumerate() {
+            let bits_per_second = size.bytes() * 8 * (10_000_000 / size.interval);
+            formats.extend_from_slice(&[30, 0x24, 0x05, i as u8 + 1, 0]);
+            formats.extend_from_slice(&size.width.to_le_bytes());
+            formats.extend_from_slice(&size.height.to_le_bytes());
+            formats.extend_from_slice(&bits_per_second.to_le_bytes());
+            formats.extend_from_slice(&bits_per_second.to_le_bytes());
+            formats.extend_from_slice(&size.bytes().to_le_bytes());
+            formats.extend_from_slice(&size.interval.to_le_bytes());
+            formats.push(1); // one discrete interval
+            formats.extend_from_slice(&size.interval.to_le_bytes());
+        }
+        formats.extend_from_slice(&color);
     }
-    formats.extend_from_slice(&color);
-    let mut vs_header = vec![15, 0x24, 0x01, 2];
-    vs_header.extend_from_slice(&((15 + formats.len()) as u16).to_le_bytes());
+    let header_length = 13 + count;
+    let mut vs_header = vec![header_length, 0x24, 0x01, count];
+    vs_header
+        .extend_from_slice(&((usize::from(header_length) + formats.len()) as u16).to_le_bytes());
     // Endpoint, no dynamic format change, terminal 2, no still image, no trigger, one
     // control byte per format: no control.
-    vs_header.extend_from_slice(&[VIDEO_ENDPOINT, 0, 2, 0, 0, 0, 1, 0, 0]);
+    vs_header.extend_from_slice(&[VIDEO_ENDPOINT, 0, 2, 0, 0, 0, 1]);
+    vs_header.extend(std::iter::repeat_n(0, usize::from(count)));
 
     let mut body = Vec::new();
     // Interface association: interfaces 0 and 1, video interface collection.
@@ -424,8 +460,8 @@ fn device_connect() -> Vec<u8> {
 
 // --- the device -----------------------------------------------------------------------------
 
-/// The UVC 1.1 streaming parameters (probe and commit controls): 34 bytes.
-const PROBE_LENGTH: usize = 34;
+/// The UVC 1.5 streaming parameters (probe and commit controls): 48 bytes.
+const PROBE_LENGTH: usize = 48;
 
 /// Request codes of the video class.
 mod request {
@@ -837,7 +873,16 @@ impl Device {
         p.extend_from_slice(&frame.bytes().to_le_bytes());
         p.extend_from_slice(&(MAX_PAYLOAD as u32).to_le_bytes());
         p.extend_from_slice(&CLOCK_HZ.to_le_bytes());
-        p.extend_from_slice(&[0x03, 0, 0, 0]); // FID and EOF are used
+        p.push(0x03); // FID and EOF are used
+        if format == FORMAT_H264 {
+            // H.264 payload version 1.5; real-time mode 0, 8-bit, CAVLC only and no
+            // reordering, any number of reference frames, variable bit rate, one layer.
+            p.extend_from_slice(&[5, 5, 5, 1, 8, 0x21, 0]);
+            p.extend_from_slice(&1u16.to_le_bytes());
+        } else {
+            p.extend_from_slice(&[0; 9]);
+        }
+        p.extend_from_slice(&[0; 8]);
         p
     }
 
@@ -1124,30 +1169,35 @@ mod tests {
             at += length;
         }
         assert_eq!(at, d.len());
-        // Configuration, association, VC interface + header + 2 terminals, VS interface +
-        // header + 2 x (format + 2 frames + color), endpoint.
-        assert_eq!(kinds.len(), 17);
+        // Configuration, association, VC interface + header + terminal, unit, terminal, VS
+        // interface + header + H.264 (format, 2 frames, color) [+ YUY2 (the same)], endpoint.
+        let formats: u8 = if OFFER_PATTERN { 2 } else { 1 };
+        assert_eq!(kinds.len(), 10 + 4 * usize::from(formats));
         let subtypes: Vec<u8> = kinds
             .iter()
             .filter(|(kind, _)| *kind == 0x24)
             .filter_map(|(_, subtype)| *subtype)
             .collect();
-        assert_eq!(
-            subtypes,
-            [
-                0x01, 0x02, 0x03, 0x01, 0x10, 0x11, 0x11, 0x0D, 0x04, 0x05, 0x05, 0x0D
-            ]
-        );
-        // The VC header's total length: from it to the end of the terminals.
+        let mut expected = vec![0x01, 0x02, 0x07, 0x03, 0x01, 0x13, 0x14, 0x14, 0x0D];
+        if OFFER_PATTERN {
+            expected.extend_from_slice(&[0x04, 0x05, 0x05, 0x0D]);
+        }
+        assert_eq!(subtypes, expected);
+        // The VC header: UVC 1.5, its total length from it to the end of the terminals.
         let vc = 9 + 8 + 9;
-        assert_eq!(u16::from_le_bytes([d[vc + 5], d[vc + 6]]), 13 + 18 + 9);
+        assert_eq!(u16::from_le_bytes([d[vc + 3], d[vc + 4]]), 0x0150);
+        assert_eq!(u16::from_le_bytes([d[vc + 5], d[vc + 6]]), 13 + 18 + 13 + 9);
         // The VS input header's: from it to the endpoint.
-        let vs = vc + 13 + 18 + 9 + 9;
-        assert_eq!((d[vs + 2], d[vs + 3]), (0x01, 2));
+        let vs = vc + 13 + 18 + 13 + 9 + 9;
+        assert_eq!((d[vs + 2], d[vs + 3]), (0x01, formats));
         assert_eq!(
             usize::from(u16::from_le_bytes([d[vs + 4], d[vs + 5]])),
             d.len() - 7 - vs
         );
+        // The H.264 format and frame descriptors have the sizes of the payload's tables.
+        let h264 = vs + usize::from(d[vs]);
+        assert_eq!((d[h264], d[h264 + 2]), (52, 0x13));
+        assert_eq!((d[h264 + 52], d[h264 + 54]), (48, 0x14));
     }
 
     #[test]
