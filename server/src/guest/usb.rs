@@ -73,6 +73,19 @@ struct Parked {
     generation: u64,
 }
 
+/// Whether the client's camera `id` is in the guest already: one whose task ended (its slot
+/// closed, its decoder stopped) is not, and goes, so that the client can announce it again.
+fn announced(cameras: &mut HashMap<u32, UvcCamera>, id: u32) -> bool {
+    match cameras.get(&id) {
+        Some(camera) if camera.task.is_finished() => {
+            cameras.remove(&id);
+            false
+        }
+        Some(_) => true,
+        None => false,
+    }
+}
+
 /// Whether a camera's controls are those of a camera parked before, whatever their modes and
 /// values, in the same order.
 fn same_controls(parked: &[super::uvc::Control], announced: &[super::uvc::Control]) -> bool {
@@ -542,7 +555,7 @@ impl ViewerUsb {
                     .into(),
             );
         }
-        if self.cameras.contains_key(&id) {
+        if announced(&mut self.cameras, id) {
             return Err("this camera id is announced already".into());
         }
         let key = (self.account.clone(), name.clone());
@@ -779,6 +792,37 @@ async fn relay<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A camera of the guest, running `task`, for the tests.
+    fn uvc_camera(task: tokio::task::JoinHandle<()>) -> UvcCamera {
+        UvcCamera {
+            task: task.abort_handle(),
+            units: super::super::uvc::units().0,
+            changes: mpsc::unbounded_channel().0,
+            calls_to: Arc::new(Mutex::new(None)),
+            name: "Camera".into(),
+            sizes: Vec::new(),
+            controls: Vec::new(),
+            mid: None,
+        }
+    }
+
+    /// A camera announced again while it runs is refused; one whose task ended is replaced.
+    #[tokio::test]
+    async fn an_ended_camera_can_be_announced_again() {
+        let mut cameras = HashMap::new();
+        cameras.insert(1, uvc_camera(tokio::spawn(std::future::pending())));
+        assert!(announced(&mut cameras, 1));
+        assert!(!announced(&mut cameras, 2));
+        let ended = tokio::spawn(async {});
+        tokio::task::yield_now().await;
+        while !ended.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        cameras.insert(1, uvc_camera(ended));
+        assert!(!announced(&mut cameras, 1));
+        assert!(cameras.is_empty());
+    }
 
     /// An expiry removes the camera it was started for, not one parked after it under the
     /// same key.
