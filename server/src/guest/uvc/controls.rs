@@ -16,8 +16,6 @@
 //! write them, or passes the values as they are; the conversions here follow the
 //! specifications.
 
-use tracing::info;
-
 /// MS-RDPECAM's capability and mode bits.
 pub const MANUAL: u8 = 1;
 pub const AUTO: u8 = 2;
@@ -398,7 +396,7 @@ impl Controls {
                     // The half that changed: Windows sets both at once.
                     let wanted = to_client(uvc, value);
                     if wanted != client.value || client.mode != MANUAL {
-                        asked.push((source, MANUAL, wanted, value));
+                        asked.push((source, MANUAL, wanted));
                     }
                 }
             }
@@ -420,22 +418,16 @@ impl Controls {
                 if client.capabilities & mode == 0 {
                     return None;
                 }
-                asked.push((uvc.source(), mode, client.value, raw));
+                asked.push((uvc.source(), mode, client.value));
             } else {
                 if client.capabilities & MANUAL == 0 {
                     return None;
                 }
-                asked.push((uvc.source(), MANUAL, to_client(uvc, raw), raw));
+                asked.push((uvc.source(), MANUAL, to_client(uvc, raw)));
             }
         }
         let mut sets = Vec::new();
-        for ((set, property), mode, value, raw) in asked {
-            // MEASURE: what Windows asks, in UVC's unit and the client's.
-            info!(
-                control = ?uvc,
-                set, property, uvc_value = raw, client_value = value, mode,
-                "UVC control set"
-            );
+        for ((set, property), mode, value) in asked {
             // Taken now: the client confirms or corrects it.
             if let Some(client) = self.client_mut((set, property)) {
                 client.mode = mode;
