@@ -44,6 +44,11 @@ const PRODUCT_ID: u16 = 0x0100;
 /// The largest frame offered: 1920x1080.
 const MAX_WIDTH: u32 = 1920;
 const MAX_HEIGHT: u32 = 1080;
+
+/// The shortest frame interval offered, in 100 ns units: 120 frames a second. An NV12 frame
+/// rate's bit rate fits the descriptor's 32 bits up to about 172 frames a second at
+/// 1920x1080.
+const MIN_INTERVAL: u64 = 10_000_000 / 120;
 /// The most frame sizes offered.
 const MAX_FRAMES: usize = 8;
 
@@ -59,7 +64,7 @@ pub struct FrameSize {
 
 impl FrameSize {
     /// A size of the client's camera, if the camera can offer it: even both ways (NV12 has a
-    /// chroma sample for two by two pixels), within 1920x1080, at least 1 frame a second.
+    /// chroma sample for two by two pixels), within 1920x1080, from 1 to 120 frames a second.
     pub fn new(
         format: u32,
         width: u32,
@@ -85,7 +90,7 @@ impl FrameSize {
             height: height as u16,
             interval: u32::try_from(interval)
                 .ok()
-                .filter(|&i| i > 0 && i <= 10_000_000)?,
+                .filter(|&i| u64::from(i) >= MIN_INTERVAL && i <= 10_000_000)?,
         })
     }
 
@@ -448,6 +453,7 @@ fn configuration_descriptor(sizes: &[FrameSize], controls: &controls::Controls) 
         formats.extend_from_slice(&NV12);
         formats.extend_from_slice(&[12, 1, 0, 0, 0, 0]);
         for (i, size) in sizes.iter().enumerate() {
+            // At most 120 frames a second (`FrameSize::new`): within 32 bits.
             let bits_per_second = size.bytes() * 8 * (10_000_000 / size.interval);
             // Uncompressed Payload, table 3-2: no still image, a fixed frame rate.
             formats.extend_from_slice(&[30, 0x24, 0x05, i as u8 + 1, 0]);
@@ -1446,6 +1452,18 @@ mod tests {
         assert_eq!(sizes.len(), 2);
         assert_eq!(sizes[0].interval, 333_333);
         assert_eq!((sizes[1].width, sizes[1].height), (1280, 720));
+    }
+
+    /// Up to 120 frames a second, whose NV12 bit rate the descriptor holds at 1920x1080.
+    #[test]
+    fn frame_rates_fit() {
+        let at = |fps| FrameSize::new(0, 1920, 1080, fps, 1);
+        let fastest = at(120).unwrap();
+        let bits = u64::from(fastest.bytes()) * 8 * (10_000_000 / u64::from(fastest.interval));
+        assert!(bits <= u64::from(u32::MAX));
+        assert!(at(121).is_none());
+        assert!(at(240).is_none());
+        assert!(FrameSize::new(0, 1920, 1080, 1, 2).is_none());
     }
 
     /// Every descriptor's length is its first byte, and they fill the configuration to its
