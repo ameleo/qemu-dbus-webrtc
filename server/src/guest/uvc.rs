@@ -25,6 +25,8 @@ mod controls;
 pub use controls::{Control, Set as ControlSet};
 
 use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Result, bail};
@@ -1166,7 +1168,7 @@ pub async fn run(
     serial: String,
     sizes: Vec<FrameSize>,
     controls: Vec<Control>,
-    units: mpsc::Receiver<Vec<u8>>,
+    units: Units,
     changes: mpsc::UnboundedReceiver<Change>,
     calls: mpsc::UnboundedSender<Call>,
 ) {
@@ -1181,6 +1183,53 @@ pub async fn run(
     }
     if started.is_some() {
         let _ = calls.send(Call::Stop);
+    }
+}
+
+/// Access units of the client waiting for the camera, at most: past that, they are dropped.
+const UNITS_QUEUED: usize = 32;
+
+/// Where the client's access units go to a camera: one that does not fit is dropped, and the
+/// camera told so with the next one.
+pub struct UnitSender {
+    sender: mpsc::Sender<Vec<u8>>,
+    lost: Arc<AtomicBool>,
+}
+
+/// The client's access units for a camera, each with whether some were dropped before it.
+pub struct Units {
+    receiver: mpsc::Receiver<Vec<u8>>,
+    lost: Arc<AtomicBool>,
+}
+
+/// The two ends of a camera's access units.
+pub fn units() -> (UnitSender, Units) {
+    let (sender, receiver) = mpsc::channel(UNITS_QUEUED);
+    let lost = Arc::new(AtomicBool::new(false));
+    (
+        UnitSender {
+            sender,
+            lost: lost.clone(),
+        },
+        Units { receiver, lost },
+    )
+}
+
+impl UnitSender {
+    /// Give the camera `unit`; dropped if the camera is behind.
+    pub fn send(&self, unit: &[u8]) {
+        if let Err(mpsc::error::TrySendError::Full(_)) = self.sender.try_send(unit.to_vec()) {
+            self.lost.store(true, Ordering::Release);
+        }
+    }
+}
+
+impl Units {
+    /// The next access unit, and whether some before it were dropped: then the pictures that
+    /// refer to them cannot decode.
+    async fn recv(&mut self) -> Option<(Vec<u8>, bool)> {
+        let unit = self.receiver.recv().await?;
+        Some((unit, self.lost.swap(false, Ordering::AcqRel)))
     }
 }
 
@@ -1283,7 +1332,7 @@ fn fit(frame: qdw_video_vaapi::DecodedFrame, (width, height): (u16, u16)) -> Vec
 async fn play(
     mut stream: UnixStream,
     mut device: Device,
-    mut units: mpsc::Receiver<Vec<u8>>,
+    mut units: Units,
     mut changes: mpsc::UnboundedReceiver<Change>,
     calls: &mpsc::UnboundedSender<Call>,
     started: &mut Option<u32>,
@@ -1317,31 +1366,39 @@ async fn play(
                 }
                 out
             }
-            Some(unit) = units.recv() => match device.streaming() {
-                Some((FORMAT_NV12, size)) => {
-                    if device.admit(&unit) {
-                        match to_decoder.try_send((unit, (size.width, size.height))) {
-                            Ok(()) => {}
-                            Err(mpsc::error::TrySendError::Full(_)) => {
-                                warn!(camera = device.name,
-                                    "the camera's H.264 decodes too slowly: dropped until a keyframe");
-                                device.broken = true;
-                                let _ = calls.send(Call::Keyframe);
+            Some((unit, lost)) = units.recv() => {
+                // Units were dropped before this one: none goes on before a keyframe.
+                if lost && !device.broken {
+                    warn!(camera = device.name, "camera frames dropped: waiting for a keyframe");
+                    device.broken = true;
+                    let _ = calls.send(Call::Keyframe);
+                }
+                match device.streaming() {
+                    Some((FORMAT_NV12, size)) => {
+                        if device.admit(&unit) {
+                            match to_decoder.try_send((unit, (size.width, size.height))) {
+                                Ok(()) => {}
+                                Err(mpsc::error::TrySendError::Full(_)) => {
+                                    warn!(camera = device.name,
+                                        "the camera's H.264 decodes too slowly: dropped until a keyframe");
+                                    device.broken = true;
+                                    let _ = calls.send(Call::Keyframe);
+                                }
+                                // No GPU decodes it: said once by the decoder.
+                                Err(mpsc::error::TrySendError::Closed(_)) => {}
                             }
-                            // No GPU decodes it: said once by the decoder.
-                            Err(mpsc::error::TrySendError::Closed(_)) => {}
                         }
+                        Vec::new()
                     }
-                    Vec::new()
-                }
-                _ => {
-                    let (out, keyframe) = device.unit(unit);
-                    if keyframe {
-                        let _ = calls.send(Call::Keyframe);
+                    _ => {
+                        let (out, keyframe) = device.unit(unit);
+                        if keyframe {
+                            let _ = calls.send(Call::Keyframe);
+                        }
+                        out
                     }
-                    out
                 }
-            },
+            }
             Some(picture) = decoded.recv() => match picture {
                 Decoded::Frame(size, frame) => device.decoded(size, frame),
                 Decoded::Lost => {
@@ -1666,6 +1723,21 @@ mod tests {
 
     /// The guest commits H.264: it asks for the client's format of the size, and gets its
     /// access units from a keyframe, one each, whole and marked.
+    /// An access unit that does not fit is dropped, and the next unit the camera takes says
+    /// so, once.
+    #[tokio::test]
+    async fn dropped_units_are_told() {
+        let (sender, mut units) = units();
+        for i in 0..=UNITS_QUEUED {
+            sender.send(&[i as u8]);
+        }
+        for i in 0..UNITS_QUEUED {
+            assert_eq!(units.recv().await, Some((vec![i as u8], i == 0)));
+        }
+        sender.send(&[7]);
+        assert_eq!(units.recv().await, Some((vec![7], false)));
+    }
+
     #[test]
     fn h264_relays_access_units() {
         let mut device = Device::new("cam".into(), "1".into(), sizes(), Vec::new());

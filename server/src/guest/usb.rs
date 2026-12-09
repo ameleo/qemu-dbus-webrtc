@@ -287,7 +287,7 @@ struct UvcCamera {
     /// Aborted when the camera goes, which frees its slot.
     task: tokio::task::AbortHandle,
     /// The client's access units, for the device.
-    units: mpsc::Sender<Vec<u8>>,
+    units: super::uvc::UnitSender,
     /// The client's controls' values, and its coming back, for the device.
     changes: mpsc::UnboundedSender<super::uvc::Change>,
     /// Where what the guest asks of the camera goes: the client's id of the camera and its
@@ -594,7 +594,7 @@ impl ViewerUsb {
         );
         let serial = format!("QDW{id:04}");
         let shown = name.clone();
-        let (units_tx, units) = mpsc::channel(32);
+        let (units_tx, units) = super::uvc::units();
         let (changes_tx, changes) = mpsc::unbounded_channel();
         let (calls_tx, mut calls) = mpsc::unbounded_channel();
         let calls_to: CallsTo = Arc::new(Mutex::new(Some((id, self.camera_calls.clone()))));
@@ -691,7 +691,7 @@ impl ViewerUsb {
             .values()
             .find(|c| c.mid.as_deref() == Some(mid))
         {
-            let _ = camera.units.try_send(unit.to_vec());
+            camera.units.send(unit);
         }
     }
 
