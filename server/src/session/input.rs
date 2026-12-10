@@ -205,6 +205,14 @@ impl ViewerInput {
         self.qemu.places_anywhere && self.agent.get().is_none()
     }
 
+    /// Whether a move out of reach holds presses and the wheel back: the pointer goes through
+    /// QEMU's tablet. Not with the agent, nor while the guest takes a mouse moving by steps,
+    /// whose moves are never out of reach.
+    async fn reach_applies(&self) -> bool {
+        // Cached once read, and kept up to date by QEMU's signals: absolute when unknown.
+        self.agent.get().is_none() && self.qemu.mouse.is_absolute().await.unwrap_or(true)
+    }
+
     pub async fn apply(&mut self, input: Input) -> Result<()> {
         for InputEvent { event } in input.events {
             match event {
@@ -222,8 +230,15 @@ impl ViewerInput {
                                 self.qemu.move_in(x.into(), y.into(), range, range).await?;
                             }
                         }
-                        // The QEMU tablet: the first screen only.
-                        (None, _) if m.screen == 0 => self.qemu.move_to(m.x, m.y).await?,
+                        // The QEMU tablet: the first screen only, the others out of its reach.
+                        (None, _) => {
+                            self.out_of_reach = m.screen != 0;
+                            if m.screen == 0 {
+                                self.qemu.move_to(m.x, m.y).await?;
+                            } else {
+                                debug!(screen = m.screen, "pointer out of the tablet's reach");
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -294,7 +309,7 @@ impl ViewerInput {
             return Ok(());
         }
         let path = self.path();
-        if self.qemu_places() && self.out_of_reach {
+        if self.out_of_reach && self.reach_applies().await {
             debug!(?button, "press out of the tablet's reach");
             return Ok(());
         }
@@ -338,7 +353,7 @@ impl ViewerInput {
         // The rest of the last steps is less than a notch: no overflow.
         self.wheel.0 += dx;
         self.wheel.1 += dy;
-        if self.qemu_places() && self.out_of_reach {
+        if self.out_of_reach && self.reach_applies().await {
             self.wheel = (0, 0);
             return Ok(());
         }
@@ -478,5 +493,116 @@ mod tests {
         agent.present.send_replace(false);
         settled(&mut relative, true).await;
         task.abort();
+    }
+
+    /// QEMU's `org.qemu.Display1.Mouse` of a QEMU without `SetAbsPositionIn`, recording the
+    /// calls.
+    struct StockMouse {
+        absolute: bool,
+        calls: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[zbus::interface(name = "org.qemu.Display1.Mouse")]
+    impl StockMouse {
+        fn press(&self, button: u32) {
+            self.calls.lock().unwrap().push(format!("press {button}"));
+        }
+        fn release(&self, button: u32) {
+            self.calls.lock().unwrap().push(format!("release {button}"));
+        }
+        fn set_abs_position(&self, x: u32, y: u32) {
+            self.calls.lock().unwrap().push(format!("move {x} {y}"));
+        }
+        #[zbus(property)]
+        fn is_absolute(&self) -> bool {
+            self.absolute
+        }
+    }
+
+    /// A viewer's input to a QEMU without `SetAbsPositionIn`, and the calls it got once there
+    /// are `count` of them.
+    async fn stock_calls(absolute: bool, events: Vec<Event>, count: usize) -> Vec<String> {
+        let calls = Arc::<Mutex<Vec<String>>>::default();
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let guid = zbus::Guid::generate();
+        let mouse = StockMouse {
+            absolute,
+            calls: calls.clone(),
+        };
+        let (qemu, connection) = tokio::join!(
+            zbus::connection::Builder::unix_stream(theirs)
+                .server(guid)
+                .p2p()
+                .serve_at(PATH, mouse)
+                .build(),
+            zbus::connection::Builder::unix_stream(ours).p2p().build(),
+        );
+        let (_qemu, connection) = (qemu.unwrap(), connection.unwrap());
+        let qemu = qemu::Input::new(&connection, 0).await.unwrap();
+        assert!(!qemu.places_anywhere);
+        let (_, pointers) = watch::channel(Vec::new());
+        let (_, sizes) = watch::channel(Vec::new());
+        let mut input = ViewerInput::new(
+            qemu,
+            AgentMouse::default(),
+            vec![0, 1],
+            pointers,
+            sizes,
+            Arc::default(),
+        );
+        input
+            .apply(Input {
+                events: events
+                    .into_iter()
+                    .map(|event| InputEvent { event: Some(event) })
+                    .collect(),
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while calls.lock().unwrap().len() < count {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the calls did not come");
+        calls.lock().unwrap().clone()
+    }
+
+    fn pointer_move(screen: u32, x: u32, y: u32) -> Event {
+        Event::PointerMove(qdw_protocol::v1::PointerMove { screen, x, y })
+    }
+
+    fn left(down: bool) -> Event {
+        Event::PointerButton(qdw_protocol::v1::PointerButton {
+            button: Button::Left as i32,
+            down,
+        })
+    }
+
+    /// Without `SetAbsPositionIn`, a click on another screen than the first does not land where
+    /// the pointer was left on the first: its press is held back, not its release.
+    #[tokio::test]
+    async fn a_click_out_of_the_first_screen_is_held_back() {
+        let calls = stock_calls(
+            true,
+            vec![
+                pointer_move(1, 5, 5),
+                left(true),
+                left(false),
+                pointer_move(0, 10, 20),
+                left(true),
+            ],
+            3,
+        )
+        .await;
+        assert_eq!(calls, ["release 0", "move 10 20", "press 0"]);
+    }
+
+    /// While the guest takes a mouse moving by steps, nothing is out of reach.
+    #[tokio::test]
+    async fn a_relative_mouse_is_never_out_of_reach() {
+        let calls = stock_calls(false, vec![pointer_move(1, 5, 5), left(true)], 1).await;
+        assert_eq!(calls, ["press 0"]);
     }
 }
