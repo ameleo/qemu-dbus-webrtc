@@ -6,11 +6,12 @@ Wants=network-online.target
 
 [Service]
 Type=exec
-# Its own account: the VMs' QMP sockets and display buses belong to the group qemu, libvirt-dbus
-# answers the group libvirt, the GPU's render node the group render.
+# Its own account: the VMs' QMP sockets and display buses belong to the group qemu, the GPU's
+# render node the group render. Not the group libvirt, which is root on the host: libvirt-dbus
+# answers the account for the few calls of qemu-dbus-webrtc-libvirt.conf only.
 User=qemu-dbus-webrtc
 Group=qemu-dbus-webrtc
-SupplementaryGroups=qemu libvirt render
+SupplementaryGroups=qemu render
 # The certificate and its private key, read by systemd and handed to the service alone: the key
 # stays readable by root only on disk. A renewed certificate is taken at the next restart.
 LoadCredential=cert.pem:/etc/qemu-dbus-webrtc/tls/cert.pem
