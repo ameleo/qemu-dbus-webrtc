@@ -18,8 +18,9 @@
 //! sends what nobody asked for) is taken out.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::Result;
 use qdw_protocol::v1::{
@@ -49,6 +50,60 @@ pub struct Usb {
     vm: zbus::Connection,
     /// The slots of the VM a viewer's device holds, by id: not offered to another.
     taken: Mutex<HashSet<String>>,
+    /// The cameras of viewers that left, still in the guest for
+    /// [`CAMERA_KEPT`], by account and camera name: the account's next viewer that announces
+    /// the same camera takes them back.
+    parked: Mutex<HashMap<(String, String), Parked>>,
+    /// The generation of the next camera parked, so that an expiry removes only its own.
+    parkings: AtomicU64,
+}
+
+/// How long a camera stays in the guest after its viewer left (the client closed, the link
+/// broke): an application that uses it sees a pause, not a camera unplugged, if the client
+/// comes back within it.
+const CAMERA_KEPT: Duration = Duration::from_secs(30);
+
+/// A camera whose viewer left, until it is taken back or [`CAMERA_KEPT`] ends.
+struct Parked {
+    camera: UvcCamera,
+    /// The task that unplugs it when the time is up.
+    expiry: tokio::task::AbortHandle,
+    /// Told apart from a camera parked later under the same key: an expiry past its sleep
+    /// is not stopped by `abort`, and must not remove its successor.
+    generation: u64,
+}
+
+/// Whether the client's camera `id` is in the guest already: one whose task ended (its slot
+/// closed, its decoder stopped) is not, and goes, so that the client can announce it again.
+fn announced(cameras: &mut HashMap<u32, UvcCamera>, id: u32) -> bool {
+    match cameras.get(&id) {
+        Some(camera) if camera.task.is_finished() => {
+            cameras.remove(&id);
+            false
+        }
+        Some(_) => true,
+        None => false,
+    }
+}
+
+/// Whether a camera's controls are those of a camera parked before, whatever their modes and
+/// values, in the same order.
+fn same_controls(parked: &[super::uvc::Control], announced: &[super::uvc::Control]) -> bool {
+    parked.len() == announced.len() && parked.iter().zip(announced).all(|(a, b)| a.same_as(b))
+}
+
+/// Remove the entry of `key` if it is still the one of `generation`.
+fn expire<T>(
+    parked: &mut HashMap<(String, String), T>,
+    key: &(String, String),
+    generation: u64,
+    generation_of: impl Fn(&T) -> u64,
+) -> Option<T> {
+    if generation_of(parked.get(key)?) == generation {
+        parked.remove(key)
+    } else {
+        None
+    }
 }
 
 impl Usb {
@@ -56,6 +111,8 @@ impl Usb {
         Arc::new(Self {
             vm,
             taken: Mutex::default(),
+            parked: Mutex::default(),
+            parkings: AtomicU64::new(0),
         })
     }
 
@@ -73,21 +130,79 @@ impl Usb {
 
     /// The devices of a viewer: none unless it may attach some (`allowed`: the user, not a
     /// shadow client). Its events, its devices' bytes and closings, come in [`UsbFollow`].
+    /// `account`: the viewer's user, whose cameras it may take back.
     pub fn viewer(
         self: &Arc<Self>,
         allowed: bool,
+        account: String,
         audit: audit::Devices,
     ) -> (ViewerUsb, UsbFollow) {
         let (events_tx, events) = mpsc::unbounded_channel();
+        let (camera_calls_tx, camera_calls) = mpsc::unbounded_channel();
         let viewer = ViewerUsb {
             usb: self.clone(),
             allowed,
+            account,
             audit,
             devices: HashMap::new(),
             next_serial: 0,
             events: events_tx,
+            cameras: HashMap::new(),
+            camera_calls: camera_calls_tx,
         };
-        (viewer, UsbFollow { events })
+        (
+            viewer,
+            UsbFollow {
+                events,
+                camera_calls,
+            },
+        )
+    }
+
+    /// Whether a camera of a viewer that left waits for its client in the guest.
+    pub fn keeps_cameras(&self) -> bool {
+        !self.parked.lock().unwrap().is_empty()
+    }
+
+    /// Keep a camera whose viewer left in the guest for [`CAMERA_KEPT`], for the
+    /// account's next viewer; then unplug it. One of the same name parked already is
+    /// unplugged.
+    fn park(self: &Arc<Self>, account: &str, mut camera: UvcCamera) {
+        *camera.calls_to.lock().unwrap() = None;
+        camera.mid = None;
+        let key = (account.to_owned(), camera.name.clone());
+        let usb = self.clone();
+        let expired = key.clone();
+        let generation = self.parkings.fetch_add(1, Ordering::Relaxed);
+        let expiry = tokio::spawn(async move {
+            tokio::time::sleep(CAMERA_KEPT).await;
+            let gone = expire(&mut usb.parked.lock().unwrap(), &expired, generation, |p| {
+                p.generation
+            });
+            if let Some(parked) = gone {
+                info!(
+                    camera = expired.1,
+                    "UVC camera unplugged: its client did not come back"
+                );
+                parked.camera.task.abort();
+            }
+        });
+        info!(
+            camera = camera.name,
+            "UVC camera kept for its client to come back"
+        );
+        let replaced = self.parked.lock().unwrap().insert(
+            key,
+            Parked {
+                camera,
+                expiry: expiry.abort_handle(),
+                generation,
+            },
+        );
+        if let Some(replaced) = replaced {
+            replaced.expiry.abort();
+            replaced.camera.task.abort();
+        }
     }
 
     /// Take a free slot and open it, under the id of the slot. A slot is free when no viewer of
@@ -127,6 +242,8 @@ impl Drop for Taken {
 /// What a viewer's devices bring, for its loop.
 pub struct UsbFollow {
     pub events: mpsc::UnboundedReceiver<Event>,
+    /// What the guest asks of the client's cameras played as UVC devices.
+    pub camera_calls: mpsc::UnboundedReceiver<(u32, super::uvc::Call)>,
 }
 
 /// What comes from a device's slot. `serial` tells which attachment of the device it is: an
@@ -163,11 +280,38 @@ struct Attached {
 pub struct ViewerUsb {
     usb: Arc<Usb>,
     allowed: bool,
+    account: String,
     audit: audit::Devices,
     /// By the client's id of the device.
     devices: HashMap<u32, Attached>,
     next_serial: u64,
     events: mpsc::UnboundedSender<Event>,
+    /// The client's cameras played as UVC devices, by the client's id of the
+    /// camera.
+    cameras: HashMap<u32, UvcCamera>,
+    camera_calls: mpsc::UnboundedSender<(u32, super::uvc::Call)>,
+}
+
+/// Where a camera's calls go: the client's id of the camera and its viewer's channel.
+type CallsTo = Arc<Mutex<Option<(u32, mpsc::UnboundedSender<(u32, super::uvc::Call)>)>>>;
+
+/// A client's camera played as a UVC device.
+struct UvcCamera {
+    /// Aborted when the camera goes, which frees its slot.
+    task: tokio::task::AbortHandle,
+    /// The client's access units, for the device.
+    units: super::uvc::UnitSender,
+    /// The client's controls' values, and its coming back, for the device.
+    changes: mpsc::UnboundedSender<super::uvc::Change>,
+    /// Where what the guest asks of the camera goes: the client's id of the camera and its
+    /// viewer's channel; none while the camera waits for its viewer to come back.
+    calls_to: CallsTo,
+    /// Its name, sizes and controls as the client announced them.
+    name: String,
+    sizes: Vec<super::uvc::FrameSize>,
+    controls: Vec<super::uvc::Control>,
+    /// The camera track the client streams it on, while it does.
+    mid: Option<String>,
 }
 
 /// The bytes of a device for QEMU, to its relay, counted until written: at most
@@ -392,8 +536,183 @@ impl ViewerUsb {
         }
     }
 
+    /// Show the client's camera `id` in the guest as a UVC camera, in a free slot;
+    /// or, if this account's last viewer left it in the guest with the same sizes and
+    /// controls, take that one back: the guest read its descriptors already.
+    pub async fn camera(
+        &mut self,
+        id: u32,
+        name: String,
+        sizes: Vec<super::uvc::FrameSize>,
+        controls: Vec<super::uvc::Control>,
+    ) -> Result<(), String> {
+        if !self.allowed {
+            return Err("this client may not bring cameras".into());
+        }
+        if sizes.is_empty() {
+            return Err(
+                "no format the guest takes (even sizes up to 1920x1080, 1 to 120 frames a second)"
+                    .into(),
+            );
+        }
+        if announced(&mut self.cameras, id) {
+            return Err("this camera id is announced already".into());
+        }
+        let key = (self.account.clone(), name.clone());
+        let parked = self.usb.parked.lock().unwrap().remove(&key);
+        // Not one whose slot closed meanwhile (the VM stopped).
+        let parked = parked.and_then(|p| {
+            let same = p.camera.sizes == sizes
+                && same_controls(&p.camera.controls, &controls)
+                && !p.camera.task.is_finished();
+            if !same {
+                // Another camera now under that name: the guest's one goes, this one comes.
+                info!(
+                    camera = name,
+                    "UVC camera unplugged: its client came back changed"
+                );
+                p.expiry.abort();
+                p.camera.task.abort();
+            }
+            same.then_some(p)
+        });
+        if let Some(parked) = parked {
+            parked.expiry.abort();
+            info!(camera = name, "UVC camera taken back");
+            *parked.camera.calls_to.lock().unwrap() = Some((id, self.camera_calls.clone()));
+            let _ = parked
+                .camera
+                .changes
+                .send(super::uvc::Change::Back(controls));
+            self.cameras.insert(id, parked.camera);
+            return Ok(());
+        }
+        let (taken, stream) = match self.usb.plug().await {
+            Ok(Some(plugged)) => plugged,
+            Ok(None) => {
+                info!(camera = name, "UVC camera not shown: no free USB slot");
+                return Err("no free USB slot in the VM".into());
+            }
+            Err(e) => {
+                let e = format!("{e:#}");
+                warn!(camera = name, error = e, "UVC camera not shown");
+                return Err(e);
+            }
+        };
+        info!(
+            camera = name,
+            slot = taken.id,
+            sizes = sizes.len(),
+            "UVC camera plugged"
+        );
+        let serial = format!("QDW{id:04}");
+        let shown = name.clone();
+        let (units_tx, units) = super::uvc::units();
+        let (changes_tx, changes) = mpsc::unbounded_channel();
+        let (calls_tx, mut calls) = mpsc::unbounded_channel();
+        let calls_to: CallsTo = Arc::new(Mutex::new(Some((id, self.camera_calls.clone()))));
+        let forward_to = calls_to.clone();
+        let device_sizes = sizes.clone();
+        let kept_sizes = sizes;
+        let kept_controls = controls.clone();
+        let task = tokio::spawn(async move {
+            let forward = async {
+                while let Some(call) = calls.recv().await {
+                    if let Some((id, to)) = &*forward_to.lock().unwrap() {
+                        let _ = to.send((*id, call));
+                    }
+                }
+            };
+            tokio::join!(
+                super::uvc::run(
+                    stream,
+                    shown,
+                    serial,
+                    device_sizes,
+                    controls,
+                    units,
+                    changes,
+                    calls_tx
+                ),
+                forward
+            );
+            drop(taken);
+        });
+        self.cameras.insert(
+            id,
+            UvcCamera {
+                task: task.abort_handle(),
+                units: units_tx,
+                changes: changes_tx,
+                calls_to,
+                name,
+                sizes: kept_sizes,
+                controls: kept_controls,
+                mid: None,
+            },
+        );
+        Ok(())
+    }
+
+    /// The client's camera `id` leaves the guest.
+    pub fn camera_removed(&mut self, id: u32) {
+        if let Some(camera) = self.cameras.remove(&id) {
+            camera.task.abort();
+        }
+    }
+
+    /// The guest opened camera `id`: the track the client is to stream it on, its own if it
+    /// streams already, else the first of `mids` no other camera uses; none if all are used.
+    pub fn camera_start(&mut self, id: u32, mids: Vec<String>) -> Option<String> {
+        if let Some(mid) = self.cameras.get(&id)?.mid.clone() {
+            return Some(mid);
+        }
+        let used: HashSet<String> = self
+            .cameras
+            .values()
+            .filter_map(|c| c.mid.clone())
+            .collect();
+        let mid = mids.into_iter().find(|mid| !used.contains(mid))?;
+        self.cameras.get_mut(&id)?.mid = Some(mid.clone());
+        Some(mid)
+    }
+
+    /// The guest closed camera `id`: its track is free.
+    pub fn camera_stopped(&mut self, id: u32) {
+        if let Some(camera) = self.cameras.get_mut(&id) {
+            camera.mid = None;
+        }
+    }
+
+    /// The client says the mode and value of one of camera `id`'s controls.
+    pub fn camera_control(&self, id: u32, value: super::uvc::ControlSet) {
+        if let Some(camera) = self.cameras.get(&id) {
+            let _ = camera.changes.send(super::uvc::Change::Control(value));
+        }
+    }
+
+    /// The track camera `id` streams on.
+    pub fn camera_mid(&self, id: u32) -> Option<String> {
+        self.cameras.get(&id).and_then(|c| c.mid.clone())
+    }
+
+    /// An access unit came on the camera track of `mid`: to the UVC device it feeds,
+    /// if one does. Dropped if the device is behind: it asks for a keyframe.
+    pub fn camera_unit(&self, mid: &str, unit: &[u8]) {
+        if let Some(camera) = self
+            .cameras
+            .values()
+            .find(|c| c.mid.as_deref() == Some(mid))
+        {
+            camera.units.send(unit);
+        }
+    }
+
     /// The session ends: every device leaves the guest.
     pub fn release(&mut self) {
+        for (_, camera) in self.cameras.drain() {
+            self.usb.park(&self.account, camera);
+        }
         let devices: Vec<u32> = self.devices.keys().copied().collect();
         for device in devices {
             self.detach(device);
@@ -473,6 +792,50 @@ async fn relay<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A camera of the guest, running `task`, for the tests.
+    fn uvc_camera(task: tokio::task::JoinHandle<()>) -> UvcCamera {
+        UvcCamera {
+            task: task.abort_handle(),
+            units: super::super::uvc::units().0,
+            changes: mpsc::unbounded_channel().0,
+            calls_to: Arc::new(Mutex::new(None)),
+            name: "Camera".into(),
+            sizes: Vec::new(),
+            controls: Vec::new(),
+            mid: None,
+        }
+    }
+
+    /// A camera announced again while it runs is refused; one whose task ended is replaced.
+    #[tokio::test]
+    async fn an_ended_camera_can_be_announced_again() {
+        let mut cameras = HashMap::new();
+        cameras.insert(1, uvc_camera(tokio::spawn(std::future::pending())));
+        assert!(announced(&mut cameras, 1));
+        assert!(!announced(&mut cameras, 2));
+        let ended = tokio::spawn(async {});
+        tokio::task::yield_now().await;
+        while !ended.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        cameras.insert(1, uvc_camera(ended));
+        assert!(!announced(&mut cameras, 1));
+        assert!(cameras.is_empty());
+    }
+
+    /// An expiry removes the camera it was started for, not one parked after it under the
+    /// same key.
+    #[test]
+    fn an_expiry_removes_only_its_own() {
+        let key = ("user".to_string(), "Camera".to_string());
+        let mut parked = HashMap::from([(key.clone(), 2u64)]);
+        assert_eq!(expire(&mut parked, &key, 1, |&g| g), None);
+        assert_eq!(parked.get(&key), Some(&2));
+        assert_eq!(expire(&mut parked, &key, 2, |&g| g), Some(2));
+        assert!(parked.is_empty());
+        assert_eq!(expire(&mut parked, &key, 2, |&g| g), None);
+    }
 
     #[test]
     fn a_device_as_described() {

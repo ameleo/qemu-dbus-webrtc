@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! The connection to the guest agent, which the clipboard, the printers and the cameras go
-//! through.
+//! The connection to the guest agent, which the clipboard and the printers go through.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -9,7 +8,6 @@ use std::time::Duration;
 use qdw_qemu::agent;
 use tracing::{info, warn};
 
-use crate::guest::cameras::Cameras;
 use crate::guest::clipboard::Clipboard;
 use crate::guest::consent::Consents;
 use crate::guest::printers::Printers;
@@ -28,21 +26,18 @@ pub struct Users {
     pub mouse: AgentMouse,
     pub clipboard: Arc<Clipboard>,
     pub printers: Arc<Printers>,
-    pub cameras: Arc<Cameras>,
     pub consents: Arc<Consents>,
 }
 
 /// Keep a connection to the guest agent: when the agent or the guest restarts, connect again
-/// once the guest opens the agent's port, and bring the printers and cameras back. Runs until
-/// the VM is detached; without an agent device on the VM, there is no clipboard, no printers
-/// and no cameras.
+/// once the guest opens the agent's port, and bring the printers back. Runs until the VM is
+/// detached; without an agent device on the VM, there is no clipboard and no printers.
 pub async fn run(vm: zbus::Connection, users: Users, uuid: String) {
     let Users {
         link,
         mouse,
         clipboard,
         printers,
-        cameras,
         consents,
     } = &users;
     loop {
@@ -62,9 +57,6 @@ pub async fn run(vm: zbus::Connection, users: Users, uuid: String) {
                 if let Err(e) = printers.attach(&connection).await {
                     warn!(error = %format!("{e:#}"), "guest agent printers");
                 }
-                if let Err(e) = cameras.attach(&connection).await {
-                    warn!(error = %format!("{e:#}"), "guest agent cameras");
-                }
                 if let Err(e) = consents.attach(&connection).await {
                     info!(error = %format!("{e:#}"), "guest agent consent");
                 }
@@ -83,7 +75,7 @@ pub async fn run(vm: zbus::Connection, users: Users, uuid: String) {
             }
             Err(e) if e.is::<agent::NoDevice>() => {
                 consents.absent();
-                info!("no guest agent device on this VM: no clipboard, no printers, no cameras");
+                info!("no guest agent device on this VM: no clipboard, no printers");
                 return;
             }
             Err(e) => {
@@ -95,8 +87,8 @@ pub async fn run(vm: zbus::Connection, users: Users, uuid: String) {
 }
 
 /// Tell the guest agent, if there is one, that the user left (`Agent1.Reset`): it lets go of
-/// what the user's client brought (clipboard, printers, cameras) and decides whether
-/// and how to lock the guest's session.
+/// what the user's client brought (clipboard, printers) and decides whether and how to lock
+/// the guest's session.
 pub async fn user_left(agent: &tokio::sync::watch::Receiver<Option<zbus::Connection>>) {
     let Some(connection) = agent.borrow().clone() else {
         info!("no guest agent: the guest is not told its user left");
@@ -120,7 +112,6 @@ impl Drop for Attached {
         users.link.send_replace(None);
         users.clipboard.detach();
         users.printers.detach();
-        users.cameras.detach();
         users.mouse.detach();
     }
 }

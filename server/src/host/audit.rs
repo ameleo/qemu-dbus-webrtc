@@ -165,6 +165,11 @@ pub struct Client {
 }
 
 impl Client {
+    /// The account (empty without accounts).
+    pub fn account(&self) -> &str {
+        &self.account
+    }
+
     /// The account `account` (empty without accounts), from `addr` when the server sees it,
     /// asking for the VM `vm`, a UUID or a name.
     pub fn new(account: &str, vm: &str, addr: Option<IpAddr>) -> Self {

@@ -1064,7 +1064,6 @@ impl State {
         frame.extend_from_slice(&data.data);
         let _ = self.signals.send(Signal::CameraFrame {
             mid: mid.to_string(),
-            timestamp_us: data.time.rebase(Frequency::MICROS).numer(),
             data: frame,
         });
     }

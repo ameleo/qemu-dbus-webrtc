@@ -17,7 +17,6 @@ use qdw_screen::record;
 
 use crate::config::VmConfig;
 use crate::guest::agent;
-use crate::guest::cameras;
 use crate::guest::clipboard;
 use crate::guest::printers;
 use crate::session::audio;
@@ -302,7 +301,6 @@ async fn start_in(
     // The clipboard, through the guest agent, if the VM has one.
     let clipboard = clipboard::Clipboard::new();
     let printers = printers::Printers::new();
-    let cameras = cameras::Cameras::new();
     let usb = crate::guest::usb::Usb::new(vm_connection.clone());
     let consents = crate::guest::consent::Consents::new();
     // The guest's screens at the size and place of the user's monitors.
@@ -318,7 +316,6 @@ async fn start_in(
                 mouse: agent_mouse.clone(),
                 clipboard: clipboard.clone(),
                 printers: printers.clone(),
-                cameras: cameras.clone(),
                 consents: consents.clone(),
             },
             vm_uuid.clone(),
@@ -353,7 +350,6 @@ async fn start_in(
         encode_latency,
         clipboard: clipboard.clone(),
         printers: printers.clone(),
-        cameras: cameras.clone(),
         usb,
         layout: layout.clone(),
         user: Default::default(),

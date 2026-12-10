@@ -87,12 +87,17 @@ whose character device is on the D-Bus display, named `org.qemu.usbredir`:
 A slot nobody uses is not on the guest's USB bus. Slots may also be added to a running VM
 (`virsh attach-device --live`): the server looks them up each time a device comes.
 
+The client's cameras take these slots too, one per camera, as USB webcams (UVC) that the server
+emulates: give the VM a slot for each camera a user may bring, besides their USB devices.
+
 To restrict what the guest may take, add a `<redirfilter>`: QEMU checks each device against it,
-from the device's own descriptors. For example, YubiKeys only:
+from the device's own descriptors. For example, YubiKeys and the client's cameras only (the
+filter checks each interface of a composite device, and a camera's are video, class `0x0e`):
 
 ```xml
 <redirfilter>
   <usbdev vendor='0x1050' allow='yes'/>
+  <usbdev class='0x0e' allow='yes'/>
   <usbdev allow='no'/>
 </redirfilter>
 ```

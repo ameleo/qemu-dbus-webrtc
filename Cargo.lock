@@ -310,13 +310,13 @@ dependencies = [
  "cexpr",
  "clang-sys",
  "log",
- "prettyplease 0.2.37",
+ "prettyplease 0.3.0",
  "proc-macro2",
  "quote",
  "regex",
  "rustc-hash",
  "shlex",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -892,7 +892,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2194,8 +2194,8 @@ dependencies = [
 
 [[package]]
 name = "qdw-agent-protocol"
-version = "0.4.1"
-source = "git+https://github.com/ameleo/qdw-agent-protocol?tag=v0.4.1#864add18a53fba8eaf9075080dd29b75fa7ceb45"
+version = "0.5.0"
+source = "git+https://github.com/ameleo/qdw-agent-protocol?tag=v0.5.0#77ce704e302c9290b46145922c9d1f9443f07f58"
 dependencies = [
  "zbus",
 ]
@@ -2252,13 +2252,13 @@ dependencies = [
 
 [[package]]
 name = "qdw-video"
-version = "0.2.0"
-source = "git+https://github.com/ameleo/qdw-video?tag=v0.2.0#df182bdcf2a3a72a4556ce74b9edc4513483c031"
+version = "0.3.0"
+source = "git+https://github.com/ameleo/qdw-video?tag=v0.3.0#0da3227fb5bc509d09027967df3db2f7b20159df"
 
 [[package]]
 name = "qdw-video-software"
-version = "0.2.0"
-source = "git+https://github.com/ameleo/qdw-video?tag=v0.2.0#df182bdcf2a3a72a4556ce74b9edc4513483c031"
+version = "0.3.0"
+source = "git+https://github.com/ameleo/qdw-video?tag=v0.3.0#0da3227fb5bc509d09027967df3db2f7b20159df"
 dependencies = [
  "bindgen",
  "pkg-config",
@@ -2267,8 +2267,8 @@ dependencies = [
 
 [[package]]
 name = "qdw-video-vaapi"
-version = "0.2.0"
-source = "git+https://github.com/ameleo/qdw-video?tag=v0.2.0#df182bdcf2a3a72a4556ce74b9edc4513483c031"
+version = "0.3.0"
+source = "git+https://github.com/ameleo/qdw-video?tag=v0.3.0#0da3227fb5bc509d09027967df3db2f7b20159df"
 dependencies = [
  "bindgen",
  "pkg-config",
@@ -2297,6 +2297,7 @@ dependencies = [
  "qdw-protocol",
  "qdw-qemu",
  "qdw-screen",
+ "qdw-video-vaapi",
  "qdw-web",
  "rcgen",
  "reqwest",
@@ -2608,7 +2609,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3086,10 +3087,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

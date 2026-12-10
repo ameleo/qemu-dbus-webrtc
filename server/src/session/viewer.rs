@@ -7,19 +7,21 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{Instrument, debug, info, warn};
 
 use qdw_protocol::Message;
+use qdw_protocol::v1::camera_message::Message as CameraIn;
 use qdw_protocol::v1::{
-    BandwidthEstimate, Control, ControlMessage, ControlRequest, EncodeLatency, Ended, Input,
-    Microphone, MonitorLayout, PointerMode, Power, PowerAction, PowerDone, SessionDescription,
-    VideoPause, Waiting, client_message, control_message, ended, server_message,
+    BandwidthEstimate, CameraAdded, CameraControlValue, CameraMessage, CameraStart, CameraStop,
+    Control, ControlMessage, ControlRequest, EncodeLatency, Ended, Input, Microphone,
+    MonitorLayout, PointerMode, Power, PowerAction, PowerDone, SessionDescription, VideoPause,
+    Waiting, client_message, control_message, ended, server_message,
 };
 
 use super::shared::{Request, Shared};
 use super::signalling::{Rights, Socket, close, receive, refuse, report_path, send};
-use crate::guest::cameras::{CamerasFollow, ViewerCameras};
 use crate::guest::clipboard::{ViewerClipboard, ViewerFollow};
 use crate::guest::consent::{Granted, Kind, Refused};
 use crate::guest::printers::{PrintersFollow, ViewerPrinters};
 use crate::guest::usb::{UsbFollow, ViewerUsb};
+use crate::guest::uvc;
 use crate::session::input::ViewerInput;
 use crate::session::layout::Size;
 use crate::session::pointer::{self, Pointer};
@@ -172,6 +174,7 @@ pub(crate) async fn viewer(
     let _video = crate::metrics::session_video(&shared.uuid, shadow);
     // In the audit trail once the session started (for a shadow client, once the guest's user
     // agreed), and out when this is dropped, however it ends.
+    let account = audited.account().to_owned();
     let session_audit = audited.session(shadow);
     // The user's USB devices, as many at once as the VM has slots: the VM's definition decides
     // (its usb-redir slots, and their filter), and the guest's own policies. Not a shadow
@@ -182,10 +185,11 @@ pub(crate) async fn viewer(
     } else {
         0
     };
-    let (usb, usb_follow) = shared.usb.viewer(usb_allowed, session_audit.devices());
+    let (usb, usb_follow) = shared
+        .usb
+        .viewer(usb_allowed, account, session_audit.devices());
     let (clipboard, clip) = shared.clipboard.viewer();
     let (printers, printers_follow) = shared.printers.viewer();
-    let (cameras, cameras_follow) = shared.cameras.viewer();
     let mut state = ViewerState {
         input: ViewerInput::new(
             shared.input.clone(),
@@ -194,7 +198,6 @@ pub(crate) async fn viewer(
         ),
         clipboard,
         printers,
-        cameras,
         usb,
     };
     let (user_id, taken_over) = user.unzip();
@@ -214,7 +217,6 @@ pub(crate) async fn viewer(
                 encode_latency: shared.encode_latency.clone(),
                 clip,
                 printers: printers_follow,
-                cameras: cameras_follow,
                 usb: usb_follow,
                 usb_slots,
                 taken_over,
@@ -285,7 +287,6 @@ pub(crate) async fn viewer(
                 debug!(error = %format!("{e:#}"), "clipboard not released");
             }
             state.printers.release().await;
-            state.cameras.release().await;
         };
         if tokio::time::timeout(RELEASE_TIME, release).await.is_err() {
             debug!("the guest did not answer: the session's keys and devices not all released");
@@ -402,7 +403,7 @@ const STOP_SEEN_TIME: std::time::Duration = std::time::Duration::from_secs(2);
 const LEAVE_TIME: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// How long the guest has to release what a session that ends held: keys, the clipboard,
-/// printers, cameras.
+/// printers.
 const RELEASE_TIME: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The client hears of the bandwidth estimate at most this often.
@@ -428,7 +429,6 @@ struct ViewerState {
     input: ViewerInput,
     clipboard: ViewerClipboard,
     printers: ViewerPrinters,
-    cameras: ViewerCameras,
     usb: ViewerUsb,
 }
 
@@ -439,7 +439,6 @@ struct Follow {
     encode_latency: watch::Receiver<Vec<Option<(std::time::Duration, std::time::Duration)>>>,
     clip: ViewerFollow,
     printers: PrintersFollow,
-    cameras: CamerasFollow,
     usb: UsbFollow,
     /// How many USB devices the client may attach at once, as its offer says.
     usb_slots: u32,
@@ -453,6 +452,14 @@ struct Follow {
     watching: Option<Granted>,
     /// Who the client's user is, for the guest's user when they are asked.
     who: String,
+}
+
+/// A message of the camera channel, for the client.
+fn camera_message(message: CameraIn) -> Vec<u8> {
+    CameraMessage {
+        message: Some(message),
+    }
+    .encode_to_vec()
 }
 
 fn send_all(session: &Session, channel: Channel, messages: Vec<Vec<u8>>) {
@@ -496,7 +503,6 @@ async fn run(
         input,
         clipboard,
         printers,
-        cameras,
         usb,
     } = state;
     // Pointer updates wait for the pointer channel to open.
@@ -604,14 +610,31 @@ async fn run(
                 Some(Signal::Message(Channel::Input, _))
                     if !user && !controlling.as_ref().is_some_and(|control| !control.is_over()) => {}
                 Some(Signal::Message(Channel::Clipboard | Channel::Printer | Channel::Camera | Channel::Usb, _)) if !user => {}
+                // The client's cameras, shown in the guest as UVC devices in usb-redir slots.
                 Some(Signal::Message(Channel::Camera, bytes)) => {
-                    if let Err(e) = cameras.message(&bytes).await {
-                        warn!(error = %format!("{e:#}"), "camera");
+                    match CameraMessage::decode(&bytes[..]).map(|m| m.message) {
+                        Ok(Some(CameraIn::Announce(a))) => {
+                            let sizes = uvc::frame_sizes(a.formats.iter().enumerate().map(|(i, f)| {
+                                uvc::FrameSize::new(i as u32, f.width, f.height, f.fps_numerator, f.fps_denominator)
+                            }));
+                            let controls = uvc::controls(&a.controls);
+                            let error = usb.camera(a.id, a.name, sizes, controls).await.err().unwrap_or_default();
+                            session.send(Channel::Camera, camera_message(CameraIn::Added(CameraAdded { id: a.id, error })));
+                        }
+                        Ok(Some(CameraIn::Remove(r))) => usb.camera_removed(r.id),
+                        Ok(Some(CameraIn::ControlValue(v))) => {
+                            if let Some(value) = uvc::control_value(&v) {
+                                usb.camera_control(v.id, value);
+                            }
+                        }
+                        // Server to client only, or empty.
+                        Ok(_) => {}
+                        Err(e) => warn!(error = %e, "undecodable camera message"),
                     }
                 }
-                Some(Signal::CameraFrame { mid, timestamp_us, data }) => {
+                Some(Signal::CameraFrame { mid, data }) => {
                     if user {
-                        cameras.frame(&mid, timestamp_us, data, session);
+                        usb.camera_unit(&mid, &data);
                     }
                 }
                 Some(Signal::Message(Channel::Input, bytes)) => match Input::decode(bytes.as_slice()) {
@@ -742,8 +765,38 @@ async fn run(
             Some(message) = follow.clip.outgoing.recv() => session.send(Channel::Clipboard, message),
             Some(call) = follow.printers.calls.recv() => send_all(session, Channel::Printer, printers.call(call)),
             Some(message) = follow.printers.outgoing.recv() => session.send(Channel::Printer, message),
-            Some(call) = follow.cameras.calls.recv() => send_all(session, Channel::Camera, cameras.call(call, session)),
-            Some(message) = follow.cameras.outgoing.recv() => session.send(Channel::Camera, message),
+            // What the guest asks of the client's cameras.
+            Some((id, call)) = follow.usb.camera_calls.recv() => match call {
+                uvc::Call::Start(format) => {
+                    // Its track if it streams already (another format), a free one otherwise.
+                    match usb.camera_start(id, session.camera_mids()) {
+                        Some(mid) => {
+                            info!(id, format, mid, "client camera asked to stream");
+                            session.send(Channel::Camera, camera_message(CameraIn::Start(CameraStart { id, format, mid })));
+                        }
+                        None => warn!(id, "no free camera track"),
+                    }
+                }
+                uvc::Call::Stop => {
+                    usb.camera_stopped(id);
+                    session.send(Channel::Camera, camera_message(CameraIn::Stop(CameraStop { id })));
+                }
+                uvc::Call::Keyframe => {
+                    if let Some(mid) = usb.camera_mid(id) {
+                        session.camera_keyframe(&mid);
+                    }
+                }
+                uvc::Call::Control(set) => {
+                    let value = CameraControlValue {
+                        id,
+                        set: set.set.into(),
+                        property: set.property.into(),
+                        mode: set.mode.into(),
+                        value: set.value,
+                    };
+                    session.send(Channel::Camera, camera_message(CameraIn::SetControl(value)));
+                }
+            },
             Some(event) = follow.usb.events.recv() => {
                 for (message, held) in usb.event(event) {
                     match held {

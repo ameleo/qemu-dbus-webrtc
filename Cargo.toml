@@ -16,16 +16,16 @@ qdw-protocol = { path = "crates/protocol" }
 qdw-qemu = { path = "crates/qemu" }
 qdw-screen = { path = "crates/screen" }
 # Video encoding, in a repository of its own.
-qdw-video = { git = "https://github.com/ameleo/qdw-video", tag = "v0.2.0" }
-qdw-video-software = { git = "https://github.com/ameleo/qdw-video", tag = "v0.2.0" }
-qdw-video-vaapi = { git = "https://github.com/ameleo/qdw-video", tag = "v0.2.0" }
+qdw-video = { git = "https://github.com/ameleo/qdw-video", tag = "v0.3.0" }
+qdw-video-software = { git = "https://github.com/ameleo/qdw-video", tag = "v0.3.0" }
+qdw-video-vaapi = { git = "https://github.com/ameleo/qdw-video", tag = "v0.3.0" }
 qdw-web = { path = "crates/web" }
 argon2 = { version = "0.5", features = ["std"] }
 # The OpenMetrics text format of /metrics (the Prometheus project's own client).
 prometheus-client = "0.26"
 anyhow = "1"
 # The D-Bus contract of the guest agent, shared with it.
-qdw-agent-protocol = { git = "https://github.com/ameleo/qdw-agent-protocol", tag = "v0.4.1" }
+qdw-agent-protocol = { git = "https://github.com/ameleo/qdw-agent-protocol", tag = "v0.5.0" }
 axum = { version = "0.8", features = ["ws"] }
 # TLS on the process's provider (aws-lc-rs, see rustls).
 axum-server = { version = "0.9", default-features = false, features = ["tls-rustls-no-provider"] }

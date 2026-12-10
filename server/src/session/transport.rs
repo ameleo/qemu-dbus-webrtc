@@ -28,11 +28,7 @@ pub enum Signal {
     /// A message came on a data channel.
     Message(Channel, Vec<u8>),
     /// An H.264 access unit (Annex B) from a client camera, on the track of `mid`.
-    CameraFrame {
-        mid: String,
-        timestamp_us: u64,
-        data: Vec<u8>,
-    },
+    CameraFrame { mid: String, data: Vec<u8> },
     /// A new estimate of the bandwidth to the client, in kbit/s.
     Estimate(u32),
     /// The candidate pair the media go on, when it is chosen and whenever it changes.

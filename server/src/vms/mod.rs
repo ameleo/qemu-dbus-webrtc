@@ -335,8 +335,8 @@ pub fn normalize(uuid: &str) -> Option<String> {
 }
 
 /// Detach from the VMs without clients since their time (`DETACH_AFTER`, or
-/// `DETACH_AFTER_LEAVING` after a clean close), and from the VMs gone, until the
-/// server ends.
+/// `DETACH_AFTER_LEAVING` after a clean close) once no camera waits for its client in them,
+/// and from the VMs gone, until the server ends.
 async fn reap(vms: std::sync::Weak<Vms>, woken: Arc<tokio::sync::Notify>) {
     let mut interval = tokio::time::interval(REAP_INTERVAL);
     loop {
@@ -358,7 +358,9 @@ async fn reap(vms: std::sync::Weak<Vms>, woken: Arc<tokio::sync::Notify>) {
             if entry.vm.ended() {
                 warn!(uuid, name = %entry.vm.name, "VM gone");
                 false
-            } else if idle {
+            } else if idle && !entry.vm.shared.usb.keeps_cameras() {
+                // Not while a camera waits for its client in the guest: the client coming
+                // back takes it from this attachment.
                 info!(uuid, name = %entry.vm.name, "no client for a while: detached");
                 false
             } else {
