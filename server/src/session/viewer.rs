@@ -180,20 +180,8 @@ pub(crate) async fn viewer(
     // (its usb-redir slots, and their filter), and the guest's own policies. Not a shadow
     // client's.
     let usb_allowed = !shadow;
-    // A tablet for the pointer on every screen, without the guest agent: the user's, in one of
-    // the slots.
-    let tablet_hold = if usb_allowed {
-        shared.usb.tablet().await
-    } else {
-        None
-    };
-    let tablet = tablet_hold.as_ref().map(|hold| hold.tablet());
     let usb_slots = if usb_allowed {
-        shared
-            .usb
-            .slots()
-            .await
-            .saturating_sub(u32::from(tablet.is_some()))
+        shared.usb.slots().await
     } else {
         0
     };
@@ -207,7 +195,6 @@ pub(crate) async fn viewer(
             shared.input.clone(),
             shared.agent_mouse.clone(),
             shared.screens.iter().map(|s| s.head).collect(),
-            tablet,
             shared.pointer.clone(),
             shared.layout.shown_sizes(),
             shared.placement.clone(),

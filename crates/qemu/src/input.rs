@@ -28,6 +28,11 @@ pub trait Mouse {
     /// Absolute pointing only (a tablet): QEMU refuses it otherwise.
     #[zbus(no_reply)]
     fn set_abs_position(&self, x: u32, y: u32) -> zbus::Result<()>;
+    /// Like `set_abs_position`, but `(x, y)` in a `width` by `height` area that spans the
+    /// pointing device's whole range, not limited to the console: the guest lays it over its
+    /// monitors. Not in QEMU's own releases yet: see [`Input::places_anywhere`].
+    #[zbus(no_reply)]
+    fn set_abs_position_in(&self, x: u32, y: u32, width: u32, height: u32) -> zbus::Result<()>;
     /// Relative pointing only (a mouse that moves by steps): QEMU refuses it otherwise.
     #[zbus(no_reply)]
     fn rel_motion(&self, dx: i32, dy: i32) -> zbus::Result<()>;
@@ -63,6 +68,8 @@ pub enum Button {
 pub struct Input {
     pub keyboard: KeyboardProxy<'static>,
     pub mouse: MouseProxy<'static>,
+    /// QEMU takes [`MouseProxy::set_abs_position_in`].
+    pub places_anywhere: bool,
 }
 
 impl Input {
@@ -75,7 +82,8 @@ impl Input {
                 .cache_properties(zbus::proxy::CacheProperties::No)
                 .build()
                 .await?,
-            mouse: MouseProxy::builder(vm).path(path).build().await?,
+            mouse: MouseProxy::builder(vm).path(path.clone()).build().await?,
+            places_anywhere: has_set_abs_position_in(vm, &path).await,
         })
     }
 
@@ -109,8 +117,30 @@ impl Input {
         Ok(())
     }
 
+    /// To `(x, y)` in a `width` by `height` area over the device's whole range.
+    pub async fn move_in(&self, x: u32, y: u32, width: u32, height: u32) -> Result<()> {
+        self.mouse.set_abs_position_in(x, y, width, height).await?;
+        Ok(())
+    }
+
     pub async fn move_by(&self, dx: i32, dy: i32) -> Result<()> {
         self.mouse.rel_motion(dx, dy).await?;
         Ok(())
     }
+}
+
+/// Whether the console's mouse has `SetAbsPositionIn`, by its introspection data. False when it
+/// cannot be read: the pointer then stays on the first screen, as with QEMU's own releases.
+async fn has_set_abs_position_in(vm: &zbus::Connection, path: &str) -> bool {
+    let introspect = async {
+        let proxy = zbus::fdo::IntrospectableProxy::builder(vm)
+            .destination("org.qemu")
+            .path(path.to_owned())
+            .build()
+            .await?;
+        zbus::Result::Ok(proxy.introspect().await?)
+    };
+    introspect
+        .await
+        .is_ok_and(|xml| xml.contains("\"SetAbsPositionIn\""))
 }
