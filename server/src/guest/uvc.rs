@@ -22,6 +22,7 @@
 
 mod controls;
 
+use controls::error;
 pub use controls::{Control, Set as ControlSet};
 
 use std::collections::VecDeque;
@@ -597,6 +598,17 @@ fn interface_info() -> Vec<u8> {
     body
 }
 
+/// A VideoControl entity a class request addresses: the interface itself (0), or a terminal
+/// or unit of the descriptor (camera terminal 1, output terminal 2, encoding unit 3,
+/// processing unit 4); another stalls as an invalid unit.
+fn known_entity(entity: u8) -> Result<u8, u8> {
+    if entity <= controls::PROCESSING_UNIT {
+        Ok(entity)
+    } else {
+        Err(error::INVALID_UNIT)
+    }
+}
+
 fn device_connect() -> Vec<u8> {
     // High speed, the device descriptor's class.
     let mut body = vec![2, 0xEF, 0x02, 0x01];
@@ -687,6 +699,9 @@ struct Device {
     broken: bool,
     /// A keyframe to ask the client for: the guest committed a stream, which starts at one.
     keyframe_wanted: bool,
+    /// The request error code control (4.2.1.2): why the last class request stalled, 0 if
+    /// it did not.
+    request_error: u8,
     /// The frame being sent, and how much of it went into payloads.
     frame: Option<(Vec<u8>, usize)>,
     /// The payload being sent (header and data), and how much of it went: a payload is one
@@ -725,6 +740,7 @@ impl Device {
             units: VecDeque::new(),
             broken: true,
             keyframe_wanted: false,
+            request_error: 0,
             frame: None,
             payload: None,
             close_payload: false,
@@ -885,7 +901,7 @@ impl Device {
         let index = u16::from_le_bytes([body[6], body[7]]);
         let length = usize::from(u16::from_le_bytes([body[8], body[9]]));
         let data = &body[10..];
-        let answer: Option<Vec<u8>> = if request_type & 0x80 != 0 {
+        let answer: Result<Vec<u8>, u8> = if request_type & 0x80 != 0 {
             self.control_in(request_type, request, value, index)
                 .map(|mut d| {
                     d.truncate(length);
@@ -893,11 +909,15 @@ impl Device {
                 })
         } else {
             self.control_out(request_type, request, value, index, data)
-                .then(Vec::new)
+                .map(|()| Vec::new())
         };
+        // A class request sets the request error code control, success included.
+        if request_type & 0x60 == 0x20 {
+            self.request_error = *answer.as_ref().err().unwrap_or(&0);
+        }
         let mut header = body[..10].to_vec();
         match &answer {
-            Some(read) => {
+            Ok(read) => {
                 header[3] = status::SUCCESS;
                 let written = if request_type & 0x80 != 0 {
                     read.len()
@@ -906,16 +926,16 @@ impl Device {
                 };
                 header[8..10].copy_from_slice(&(written as u16).to_le_bytes());
             }
-            None => {
+            Err(code) => {
                 debug!(
                     request_type,
-                    request, value, index, "control transfer stalled"
+                    request, value, index, code, "control transfer stalled"
                 );
                 header[3] = status::STALL;
                 header[8..10].copy_from_slice(&0u16.to_le_bytes());
             }
         }
-        if let Some(read) = answer {
+        if let Ok(read) = answer {
             header.extend_from_slice(&read);
         }
         self.out(packet::CONTROL_PACKET, id, &header)
@@ -927,16 +947,16 @@ impl Device {
         request: u8,
         value: u16,
         index: u16,
-    ) -> Option<Vec<u8>> {
+    ) -> Result<Vec<u8>, u8> {
         let [selector, _] = value.to_be_bytes();
         let interface = index as u8;
         match (request_type, request) {
             // GET_STATUS of the device, an interface, an endpoint: nothing to report.
-            (0x80..=0x82, 0) => Some(vec![0, 0]),
+            (0x80..=0x82, 0) => Ok(vec![0, 0]),
             // GET_DESCRIPTOR.
             (0x80, 6) => {
                 let [kind, which] = value.to_be_bytes();
-                match kind {
+                let descriptor = match kind {
                     1 => Some(device_descriptor()),
                     2 => Some(configuration_descriptor(
                         &self.sizes,
@@ -952,7 +972,8 @@ impl Device {
                     },
                     6 => Some(qualifier_descriptor()),
                     _ => None,
-                }
+                };
+                descriptor.ok_or(error::INVALID_REQUEST)
             }
             // VideoStreaming: the probe and commit controls.
             (0xA1, _)
@@ -961,15 +982,15 @@ impl Device {
             {
                 match request {
                     request::GET_CUR if selector == request::VS_COMMIT => {
-                        Some(self.probe(self.committed.unwrap_or(self.probed)))
+                        Ok(self.probe(self.committed.unwrap_or(self.probed)))
                     }
-                    request::GET_CUR => Some(self.probe(self.probed)),
-                    request::GET_MIN | request::GET_DEF => Some(self.probe((self.probed.0, 0))),
-                    request::GET_MAX => Some(self.probe((self.probed.0, self.sizes.len() - 1))),
-                    request::GET_RES => Some(vec![0; PROBE_LENGTH]),
-                    request::GET_LEN => Some((PROBE_LENGTH as u16).to_le_bytes().to_vec()),
-                    request::GET_INFO => Some(vec![0x03]),
-                    _ => None,
+                    request::GET_CUR => Ok(self.probe(self.probed)),
+                    request::GET_MIN | request::GET_DEF => Ok(self.probe((self.probed.0, 0))),
+                    request::GET_MAX => Ok(self.probe((self.probed.0, self.sizes.len() - 1))),
+                    request::GET_RES => Ok(vec![0; PROBE_LENGTH]),
+                    request::GET_LEN => Ok((PROBE_LENGTH as u16).to_le_bytes().to_vec()),
+                    request::GET_INFO => Ok(vec![0x03]),
+                    _ => Err(error::INVALID_REQUEST),
                 }
             }
             // VideoControl: the request error code control, the only one there is.
@@ -979,17 +1000,21 @@ impl Device {
                     && selector == request::VC_REQUEST_ERROR_CODE =>
             {
                 match request {
-                    request::GET_CUR => Some(vec![0]),
-                    request::GET_INFO => Some(vec![0x01]),
-                    _ => None,
+                    // What the previous class request left; this one resets it on success.
+                    request::GET_CUR => Ok(vec![self.request_error]),
+                    request::GET_INFO => Ok(vec![0x01]),
+                    _ => Err(error::INVALID_REQUEST),
                 }
             }
             // The camera terminal's and processing unit's controls.
             (0xA1, _) if interface == 0 => {
                 let [entity, _] = index.to_be_bytes();
+                known_entity(entity)?;
                 self.controls.get(entity, selector, request)
             }
-            _ => None,
+            // A streaming control other than probe and commit.
+            (0xA1, _) if interface == 1 => Err(error::INVALID_CONTROL),
+            _ => Err(error::INVALID_REQUEST),
         }
     }
 
@@ -1000,7 +1025,7 @@ impl Device {
         value: u16,
         index: u16,
         data: &[u8],
-    ) -> bool {
+    ) -> Result<(), u8> {
         let [selector, _] = value.to_be_bytes();
         match (request_type, request) {
             // CLEAR_FEATURE and SET_FEATURE: a halt cleared on the video endpoint ends the
@@ -1009,17 +1034,16 @@ impl Device {
                 if request_type == 0x02 && request == 1 && index as u8 == VIDEO_ENDPOINT {
                     self.drop_frame();
                 }
-                true
+                Ok(())
             }
             (0x21, request::SET_CUR) if index as u8 == 0 => {
                 let [entity, _] = index.to_be_bytes();
-                match self.controls.set(entity, selector, data) {
-                    Some(sets) => {
-                        self.sets.extend(sets);
-                        true
-                    }
-                    None => false,
+                // The request error code control is read-only.
+                if known_entity(entity)? == 0 {
+                    return Err(error::INVALID_REQUEST);
                 }
+                self.sets.extend(self.controls.set(entity, selector, data)?);
+                Ok(())
             }
             (0x21, request::SET_CUR)
                 if index as u8 == 1
@@ -1057,9 +1081,10 @@ impl Device {
                     self.broken = true;
                     self.keyframe_wanted = true;
                 }
-                true
+                Ok(())
             }
-            _ => false,
+            (0x21, request::SET_CUR) if index as u8 == 1 => Err(error::INVALID_CONTROL),
+            _ => Err(error::INVALID_REQUEST),
         }
     }
 
@@ -1765,6 +1790,68 @@ mod tests {
         let reply = device.control(1, &body);
         // 12-byte header (32-bit ids), then the control header.
         (reply[12 + 3], reply[12 + 10..].to_vec())
+    }
+
+    /// The request error code control tells why the last class request stalled, and goes
+    /// back to 0 after one that did not (4.2.1.2).
+    #[test]
+    fn stalls_leave_their_error_code() {
+        let brightness = Control {
+            set: 2,
+            property: 2,
+            capabilities: controls::MANUAL,
+            min: -64,
+            max: 64,
+            step: 1,
+            default: 0,
+            mode: controls::MANUAL,
+            value: 0,
+        };
+        let mut device = Device::new("cam".into(), "1".into(), sizes(), vec![brightness], false);
+        let error_code = |device: &mut Device| {
+            let (status, read) = control(device, 0xA1, request::GET_CUR, 0x0200, 0x0000, &[], 1);
+            assert_eq!(status, status::SUCCESS);
+            read[0]
+        };
+        let (status, _) = control(
+            &mut device,
+            0x21,
+            request::SET_CUR,
+            0x0200,
+            0x0400,
+            &100i16.to_le_bytes(),
+            2,
+        );
+        assert_eq!(status, status::STALL);
+        assert_eq!(error_code(&mut device), error::OUT_OF_RANGE);
+        // Reading it succeeded: no error now.
+        assert_eq!(error_code(&mut device), 0);
+        assert_eq!(
+            control(&mut device, 0xA1, request::GET_CUR, 0x0200, 0x0900, &[], 2).0,
+            status::STALL
+        );
+        assert_eq!(error_code(&mut device), error::INVALID_UNIT);
+        assert_eq!(
+            control(&mut device, 0xA1, request::GET_CUR, 0x0300, 0x0400, &[], 2).0,
+            status::STALL
+        );
+        assert_eq!(error_code(&mut device), error::INVALID_CONTROL);
+        assert_eq!(
+            control(&mut device, 0x21, request::SET_CUR, 0x0200, 0x0000, &[0], 1).0,
+            status::STALL
+        );
+        assert_eq!(error_code(&mut device), error::INVALID_REQUEST);
+        let (status, _) = control(
+            &mut device,
+            0x21,
+            request::SET_CUR,
+            0x0200,
+            0x0400,
+            &(-5i16).to_le_bytes(),
+            2,
+        );
+        assert_eq!(status, status::SUCCESS);
+        assert_eq!(error_code(&mut device), 0);
     }
 
     /// The guest probes NV12 in a size, commits it, and reads a decoded frame in payloads, the

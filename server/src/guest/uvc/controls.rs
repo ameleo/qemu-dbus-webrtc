@@ -23,6 +23,19 @@ pub const AUTO: u8 = 2;
 const CAMERA_CONTROL: u8 = 1;
 const VIDEO_PROC_AMP: u8 = 2;
 
+/// Request error codes (4.2.1.2, table 4-7), for the request error code control after a
+/// stall.
+pub mod error {
+    pub const WRONG_STATE: u8 = 0x02;
+    pub const OUT_OF_RANGE: u8 = 0x04;
+    pub const INVALID_UNIT: u8 = 0x05;
+    pub const INVALID_CONTROL: u8 = 0x06;
+    pub const INVALID_REQUEST: u8 = 0x07;
+    pub const INVALID_VALUE: u8 = 0x08;
+    /// No code says a data stage too short for the control: the unknown one.
+    pub const UNKNOWN: u8 = 0xFF;
+}
+
 /// The UVC entities that carry controls: the camera terminal and the processing unit.
 pub const CAMERA_TERMINAL: u8 = 1;
 pub const PROCESSING_UNIT: u8 = 4;
@@ -318,9 +331,13 @@ impl Controls {
         })
     }
 
-    /// A GET request on an entity's control: its answer, or a stall.
-    pub fn get(&self, entity: u8, selector: u8, request: u8) -> Option<Vec<u8>> {
-        let uvc = self.find(entity, selector)?;
+    /// A GET request on an entity's control: its answer, or a stall with its error code.
+    pub fn get(&self, entity: u8, selector: u8, request: u8) -> Result<Vec<u8>, u8> {
+        let uvc = self.find(entity, selector).ok_or(error::INVALID_CONTROL)?;
+        self.answer(uvc, request).ok_or(error::INVALID_REQUEST)
+    }
+
+    fn answer(&self, uvc: Uvc, request: u8) -> Option<Vec<u8>> {
         let (bytes, _) = uvc.layout();
         if uvc == Uvc::PanTilt {
             let pan = self.client(Uvc::PanTilt.source());
@@ -409,47 +426,74 @@ impl Controls {
         self.has(mode)
     }
 
-    /// A SET_CUR on an entity's control: what to ask the client, or a stall.
-    pub fn set(&mut self, entity: u8, selector: u8, data: &[u8]) -> Option<Vec<Set>> {
-        let uvc = self.find(entity, selector)?;
+    /// Whether a value is one the control takes (4.2.2): within GET_MIN and GET_MAX, a whole
+    /// number of GET_RES from GET_MIN.
+    fn in_range(uvc: Uvc, client: &Control, value: i64) -> bool {
+        let (min, max) = (to_uvc(uvc, client.min), to_uvc(uvc, client.max));
+        (min..=max).contains(&value) && (value - min) % step_to_uvc(uvc, client.step) == 0
+    }
+
+    /// A SET_CUR on an entity's control: what to ask the client, or a stall with its error
+    /// code.
+    pub fn set(&mut self, entity: u8, selector: u8, data: &[u8]) -> Result<Vec<Set>, u8> {
+        let uvc = self.find(entity, selector).ok_or(error::INVALID_CONTROL)?;
         let (bytes, signed) = uvc.layout();
         let mut asked = Vec::new();
         if uvc == Uvc::PanTilt {
             for (source, at) in [(uvc.source(), 0), (TILT, 4)] {
-                let value = read(data.get(at..)?, 4, true)?;
-                if let Some(client) = self.client(source) {
-                    if client.capabilities & MANUAL == 0 {
-                        return None;
-                    }
-                    // The half that changed: Windows sets both at once.
-                    let wanted = to_client(uvc, value);
-                    if wanted != client.value || client.mode != MANUAL {
-                        asked.push((source, MANUAL, wanted));
+                let value = data
+                    .get(at..)
+                    .and_then(|data| read(data, 4, true))
+                    .ok_or(error::UNKNOWN)?;
+                match self.client(source) {
+                    // The half the client lacks is fixed at 0 (`value_get`).
+                    None if value != 0 => return Err(error::OUT_OF_RANGE),
+                    None => {}
+                    Some(client) => {
+                        if client.capabilities & MANUAL == 0 {
+                            return Err(error::INVALID_REQUEST);
+                        }
+                        if !Self::in_range(uvc, client, value) {
+                            return Err(error::OUT_OF_RANGE);
+                        }
+                        // The half that changed: Windows sets both at once.
+                        let wanted = to_client(uvc, value);
+                        if wanted != client.value || client.mode != MANUAL {
+                            asked.push((source, MANUAL, wanted));
+                        }
                     }
                 }
             }
         } else {
-            let client = *self.client(uvc.source())?;
-            let raw = read(data, bytes, signed)?;
+            let client = *self.client(uvc.source()).ok_or(error::INVALID_CONTROL)?;
+            let raw = read(data, bytes, signed).ok_or(error::UNKNOWN)?;
             if uvc.is_mode() {
                 let auto = if uvc == Uvc::AeMode {
                     // One mode bit; shutter and aperture priority are not offered.
                     match raw {
                         1 => false,
                         2 => true,
-                        _ => return None,
+                        _ => return Err(error::INVALID_VALUE),
                     }
                 } else {
                     raw != 0
                 };
                 let mode = if auto { AUTO } else { MANUAL };
                 if client.capabilities & mode == 0 {
-                    return None;
+                    return Err(error::INVALID_VALUE);
                 }
                 asked.push((uvc.source(), mode, client.value));
             } else {
                 if client.capabilities & MANUAL == 0 {
-                    return None;
+                    return Err(error::INVALID_REQUEST);
+                }
+                // A value under its auto mode (4.2.2.1.4 and the like): the guest leaves the
+                // mode first.
+                if client.mode & AUTO != 0 && self.has_mode_control(uvc) {
+                    return Err(error::WRONG_STATE);
+                }
+                if !Self::in_range(uvc, &client, raw) {
+                    return Err(error::OUT_OF_RANGE);
                 }
                 asked.push((uvc.source(), MANUAL, to_client(uvc, raw)));
             }
@@ -468,7 +512,7 @@ impl Controls {
                 value,
             });
         }
-        Some(sets)
+        Ok(sets)
     }
 
     /// The client says a control's mode and value now.
@@ -508,6 +552,54 @@ mod tests {
     }
 
     /// Controls are the same whatever their modes and values, not across another range.
+    /// GET_LEN, which no control here takes.
+    const GET_LEN: u8 = 0x85;
+
+    /// A value under its auto mode stalls in the wrong state, until the guest leaves the
+    /// mode (4.2.2.1.4).
+    #[test]
+    fn auto_mode_holds_the_value() {
+        let mut c = controls();
+        c.set(1, 0x02, &[2]).unwrap();
+        assert_eq!(
+            c.set(1, 0x04, &156u32.to_le_bytes()),
+            Err(error::WRONG_STATE)
+        );
+        c.set(1, 0x02, &[1]).unwrap();
+        let sets = c.set(1, 0x04, &625u32.to_le_bytes()).unwrap();
+        assert_eq!((sets[0].mode, sets[0].value), (MANUAL, -4));
+    }
+
+    /// A value outside GET_MIN and GET_MAX, or off GET_RES, stalls out of range; so does a
+    /// tilt the camera lacks, fixed at 0.
+    #[test]
+    fn values_stay_in_range() {
+        let mut c = controls();
+        assert_eq!(
+            c.set(4, 0x02, &65i16.to_le_bytes()),
+            Err(error::OUT_OF_RANGE)
+        );
+        // Hue in hundredths of a degree, by whole degrees.
+        assert_eq!(
+            c.set(4, 0x06, &150i16.to_le_bytes()),
+            Err(error::OUT_OF_RANGE)
+        );
+        assert!(c.set(4, 0x06, &(-200i16).to_le_bytes()).is_ok());
+        let pan_tilt = |pan: i32, tilt: i32| {
+            let mut data = pan.to_le_bytes().to_vec();
+            data.extend_from_slice(&tilt.to_le_bytes());
+            data
+        };
+        assert_eq!(c.set(1, 0x0D, &pan_tilt(36_000, 0)).unwrap()[0].value, 10);
+        assert_eq!(
+            c.set(1, 0x0D, &pan_tilt(39_600, 0)),
+            Err(error::OUT_OF_RANGE)
+        );
+        assert_eq!(c.set(1, 0x0D, &pan_tilt(0, 3600)), Err(error::OUT_OF_RANGE));
+        // Too short for the control.
+        assert_eq!(c.set(4, 0x02, &[1]), Err(error::UNKNOWN));
+    }
+
     #[test]
     fn controls_compare_by_shape() {
         let a = control(2, 2, -10, 10, 0);
@@ -532,18 +624,18 @@ mod tests {
     fn units_convert() {
         let c = controls();
         // 2^-6 s = 156 x 100 µs.
-        assert_eq!(c.get(1, 0x04, GET_CUR), Some(156u32.to_le_bytes().to_vec()));
+        assert_eq!(c.get(1, 0x04, GET_CUR), Ok(156u32.to_le_bytes().to_vec()));
         assert_eq!(to_client(Uvc::Exposure, 156), -6);
         // Pan 2° = 7200", tilt absent: 0.
         let mut pan_tilt = 7200i32.to_le_bytes().to_vec();
         pan_tilt.extend_from_slice(&0i32.to_le_bytes());
-        assert_eq!(c.get(1, 0x0D, GET_CUR), Some(pan_tilt));
+        assert_eq!(c.get(1, 0x0D, GET_CUR), Ok(pan_tilt));
         // One GET_INFO byte, though tilt is absent: get and set.
-        assert_eq!(c.get(1, 0x0D, GET_INFO), Some(vec![INFO_GET | INFO_SET]));
+        assert_eq!(c.get(1, 0x0D, GET_INFO), Ok(vec![INFO_GET | INFO_SET]));
         // Hue -180° = -18000.
         assert_eq!(
             c.get(4, 0x06, GET_MIN),
-            Some((-18000i16).to_le_bytes().to_vec())
+            Ok((-18000i16).to_le_bytes().to_vec())
         );
         assert_eq!(to_client(Uvc::Hue, -17_951), -180);
     }
@@ -561,25 +653,23 @@ mod tests {
                 value: -5
             }]
         );
-        assert_eq!(
-            c.get(4, 0x02, GET_CUR),
-            Some((-5i16).to_le_bytes().to_vec())
-        );
+        assert_eq!(c.get(4, 0x02, GET_CUR), Ok((-5i16).to_le_bytes().to_vec()));
         // Auto exposure: the value stays, the mode changes, the value is disabled.
         let sets = c.set(1, 0x02, &[2]).unwrap();
         assert_eq!((sets[0].mode, sets[0].value), (AUTO, -6));
         assert_eq!(
             c.get(1, 0x04, GET_INFO),
-            Some(vec![INFO_GET | INFO_SET | INFO_DISABLED])
+            Ok(vec![INFO_GET | INFO_SET | INFO_DISABLED])
         );
-        assert_eq!(c.get(1, 0x02, GET_CUR), Some(vec![2]));
+        assert_eq!(c.get(1, 0x02, GET_CUR), Ok(vec![2]));
         // Pan moves, tilt (absent) stays: only pan goes.
         let mut pan_tilt = (-7200i32).to_le_bytes().to_vec();
         pan_tilt.extend_from_slice(&0i32.to_le_bytes());
         let sets = c.set(1, 0x0D, &pan_tilt).unwrap();
         assert_eq!((sets.len(), sets[0].property, sets[0].value), (1, 3, -2));
         // Shutter priority is not offered; a control the client lacks stalls.
-        assert_eq!(c.set(1, 0x02, &[4]), None);
-        assert_eq!(c.get(4, 0x03, GET_CUR), None);
+        assert_eq!(c.set(1, 0x02, &[4]), Err(error::INVALID_VALUE));
+        assert_eq!(c.get(4, 0x03, GET_CUR), Err(error::INVALID_CONTROL));
+        assert_eq!(c.get(4, 0x02, GET_LEN), Err(error::INVALID_REQUEST));
     }
 }
