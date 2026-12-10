@@ -336,8 +336,7 @@ pub fn normalize(uuid: &str) -> Option<String> {
 
 /// Detach from the VMs without clients since their time (`DETACH_AFTER`, or
 /// `DETACH_AFTER_LEAVING` after a clean close) once no camera waits for its client in them,
-/// and from the VMs gone, until the
-/// server ends.
+/// and from the VMs gone, until the server ends.
 async fn reap(vms: std::sync::Weak<Vms>, woken: Arc<tokio::sync::Notify>) {
     let mut interval = tokio::time::interval(REAP_INTERVAL);
     loop {
