@@ -12,6 +12,7 @@ URL:            https://github.com/ameleo/qemu-dbus-webrtc
 Source0:        %{name}-%{version}.tar.gz
 # The account, also in the tarball: a source of its own, which %%pre takes in when built.
 Source1:        qemu-dbus-webrtc.sysusers
+Source2:        qemu-dbus-webrtc-libvirt.conf
 
 ExclusiveArch:  x86_64
 
@@ -52,6 +53,7 @@ cargo build --release --locked -p qemu-dbus-webrtc
 install -D -m 0755 target/release/qemu-dbus-webrtc %{buildroot}%{_bindir}/qemu-dbus-webrtc
 install -D -m 0644 packaging/qemu-dbus-webrtc.service %{buildroot}%{_unitdir}/qemu-dbus-webrtc.service
 install -D -m 0644 %{SOURCE1} %{buildroot}%{_sysusersdir}/qemu-dbus-webrtc.conf
+install -D -m 0644 %{SOURCE2} %{buildroot}%{_datadir}/dbus-1/system.d/qemu-dbus-webrtc-libvirt.conf
 install -D -m 0640 config.example.toml %{buildroot}%{_sysconfdir}/qemu-dbus-webrtc/config.toml
 install -d -m 0700 %{buildroot}%{_sysconfdir}/qemu-dbus-webrtc/tls
 
@@ -73,6 +75,7 @@ install -d -m 0700 %{buildroot}%{_sysconfdir}/qemu-dbus-webrtc/tls
 %{_bindir}/qemu-dbus-webrtc
 %{_unitdir}/qemu-dbus-webrtc.service
 %{_sysusersdir}/qemu-dbus-webrtc.conf
+%{_datadir}/dbus-1/system.d/qemu-dbus-webrtc-libvirt.conf
 %dir %attr(0755,root,root) %{_sysconfdir}/qemu-dbus-webrtc
 # Read by the service's account; the certificate's directory, by root alone (systemd hands its
 # files to the service).

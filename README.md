@@ -227,10 +227,12 @@ One server handles all the VMs of its host. It finds them through libvirt (domai
 
 ## Security
 
-**What the server can do on the host.** The service runs in the `qemu`, `libvirt` and `render`
-groups. Membership in `libvirt` is equivalent to root on the host: it can define a VM that mounts
-the host's `/`. Membership in `qemu` gives full control of every VM through its QMP socket.
-Anyone who takes over the server process therefore takes over the host.
+**What the server can do on the host.** The service runs in the `qemu` and `render` groups, not
+in `libvirt`, whose membership is equivalent to root on the host (it can define a VM that mounts
+the host's `/`). Through libvirt-dbus, a D-Bus policy (`qemu-dbus-webrtc-libvirt.conf`) lets it
+list the domains, read their definition and properties, start and reset them, and nothing else.
+Membership in `qemu` still gives full control of every VM through its QMP socket and display bus:
+anyone who takes over the server process takes over the host's VMs.
 
 **Why not expose it directly to the internet yet.** The code is young and has not been audited.
 Its HTTPS page and signaling answer before authentication. Put it behind a VPN, or a reverse

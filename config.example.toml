@@ -86,10 +86,16 @@ key = "/etc/qemu-dbus-webrtc/tls/key.pem"
 # # The host authenticates to the broker with its certificate (TLS client authentication), from
 # # the broker's ACME server: its key in the TPM, proven by device-attest-01. The first time,
 # # `qemu-dbus-webrtc enroll --config <this file> <enrollment kid>`, with the enrollment token
-# # the broker's administrator made; the host renews it by itself afterwards.
+# # the broker's administrator made; the host renews it by itself afterwards. With the packaged
+# # service, enroll as its account, so that it can read what enroll writes in state_dir:
+# # `runuser -u qemu-dbus-webrtc -- qemu-dbus-webrtc enroll ...`.
 # acme_directory = "https://broker.example.com:8443/acme/directory"
-# # The TPM, its TCTI; "none" for a host the broker enrolled without a TPM.
+# # The TPM, its TCTI; "none" for a host the broker enrolled without a TPM. The service's account
+# # needs to open the device: on Fedora and RHEL, /dev/tpmrm0 belongs to the group tss
+# # (`SupplementaryGroups=qemu render tss` in a drop-in of the unit).
 # tpm = "device:/dev/tpmrm0"
+# # Where enroll and the server keep the account and the host's key and certificate. With the
+# # packaged service, under /var/lib/qemu-dbus-webrtc, the only place it may write.
 # state_dir = "/var/lib/qemu-dbus-webrtc/broker"
 
 # Metrics in the OpenMetrics text format (Prometheus), at /metrics on this address, in plain
