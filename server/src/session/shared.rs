@@ -15,7 +15,6 @@ use std::sync::Arc;
 use crate::guest::clipboard::Clipboard;
 use crate::guest::printers::Printers;
 use crate::session::audio::Mic;
-use crate::session::input::AgentMouse;
 use crate::session::layout::Layout;
 use crate::session::pointer::Pointer;
 use crate::session::transport::{Bitrates, SoundViewers, VideoViewers};
@@ -51,8 +50,6 @@ pub struct Shared {
     pub requests: mpsc::UnboundedSender<Request>,
     /// The keyboard, and the QEMU tablet.
     pub input: qdw_qemu::input::Input,
-    /// The pointer through the guest agent, on every screen.
-    pub agent_mouse: AgentMouse,
     /// The guest pointer on each screen.
     pub pointer: watch::Receiver<Vec<Pointer>>,
     /// Whether the guest takes the pointer by relative moves (see `PointerMode`).

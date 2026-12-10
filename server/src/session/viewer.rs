@@ -193,7 +193,6 @@ pub(crate) async fn viewer(
     let mut state = ViewerState {
         input: ViewerInput::new(
             shared.input.clone(),
-            shared.agent_mouse.clone(),
             shared.screens.iter().map(|s| s.head).collect(),
             shared.pointer.clone(),
             shared.layout.shown_sizes(),

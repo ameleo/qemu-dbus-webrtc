@@ -305,7 +305,6 @@ async fn start_in(
     let consents = crate::guest::consent::Consents::new();
     // The guest's screens at the size and place of the user's monitors.
     let layout = layout::Layout::start(graphic.into_iter().map(|(_, _, c)| c).collect());
-    let agent_mouse = input::AgentMouse::default();
     // The connection to the guest agent, while there is one: what tells the guest its user left.
     let (agent_link, agent) = tokio::sync::watch::channel(None);
     let agent_task = Aborted(tokio::spawn(
@@ -313,7 +312,6 @@ async fn start_in(
             vm_connection.clone(),
             agent::Users {
                 link: agent_link,
-                mouse: agent_mouse.clone(),
                 clipboard: clipboard.clone(),
                 printers: printers.clone(),
                 consents: consents.clone(),
@@ -322,17 +320,15 @@ async fn start_in(
         )
         .instrument(span.clone()),
     ));
-    // How the guest takes the pointer: relative without its agent nor a tablet.
+    // How the guest takes the pointer: relative without a tablet.
     let input = qdw_qemu::input::Input::new(&vm_connection, first).await?;
-    // Without the agent, whether the pointer reaches every screen through QEMU's tablet, or
-    // the first one only.
+    // Whether the pointer reaches every screen through QEMU's tablet, or the first one only.
     info!(places_anywhere = input.places_anywhere, "pointer");
     let (mode_tx, pointer_mode) = tokio::sync::watch::channel(false);
     // Each screen's latency on the server over the last second, for the clients.
     let (latency_tx, encode_latency) = tokio::sync::watch::channel(vec![None; screens.len()]);
     let mode = Aborted(tokio::spawn(
-        input::follow_mode(input.mouse.clone(), agent_mouse.present(), mode_tx)
-            .instrument(span.clone()),
+        input::follow_mode(input.mouse.clone(), mode_tx).instrument(span.clone()),
     ));
     // Turns true when the display loop ends: the VM stopped, unless the server detached.
     let (stopped_tx, stopped_rx) = tokio::sync::watch::channel(false);
@@ -347,7 +343,6 @@ async fn start_in(
         mic: audio.mic.clone(),
         requests: requests_tx,
         input,
-        agent_mouse,
         pointer: pointer_rx,
         pointer_mode: pointer_mode.clone(),
         encode_latency,

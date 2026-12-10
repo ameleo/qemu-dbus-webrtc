@@ -17,7 +17,7 @@ use anyhow::{Context, Result};
 use futures_util::StreamExt;
 
 pub use qdw_agent_protocol::{
-    AgentProxy, ClipboardProxy, ConsentProxy, FileClipboardProxy, HOST_PATH, MouseProxy, PORT_NAME,
+    AgentProxy, ClipboardProxy, ConsentProxy, FileClipboardProxy, HOST_PATH, PORT_NAME,
     PrinterProxy, consent, file_contents, iface, mime, printer,
 };
 

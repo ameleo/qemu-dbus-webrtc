@@ -11,7 +11,6 @@ use tracing::{info, warn};
 use crate::guest::clipboard::Clipboard;
 use crate::guest::consent::Consents;
 use crate::guest::printers::Printers;
-use crate::session::input::AgentMouse;
 
 /// How long before trying the agent again, when it could not be reached.
 const RETRY: Duration = Duration::from_secs(3);
@@ -23,7 +22,6 @@ const RESET_TIME: Duration = Duration::from_secs(5);
 pub struct Users {
     /// The connection itself, for whoever calls the agent now and then (`user_left`).
     pub link: tokio::sync::watch::Sender<Option<zbus::Connection>>,
-    pub mouse: AgentMouse,
     pub clipboard: Arc<Clipboard>,
     pub printers: Arc<Printers>,
     pub consents: Arc<Consents>,
@@ -35,7 +33,6 @@ pub struct Users {
 pub async fn run(vm: zbus::Connection, users: Users, uuid: String) {
     let Users {
         link,
-        mouse,
         clipboard,
         printers,
         consents,
@@ -51,9 +48,6 @@ pub async fn run(vm: zbus::Connection, users: Users, uuid: String) {
                 // from the VM): what holds the connection lets it go, and QEMU takes the next.
                 link.send_replace(Some(connection.clone()));
                 let _attached = Attached(users.clone());
-                if let Err(e) = mouse.attach(&connection).await {
-                    warn!(error = %format!("{e:#}"), "guest agent pointer: the QEMU tablet instead");
-                }
                 if let Err(e) = printers.attach(&connection).await {
                     warn!(error = %format!("{e:#}"), "guest agent printers");
                 }
@@ -112,6 +106,5 @@ impl Drop for Attached {
         users.link.send_replace(None);
         users.clipboard.detach();
         users.printers.detach();
-        users.mouse.detach();
     }
 }

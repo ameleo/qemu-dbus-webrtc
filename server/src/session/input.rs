@@ -2,20 +2,18 @@
 
 //! A viewer's keyboard and pointer, applied to the guest.
 //!
-//! The pointer goes through the guest agent when there is one: it places it on each guest
-//! screen, where the QEMU tablet knows one surface only, and scrolls by fractions of a notch.
-//! Without the agent, the QEMU tablet: on every screen it reaches when QEMU takes a position over
-//! its whole range ([`crate::session::placement`]), otherwise on the first screen.
+//! The pointer goes through QEMU's tablet: on every screen it reaches when QEMU takes a position
+//! over its whole range ([`crate::session::placement`]), otherwise on the first screen. The
+//! wheel goes in whole notches, QEMU's own unit.
 //!
 //! What is pressed is tracked, so that a viewer that goes away leaves no key or button stuck.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use futures_util::StreamExt;
 use qdw_protocol::v1::{Button, Input, InputEvent, Key, LockKeys, input_event::Event};
-use qdw_qemu::agent::MouseProxy;
 use qdw_qemu::input::{self as qemu, CAPS_LOCK, NUM_LOCK, SCROLL_LOCK};
 use tokio::sync::watch;
 use tracing::{debug, info};
@@ -39,88 +37,30 @@ const PAUSE: u32 = 0xC6;
 /// The largest relative move taken from a message, in guest pixels each way: the widest screen.
 const MAX_MOTION: i32 = 8192;
 
-/// The guest agent's pointer, while the agent is connected, and whether it is.
-#[derive(Clone)]
-pub struct AgentMouse {
-    mouse: Arc<Mutex<Option<MouseProxy<'static>>>>,
-    present: watch::Sender<bool>,
-}
-
-impl Default for AgentMouse {
-    fn default() -> Self {
-        Self {
-            mouse: Arc::default(),
-            present: watch::Sender::new(false),
-        }
-    }
-}
-
-impl AgentMouse {
-    /// The agent is connected.
-    pub async fn attach(&self, connection: &zbus::Connection) -> zbus::Result<()> {
-        let mouse = MouseProxy::new(connection).await?;
-        *self.mouse.lock().unwrap() = Some(mouse);
-        self.present.send_replace(true);
-        Ok(())
-    }
-
-    /// The agent went away.
-    pub fn detach(&self) {
-        *self.mouse.lock().unwrap() = None;
-        self.present.send_replace(false);
-    }
-
-    fn get(&self) -> Option<MouseProxy<'static>> {
-        self.mouse.lock().unwrap().clone()
-    }
-
-    /// Whether the agent's pointer is there, and its changes.
-    pub fn present(&self) -> watch::Receiver<bool> {
-        self.present.subscribe()
-    }
-}
-
 /// Follow how the guest takes the pointer, into `relative`, until the VM's connection ends:
-/// relative when neither the guest agent nor QEMU's pointing device (a tablet) places it, only a
-/// mouse moving by steps.
-pub async fn follow_mode(
-    mouse: qemu::MouseProxy<'static>,
-    mut agent: watch::Receiver<bool>,
-    relative: watch::Sender<bool>,
-) {
+/// relative when QEMU's pointing device is not a tablet, only a mouse moving by steps.
+pub async fn follow_mode(mouse: qemu::MouseProxy<'static>, relative: watch::Sender<bool>) {
     let mut changes = mouse.receive_is_absolute_changed().await;
     loop {
         // Cached, and kept up to date by QEMU's signals: an absolute pointer when unknown.
-        let absolute = mouse.is_absolute().await.unwrap_or(true);
-        let now = !*agent.borrow_and_update() && !absolute;
+        let now = !mouse.is_absolute().await.unwrap_or(true);
         if relative.send_if_modified(|r| std::mem::replace(r, now) != now) {
             info!(relative = now, "pointer mode");
         }
-        tokio::select! {
-            Some(_) = changes.next() => {}
-            Ok(()) = agent.changed() => {}
-            else => return,
+        if changes.next().await.is_none() {
+            return;
         }
     }
-}
-
-/// Where a button goes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Path {
-    Agent,
-    Qemu,
 }
 
 /// The input of one viewer.
 pub struct ViewerInput {
     qemu: qemu::Input,
-    agent: AgentMouse,
     /// The guest's head of each screen, in screen order.
     heads: Vec<u32>,
     keys: HashSet<u32>,
-    /// The buttons down, each with where its press went: its release goes there too, whatever
-    /// places the pointer since (the agent connected or left).
-    buttons: HashMap<qemu::Button, Path>,
+    /// The buttons down.
+    buttons: HashSet<qemu::Button>,
     /// Wheel rotation not yet sent, less than a notch.
     wheel: (i32, i32),
     /// The last move was for a pixel out of the tablet's reach: the pointer is elsewhere, so
@@ -135,7 +75,6 @@ pub struct ViewerInput {
 impl ViewerInput {
     pub fn new(
         qemu: qemu::Input,
-        agent: AgentMouse,
         heads: Vec<u32>,
         pointers: watch::Receiver<Vec<Pointer>>,
         sizes: watch::Receiver<Vec<(u32, u32)>>,
@@ -143,10 +82,9 @@ impl ViewerInput {
     ) -> Self {
         Self {
             qemu,
-            agent,
             heads,
             keys: HashSet::new(),
-            buttons: HashMap::new(),
+            buttons: HashSet::new(),
             wheel: (0, 0),
             out_of_reach: false,
             pointers,
@@ -200,46 +138,31 @@ impl ViewerInput {
         placed
     }
 
-    /// QEMU places its tablet's pointer on every screen, without the agent.
-    fn qemu_places(&self) -> bool {
-        self.qemu.places_anywhere && self.agent.get().is_none()
-    }
-
-    /// Whether a move out of reach holds presses and the wheel back: the pointer goes through
-    /// QEMU's tablet. Not with the agent, nor while the guest takes a mouse moving by steps,
-    /// whose moves are never out of reach.
+    /// Whether a move out of reach holds presses and the wheel back: not while the guest takes
+    /// a mouse moving by steps, whose moves are never out of reach.
     async fn reach_applies(&self) -> bool {
         // Cached once read, and kept up to date by QEMU's signals: absolute when unknown.
-        self.agent.get().is_none() && self.qemu.mouse.is_absolute().await.unwrap_or(true)
+        self.qemu.mouse.is_absolute().await.unwrap_or(true)
     }
 
     pub async fn apply(&mut self, input: Input) -> Result<()> {
         for InputEvent { event } in input.events {
             match event {
                 Some(Event::Key(key)) => self.key(&key).await?,
+                // QEMU's tablet over its whole range: every screen.
+                Some(Event::PointerMove(m)) if self.qemu.places_anywhere => {
+                    if let Some((x, y)) = self.place(m.screen as usize, m.x, m.y) {
+                        let range = u32::from(ABS_MAX) + 1;
+                        self.qemu.move_in(x.into(), y.into(), range, range).await?;
+                    }
+                }
+                // The first screen only, the others out of its reach.
                 Some(Event::PointerMove(m)) => {
-                    let head = self.heads.get(m.screen as usize).copied();
-                    match (self.agent.get(), head) {
-                        (Some(mouse), Some(head)) => {
-                            mouse.set_abs_position(head, m.x, m.y).await?;
-                        }
-                        // QEMU's tablet over its whole range: every screen.
-                        (None, _) if self.qemu.places_anywhere => {
-                            if let Some((x, y)) = self.place(m.screen as usize, m.x, m.y) {
-                                let range = u32::from(ABS_MAX) + 1;
-                                self.qemu.move_in(x.into(), y.into(), range, range).await?;
-                            }
-                        }
-                        // The QEMU tablet: the first screen only, the others out of its reach.
-                        (None, _) => {
-                            self.out_of_reach = m.screen != 0;
-                            if m.screen == 0 {
-                                self.qemu.move_to(m.x, m.y).await?;
-                            } else {
-                                debug!(screen = m.screen, "pointer out of the tablet's reach");
-                            }
-                        }
-                        _ => {}
+                    self.out_of_reach = m.screen != 0;
+                    if m.screen == 0 {
+                        self.qemu.move_to(m.x, m.y).await?;
+                    } else {
+                        debug!(screen = m.screen, "pointer out of the tablet's reach");
                     }
                 }
                 Some(Event::PointerButton(b)) => {
@@ -254,13 +177,11 @@ impl ViewerInput {
                     debug!(?button, down = b.down, "button");
                     self.button(button, b.down).await?;
                 }
-                // Only for the QEMU mouse moving by steps: QEMU refuses it from a tablet, and the
-                // agent places the pointer.
-                Some(Event::PointerMotion(m)) if self.agent.get().is_none() => {
+                // Only for the QEMU mouse moving by steps: QEMU refuses it from a tablet.
+                Some(Event::PointerMotion(m)) => {
                     let clamp = |d: i32| d.clamp(-MAX_MOTION, MAX_MOTION);
                     self.qemu.move_by(clamp(m.dx), clamp(m.dy)).await?;
                 }
-                Some(Event::PointerMotion(_)) => {}
                 Some(Event::Wheel(w)) => self.wheel(w.dx, w.dy).await?,
                 Some(Event::LockKeys(locks)) => self.lock_keys(&locks).await?,
                 // An event of a newer client.
@@ -289,56 +210,26 @@ impl ViewerInput {
         Ok(())
     }
 
-    /// Where the pointer's buttons go now.
-    fn path(&self) -> Path {
-        if self.agent.get().is_some() {
-            Path::Agent
-        } else {
-            Path::Qemu
-        }
-    }
-
-    /// A press where the pointer goes now; a release where its press went.
+    /// A press, unless the pointer is out of reach; a release, of whatever was pressed.
     async fn button(&mut self, button: qemu::Button, down: bool) -> Result<()> {
-        if !down {
-            let path = self.buttons.remove(&button).unwrap_or_else(|| self.path());
-            if let Err(e) = self.send_button(button, false, path).await {
-                self.buttons.insert(button, path);
-                return Err(e);
-            }
-            return Ok(());
-        }
-        let path = self.path();
-        if self.out_of_reach && self.reach_applies().await {
+        if down && self.out_of_reach && self.reach_applies().await {
             debug!(?button, "press out of the tablet's reach");
             return Ok(());
         }
-        self.send_button(button, true, path).await?;
-        self.buttons.insert(button, path);
-        Ok(())
-    }
-
-    async fn send_button(&mut self, button: qemu::Button, down: bool, path: Path) -> Result<()> {
-        match path {
-            // An agent gone took its buttons with it.
-            Path::Agent => match self.agent.get() {
-                Some(mouse) if down => mouse.press(button as u32).await?,
-                Some(mouse) => mouse.release(button as u32).await?,
-                None => {}
-            },
-            Path::Qemu => {
-                if self.qemu_places() {
-                    // A click comes after the pointer stopped: where the guest drew it is a sample.
-                    self.observe();
-                }
-                self.qemu.button(button, down).await?
-            }
+        if self.qemu.places_anywhere {
+            // A click comes after the pointer stopped: where the guest drew it is a sample.
+            self.observe();
+        }
+        self.qemu.button(button, down).await?;
+        if down {
+            self.buttons.insert(button);
+        } else {
+            self.buttons.remove(&button);
         }
         Ok(())
     }
 
-    /// Through the agent, as it comes, in 1/120 of a notch; to the QEMU tablet, whole notches,
-    /// the rest waiting for more.
+    /// Whole notches, the rest waiting for more.
     async fn wheel(&mut self, dx: i32, dy: i32) -> Result<()> {
         // A step of at most `MAX_WHEEL` notches: a client's value is not trusted to be sane,
         // and a huge one would have the guest scroll for ever.
@@ -346,10 +237,6 @@ impl ViewerInput {
             dx.clamp(-MAX_WHEEL, MAX_WHEEL),
             dy.clamp(-MAX_WHEEL, MAX_WHEEL),
         );
-        if let Some(mouse) = self.agent.get() {
-            mouse.scroll(dx, dy).await?;
-            return Ok(());
-        }
         // The rest of the last steps is less than a notch: no overflow.
         self.wheel.0 += dx;
         self.wheel.1 += dy;
@@ -406,9 +293,9 @@ impl ViewerInput {
                 }
             }
         }
-        for (button, path) in std::mem::take(&mut self.buttons) {
-            if let Err(e) = self.send_button(button, false, path).await {
-                self.buttons.insert(button, path);
+        for button in std::mem::take(&mut self.buttons) {
+            if let Err(e) = self.qemu.button(button, false).await {
+                self.buttons.insert(button);
                 if first.is_ok() {
                     first = Err(e);
                 }
@@ -437,7 +324,7 @@ mod tests {
 
     const PATH: &str = "/org/qemu/Display1/Console_0";
 
-    /// The pointer is relative when neither the agent nor QEMU's device places it, and follows
+    /// The pointer is relative when QEMU's device is not a tablet, and follows
     /// their changes.
     #[tokio::test]
     async fn the_mode_follows_the_guest() {
@@ -457,9 +344,8 @@ mod tests {
             .build()
             .await
             .unwrap();
-        let agent = AgentMouse::default();
         let (tx, mut relative) = watch::channel(false);
-        let task = tokio::spawn(follow_mode(mouse, agent.present(), tx));
+        let task = tokio::spawn(follow_mode(mouse, tx));
         let settled = |relative: &mut watch::Receiver<bool>, wanted: bool| {
             let mut relative = relative.clone();
             async move {
@@ -486,11 +372,6 @@ mod tests {
             .is_absolute_changed(iface.signal_emitter())
             .await
             .unwrap();
-        settled(&mut relative, true).await;
-        // The agent comes: it places the pointer.
-        agent.present.send_replace(true);
-        settled(&mut relative, false).await;
-        agent.present.send_replace(false);
         settled(&mut relative, true).await;
         task.abort();
     }
@@ -542,14 +423,7 @@ mod tests {
         assert!(!qemu.places_anywhere);
         let (_, pointers) = watch::channel(Vec::new());
         let (_, sizes) = watch::channel(Vec::new());
-        let mut input = ViewerInput::new(
-            qemu,
-            AgentMouse::default(),
-            vec![0, 1],
-            pointers,
-            sizes,
-            Arc::default(),
-        );
+        let mut input = ViewerInput::new(qemu, vec![0, 1], pointers, sizes, Arc::default());
         input
             .apply(Input {
                 events: events

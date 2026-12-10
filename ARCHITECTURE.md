@@ -502,8 +502,10 @@ again.
 
 ### Pointer
 
-The pointer goes through the guest agent (`Mouse1`), which places it on the head the client
-names. Without an agent, the QEMU tablet knows a single surface and serves the first screen only.
+The pointer goes through QEMU's tablet, with or without the guest agent. With QEMU's
+`SetAbsPositionIn` (patch 0005 in `packaging/qemu`), the server places it over the guest's whole
+desktop, whose layout it learns from where the guest draws its pointer; without it, the tablet
+serves the first screen only. The wheel goes in whole notches. See `docs/guests.md`.
 
 The cursor is not part of the video: virtio-gpu renders it on its own plane. The server sends its
 shape, with its screen, to the client, which draws it as its own cursor on that screen only. The
