@@ -405,7 +405,20 @@ const pb = {
   parse(bytes) {
     const fields = new Map();
     let i = 0;
-    const varint = () => { let n = 0, shift = 1, b; do { b = bytes[i++]; n += (b & 0x7f) * shift; shift *= 128; } while (b & 0x80); return n; };
+    // A negative int32 comes as its 64-bit two's complement, beyond what a double holds
+    // exactly: from 2^63 up, the value is its low 32 bits, signed. No unsigned field here
+    // reaches 2^63.
+    const varint = () => {
+      let n = 0, low = 0, shift = 1, bits = 0, b;
+      do {
+        b = bytes[i++];
+        n += (b & 0x7f) * shift;
+        if (bits < 32) low |= (b & 0x7f) << bits;
+        shift *= 128;
+        bits += 7;
+      } while (b & 0x80);
+      return n >= 2 ** 63 ? low | 0 : n;
+    };
     while (i < bytes.length) {
       const key = varint(), field = Math.floor(key / 8), wire = key & 7;
       let value;
@@ -422,6 +435,8 @@ const pb = {
 };
 const str = (fields, n) => pb.text.decode(fields.get(n)?.[0] || new Uint8Array());
 const uint = (fields, n) => fields.get(n)?.[0] || 0;
+// An int32 field: `parse` already gives a negative one its sign.
+const int = uint;
 // A repeated number field: packed (one byte array), or a value each.
 const uints = (fields, n) => (fields.get(n) || []).flatMap((v) => typeof v === "number" ? [v] : pb.varints(v));
 
@@ -1690,24 +1705,44 @@ const camera = {
 };
 camera.label();
 // The browser's camera settings, as MS-RDPECAM numbers them: set 1 CameraControl, 2
-// VideoProcAmp; `mode` is the setting that switches it to automatic.
+// VideoProcAmp; `mode` is the setting that switches it to automatic. `unit`: how the protocol
+// measures it, in Windows' units (KS), from the browser's (W3C Image Capture): exposure in
+// log2 seconds from 100 µs, pan and tilt in degrees from arc seconds; the rest as the browser
+// has it, white balance in kelvins on both sides.
 const CAMERA_CONTROLS = [
   { set: 2, property: 2, key: "brightness" },
   { set: 2, property: 3, key: "contrast" },
   { set: 2, property: 5, key: "colorTemperature", mode: "whiteBalanceMode" },
-  { set: 1, property: 1, key: "exposureTime", mode: "exposureMode" },
+  { set: 1, property: 1, key: "exposureTime", mode: "exposureMode", unit: "log2" },
   { set: 1, property: 2, key: "focusDistance", mode: "focusMode" },
-  { set: 1, property: 3, key: "pan" },
-  { set: 1, property: 5, key: "tilt" },
+  { set: 1, property: 3, key: "pan", unit: "arcsec" },
+  { set: 1, property: 5, key: "tilt", unit: "arcsec" },
   { set: 1, property: 6, key: "zoom" },
 ];
-const camSend = (field, build) => {
-  if (camera.channel?.readyState === "open") camera.channel.send(new Uint8Array(pb.message((o) => pb.bytes(o, field, pb.message(build)))));
-};
-// What the camera can do: the usual sizes it reaches, at up to 30 frames a second, and the
-// settings the browser exposes, in integers (scaled when the browser's step is a fraction).
+// A setting's conversions between the browser's value and the protocol's integer, both within
+// the browser's range: `to` an integer, `from` a value the browser takes back, `step` the
+// protocol's (at least 1).
+function cameraUnit(unit, range) {
+  const clamp = (x) => Math.min(range.max, Math.max(range.min, x));
+  if (unit === "log2") {
+    // 2^v seconds = 10000 * 2^v units of 100 µs.
+    return { to: (x) => Math.round(Math.log2(Math.max(clamp(x), 1e-6) / 10000)),
+      from: (v) => clamp(10000 * 2 ** v), step: 1 };
+  }
+  if (unit === "arcsec") {
+    return { to: (x) => Math.round(clamp(x) / 3600), from: (v) => clamp(v * 3600),
+      step: Math.max(1, Math.round((range.step || 3600) / 3600)) };
+  }
+  // A fraction of a step in integers: scaled.
+  const scale = range.step && range.step < 1 ? Math.min(1000, Math.round(1 / range.step)) : 1;
+  return { to: (x) => Math.round(clamp(x) * scale), from: (v) => clamp(v / scale),
+    step: Math.max(1, Math.round((range.step || 1) * scale)) };
+}
+// Pan, tilt and zoom are the track's only if asked for when it opens (W3C Image Capture: the
+// camera permission with panTiltZoom); a camera without them opens all the same.
+const CAMERA_PTZ = { pan: true, tilt: true, zoom: true };
 async function cameraProbe() {
-  const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+  const stream = await navigator.mediaDevices.getUserMedia({ video: CAMERA_PTZ });
   const track = stream.getVideoTracks()[0];
   const caps = track.getCapabilities ? track.getCapabilities() : {};
   const settings = track.getSettings();
@@ -1719,13 +1754,14 @@ async function cameraProbe() {
   for (const c of CAMERA_CONTROLS) {
     const range = caps[c.key];
     if (!range || range.max === undefined) continue;
-    const scale = range.step && range.step < 1 ? Math.min(1000, Math.round(1 / range.step)) : 1;
+    const unit = cameraUnit(c.unit, range);
     const modes = c.mode ? caps[c.mode] || [] : [];
-    camera.controls.push({ set: c.set, property: c.property, key: c.key, modeName: c.mode, scale,
+    // Under an auto mode, a browser may say 0 for a value it does not measure (Chrome's
+    // color temperature): the value, and default, stays within the range.
+    camera.controls.push({ set: c.set, property: c.property, key: c.key, modeName: c.mode, unit,
       capabilities: 1 | (modes.includes("continuous") ? 2 : 0),
-      min: Math.round(range.min * scale), max: Math.round(range.max * scale),
-      step: Math.max(1, Math.round((range.step || 1) * scale)),
-      value: Math.round((settings[c.key] ?? range.min) * scale),
+      min: unit.to(range.min), max: unit.to(range.max), step: unit.step,
+      value: unit.to(settings[c.key] ?? range.min),
       mode: c.mode && settings[c.mode] === "continuous" ? 2 : 1 });
   }
   const name = track.label || "Camera";
@@ -1739,11 +1775,11 @@ function cameraControlValue(c) {
 async function cameraApply(c) {
   if (!camera.track) return;
   const constraint = c.mode === 2 && c.modeName ? { [c.modeName]: "continuous" }
-    : { ...(c.modeName ? { [c.modeName]: "manual" } : {}), [c.key]: c.value / c.scale };
+    : { ...(c.modeName ? { [c.modeName]: "manual" } : {}), [c.key]: c.unit.from(c.value) };
   try {
     await camera.track.applyConstraints({ advanced: [constraint] });
     const now = camera.track.getSettings()[c.key];
-    if (now !== undefined) c.value = Math.round(now * c.scale);
+    if (now !== undefined) c.value = c.unit.to(now);
   } catch (e) { console.warn("camera setting", c.key, e); }
 }
 async function cameraMessage(bytes) {
@@ -1767,7 +1803,7 @@ async function cameraMessage(bytes) {
     const at = (step) => console.info(`camera: ${step} after ${Math.round(performance.now() - t0)} ms`);
     at(`start ${f.width}x${f.height}@${f.fps} on ${transceiver.mid}`);
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ video: {
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { ...CAMERA_PTZ,
         width: { ideal: f.width }, height: { ideal: f.height }, frameRate: { ideal: f.fps } } });
       at("camera open");
       camera.track?.stop();
@@ -1808,7 +1844,7 @@ async function cameraMessage(bytes) {
     const c = camera.controls.find((c) => c.set === uint(v, 2) && c.property === uint(v, 3));
     if (!c) return;
     c.mode = uint(v, 4) || 1;
-    if (c.mode === 1) c.value = uint(v, 5);
+    if (c.mode === 1) c.value = int(v, 5);
     await cameraApply(c);
     cameraControlValue(c);
   }
