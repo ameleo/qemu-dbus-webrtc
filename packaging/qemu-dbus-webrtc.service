@@ -27,6 +27,10 @@ NoNewPrivileges=yes
 CapabilityBoundingSet=CAP_AUDIT_WRITE
 AmbientCapabilities=CAP_AUDIT_WRITE
 ProtectSystem=strict
+# The broker mode's state (ACME account, the host's key and certificate), in
+# /var/lib/qemu-dbus-webrtc: writable despite ProtectSystem, the account's own.
+StateDirectory=qemu-dbus-webrtc
+StateDirectoryMode=0700
 ProtectHome=yes
 PrivateTmp=yes
 ProtectKernelTunables=yes
