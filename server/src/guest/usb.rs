@@ -57,6 +57,61 @@ pub struct Usb {
     parked: Mutex<HashMap<(String, String), Parked>>,
     /// The generation of the next camera parked, so that an expiry removes only its own.
     parkings: AtomicU64,
+    /// The pointer's tablet, while a viewer holds it and for [`TABLET_KEPT`] after the last
+    /// one left.
+    tablet: Mutex<Option<KeptTablet>>,
+    /// Held while a tablet is plugged: two viewers at once get the same one.
+    tablet_plugging: tokio::sync::Mutex<()>,
+}
+
+/// How long the pointer's tablet stays in the guest after its last viewer left: a client that
+/// comes back finds the pointer as it was, without the guest taking a new device.
+const TABLET_KEPT: Duration = Duration::from_secs(30);
+
+/// The pointer's tablet and how many viewers hold it.
+struct KeptTablet {
+    tablet: Tablet,
+    holders: usize,
+    /// The task that unplugs it once no viewer came back.
+    expiry: Option<tokio::task::AbortHandle>,
+}
+
+/// A viewer's hold on the pointer's tablet: kept in the guest while held.
+pub struct TabletHold {
+    usb: Arc<Usb>,
+    tablet: Tablet,
+}
+
+impl TabletHold {
+    pub fn tablet(&self) -> Tablet {
+        self.tablet.clone()
+    }
+}
+
+impl Drop for TabletHold {
+    fn drop(&mut self) {
+        let mut kept = self.usb.tablet.lock().unwrap();
+        let Some(tablet) = kept.as_mut() else {
+            return;
+        };
+        tablet.holders -= 1;
+        if tablet.holders > 0 {
+            return;
+        }
+        info!("tablet kept for its client to come back");
+        let usb = self.usb.clone();
+        let expiry = tokio::spawn(async move {
+            tokio::time::sleep(TABLET_KEPT).await;
+            let mut kept = usb.tablet.lock().unwrap();
+            // Held again since, it stays.
+            if kept.as_ref().is_some_and(|t| t.holders == 0) {
+                info!("tablet unplugged: its client did not come back");
+                // Its task ends with the last of its handles.
+                *kept = None;
+            }
+        });
+        tablet.expiry = Some(expiry.abort_handle());
+    }
 }
 
 /// How long a camera stays in the guest after its viewer left (the client closed, the link
@@ -114,6 +169,8 @@ impl Usb {
             taken: Mutex::default(),
             parked: Mutex::default(),
             parkings: AtomicU64::new(0),
+            tablet: Mutex::default(),
+            tablet_plugging: tokio::sync::Mutex::default(),
         })
     }
 
@@ -129,9 +186,29 @@ impl Usb {
         }
     }
 
-    /// A tablet for the pointer on every screen, on a free slot: none if there is none. It
-    /// stays in the guest while a [`Tablet`] of it is kept.
-    pub async fn tablet(self: &Arc<Self>) -> Option<Tablet> {
+    /// The tablet for the pointer on every screen: the one in the guest already, if it still
+    /// plays, otherwise one on a free slot; none if there is none.
+    pub async fn tablet(self: &Arc<Self>) -> Option<TabletHold> {
+        let _plugging = self.tablet_plugging.lock().await;
+        let hold = |kept: &mut KeptTablet| {
+            kept.holders += 1;
+            if let Some(expiry) = kept.expiry.take() {
+                expiry.abort();
+            }
+            TabletHold {
+                usb: self.clone(),
+                tablet: kept.tablet.clone(),
+            }
+        };
+        {
+            let mut kept = self.tablet.lock().unwrap();
+            match kept.as_mut() {
+                Some(tablet) if tablet.tablet.alive() => return Some(hold(tablet)),
+                // Its slot closed: another one.
+                Some(_) => *kept = None,
+                None => {}
+            }
+        }
         let (taken, stream) = match self.plug().await {
             Ok(Some(plugged)) => plugged,
             Ok(None) => {
@@ -149,7 +226,13 @@ impl Usb {
             play.await;
             drop(taken);
         });
-        Some(tablet)
+        let mut kept = self.tablet.lock().unwrap();
+        let kept = kept.insert(KeptTablet {
+            tablet,
+            holders: 0,
+            expiry: None,
+        });
+        Some(hold(kept))
     }
 
     /// The devices of a viewer: none unless it may attach some (`allowed`: the user, not a

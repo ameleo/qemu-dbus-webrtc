@@ -135,7 +135,7 @@ pub struct ViewerInput {
     /// Where the guest draws its pointer, by screen; the size of each screen.
     pointers: watch::Receiver<Vec<Pointer>>,
     sizes: watch::Receiver<Vec<(u32, u32)>>,
-    placement: Placement,
+    placement: Arc<Mutex<Placement>>,
 }
 
 impl ViewerInput {
@@ -146,6 +146,7 @@ impl ViewerInput {
         tablet: Option<Tablet>,
         pointers: watch::Receiver<Vec<Pointer>>,
         sizes: watch::Receiver<Vec<(u32, u32)>>,
+        placement: Arc<Mutex<Placement>>,
     ) -> Self {
         Self {
             qemu,
@@ -159,7 +160,7 @@ impl ViewerInput {
             out_of_reach: false,
             pointers,
             sizes,
-            placement: Placement::default(),
+            placement,
         }
     }
 
@@ -179,7 +180,8 @@ impl ViewerInput {
             .copied()
             .zip(self.sizes.borrow().iter().copied())
             .collect();
-        self.placement.screens(screens);
+        let mut placement = self.placement.lock().unwrap();
+        placement.screens(screens);
         // The pointer the guest set last: another screen's may still show, where the guest left
         // it.
         let pointer = self
@@ -198,19 +200,19 @@ impl ViewerInput {
                     at: set_at,
                 })
             });
-        self.placement.seen(std::time::Instant::now(), pointer);
+        placement.seen(std::time::Instant::now(), pointer);
     }
 
     /// Move the tablet's pointer to pixel `(x, y)` of `screen`, if the guest has it in reach.
     fn tablet_move(&mut self, tablet: &Tablet, screen: usize, x: u32, y: u32) {
         self.observe();
-        let placed = self.placement.place(screen, x, y);
+        let mut placement = self.placement.lock().unwrap();
+        let placed = placement.place(screen, x, y);
         self.out_of_reach = placed.is_none();
         match placed {
             Some((vx, vy)) => {
                 tablet.send(tablet::Event::Move { x: vx, y: vy });
-                self.placement
-                    .sent(std::time::Instant::now(), (vx, vy), screen, (x, y));
+                placement.sent(std::time::Instant::now(), (vx, vy), screen, (x, y));
             }
             None => {
                 debug!(screen, x, y, "pointer out of the tablet's reach")

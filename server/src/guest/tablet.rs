@@ -551,7 +551,12 @@ impl Tablet {
     /// polls it.
     pub fn ready(&self) -> bool {
         // A tablet whose task ended keeps the last value.
-        *self.ready.borrow() && !self.events.is_closed()
+        *self.ready.borrow() && self.alive()
+    }
+
+    /// Whether its task still plays it: the slot is open.
+    pub fn alive(&self) -> bool {
+        !self.events.is_closed()
     }
 
     pub fn send(&self, event: Event) {
@@ -577,6 +582,19 @@ pub fn start(stream: UnixStream) -> (Tablet, impl std::future::Future<Output = (
         },
         task,
     )
+}
+
+/// The events, a move followed by another move left out: what the guest takes of them is where
+/// the pointer is at each button and wheel event, and at the end.
+fn coalesce(events: Vec<Event>) -> Vec<Event> {
+    let mut out: Vec<Event> = Vec::with_capacity(events.len());
+    for event in events {
+        if let (Some(Event::Move { .. }), Event::Move { .. }) = (out.last(), event) {
+            out.pop();
+        }
+        out.push(event);
+    }
+    out
 }
 
 async fn play(
@@ -609,11 +627,20 @@ async fn play(
                 let Some(event) = event else {
                     return Ok(());
                 };
-                let report = device.event(event);
-                if report.is_some() {
+                // With those that came while QEMU did not read (the VM paused or asleep): of
+                // moves in a row, the last only, so that the guest does not replay them.
+                let mut pending = vec![event];
+                while let Ok(event) = events.try_recv() {
+                    pending.push(event);
+                }
+                let reports: Vec<Vec<u8>> = coalesce(pending)
+                    .into_iter()
+                    .filter_map(|event| device.event(event))
+                    .collect();
+                if !reports.is_empty() {
                     last_report = Instant::now();
                 }
-                report.into_iter().collect()
+                reports
             }
             () = async { tokio::time::sleep_until(repeat.unwrap()).await }, if repeat.is_some() => {
                 last_report = Instant::now();
@@ -800,6 +827,41 @@ mod tests {
         assert_eq!(
             control(&mut device, 0x80, 6, 0x0600, 0, 10).0,
             status::STALL
+        );
+    }
+
+    /// Moves in a row keep the last only; buttons and the wheel stay, in order, each where the
+    /// pointer was then.
+    #[test]
+    fn moves_in_a_row_coalesce() {
+        let at = |x| Event::Move { x, y: 0 };
+        let events = vec![
+            at(1),
+            at(2),
+            Event::Buttons(button::LEFT),
+            at(3),
+            at(4),
+            at(5),
+            Event::Buttons(0),
+            Event::Wheel {
+                vertical: 1,
+                horizontal: 0,
+            },
+            at(6),
+        ];
+        assert_eq!(
+            coalesce(events),
+            vec![
+                at(2),
+                Event::Buttons(button::LEFT),
+                at(5),
+                Event::Buttons(0),
+                Event::Wheel {
+                    vertical: 1,
+                    horizontal: 0,
+                },
+                at(6),
+            ]
         );
     }
 

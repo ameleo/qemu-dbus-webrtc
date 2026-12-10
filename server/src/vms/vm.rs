@@ -351,6 +351,7 @@ async fn start_in(
         clipboard: clipboard.clone(),
         printers: printers.clone(),
         usb,
+        placement: Arc::default(),
         layout: layout.clone(),
         user: Default::default(),
         agent,

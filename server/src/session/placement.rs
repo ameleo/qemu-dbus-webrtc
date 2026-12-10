@@ -164,6 +164,9 @@ pub struct Placement {
     learned: Vec<Option<Map>>,
     samples: Vec<VecDeque<Sample>>,
     sent: Option<Sent>,
+    /// The last move landed off: the next one that does too has the maps start over. One
+    /// alone may be the guest's own (an application that moved the pointer meanwhile).
+    landed_off: bool,
 }
 
 impl Placement {
@@ -177,6 +180,7 @@ impl Placement {
         self.learned = vec![None; screens.len()];
         self.samples = vec![VecDeque::new(); screens.len()];
         self.sent = None;
+        self.landed_off = false;
         self.screens = screens;
     }
 
@@ -309,7 +313,21 @@ impl Placement {
         }
         let (target, (tx, ty)) = sent.target;
         let off = |at: i32, wanted: u32| (i64::from(at) - i64::from(wanted)).abs() > LANDED;
-        if screen != target || off(x, tx) || off(y, ty) {
+        let landed_off = screen != target || off(x, tx) || off(y, ty);
+        let learned = self.learned.iter().any(Option::is_some);
+        if landed_off && learned && !std::mem::replace(&mut self.landed_off, true) {
+            // Once may be the guest's own move: the maps stay, unless the next lands off too.
+            tracing::debug!(
+                target_screen = target,
+                screen,
+                x,
+                y,
+                "pointer landed off once"
+            );
+            return;
+        }
+        self.landed_off = false;
+        if landed_off {
             // The maps are wrong: of a layout the guest no longer has, or at a scale not yet
             // learned. They start over from the last sample of this screen and this one: two
             // samples give a scale, and at most one is of an old layout, which the next move
@@ -781,5 +799,38 @@ mod tests {
                 "screen {screen} ({x}, {y}) landed at {seen:?}"
             );
         }
+    }
+
+    /// The guest moves the pointer itself once (an application that puts it on a button):
+    /// the maps stay; a layout change, landing off twice, has them start over.
+    #[test]
+    fn one_move_of_the_guests_own_keeps_the_maps() {
+        let mut placement = Placement::default();
+        placement.screens(SCREENS.to_vec());
+        let side_by_side = |vx: u16, vy: u16| {
+            let (x, y) = (libinput(vx, 5360), libinput(vy, 1440));
+            Some(if x >= 3440 {
+                (1, (x - 3440, y))
+            } else {
+                (0, (x, y))
+            })
+        };
+        let mut at = Instant::now();
+        for (screen, x, y) in [
+            (0, 100, 100),
+            (0, 3000, 1300),
+            (1, 200, 900),
+            (1, 1700, 100),
+        ] {
+            settle(&mut placement, &mut at, screen, (x, y), side_by_side);
+        }
+        let learned = placement.learned.clone();
+        // The guest put the pointer elsewhere before it drew the move.
+        settle(&mut placement, &mut at, 0, (500, 500), |_, _| {
+            Some((0, (1720, 720)))
+        });
+        assert_eq!(placement.learned, learned);
+        let seen = settle(&mut placement, &mut at, 0, (600, 600), side_by_side);
+        assert_eq!(seen, Some((0, (600, 600))));
     }
 }

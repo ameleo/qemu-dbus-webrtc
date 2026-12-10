@@ -89,7 +89,7 @@ A slot nobody uses is not on the guest's USB bus. Slots may also be added to a r
 
 The client's cameras take these slots too, one per camera, as USB webcams (UVC) that the server
 emulates: give the VM a slot for each camera a user may bring, besides their USB devices. So does
-the pointer's tablet, one slot for the whole session (see below).
+the pointer's tablet, one slot while the user is connected (see below).
 
 To restrict what the guest may take, add a `<redirfilter>`: QEMU checks each device against it,
 from the device's own descriptors. For example, YubiKeys and the client's cameras only (the
@@ -114,8 +114,9 @@ only reaches one screen. Yet the agent is not always there: before the user logs
 Windows secure desktop (Ctrl+Alt+Del, UAC prompts), while it starts or restarts, or in a guest
 that has none.
 
-So the server also plugs a USB absolute tablet into one of the VM's `usb-redir` slots, for the
-whole session, and moves the pointer with it whenever the agent is not connected. The guest
+So the server also plugs a USB absolute tablet into one of the VM's `usb-redir` slots while the
+user is connected, and 30 seconds after they leave so that a client that reconnects finds the
+pointer as it was, and moves the pointer with it whenever the agent is not connected. The guest
 takes it with its own HID driver: nothing to install on Linux. The guest spreads the tablet over
 its whole desktop, as the user laid the screens out; the server learns that layout from where the
 guest then draws its pointer, and follows it when the user changes it. The guest's layout is the

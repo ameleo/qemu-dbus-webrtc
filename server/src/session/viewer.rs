@@ -182,11 +182,12 @@ pub(crate) async fn viewer(
     let usb_allowed = !shadow;
     // A tablet for the pointer on every screen, without the guest agent: the user's, in one of
     // the slots.
-    let tablet = if usb_allowed {
+    let tablet_hold = if usb_allowed {
         shared.usb.tablet().await
     } else {
         None
     };
+    let tablet = tablet_hold.as_ref().map(|hold| hold.tablet());
     let usb_slots = if usb_allowed {
         shared
             .usb
@@ -209,6 +210,7 @@ pub(crate) async fn viewer(
             tablet,
             shared.pointer.clone(),
             shared.layout.shown_sizes(),
+            shared.placement.clone(),
         ),
         clipboard,
         printers,
