@@ -55,7 +55,8 @@ pub struct Usb {
     /// [`CAMERA_KEPT`], by account and camera name: the account's next viewer that announces
     /// the same camera takes them back.
     parked: Mutex<HashMap<(String, String), Parked>>,
-    /// The generation of the next camera parked, so that an expiry removes only its own.
+    /// The generation of the next camera parked, so that an expiry removes only its own; also
+    /// of the next tablet plugged and its holders.
     parkings: AtomicU64,
     /// The pointer's tablet, while a viewer holds it and for [`TABLET_KEPT`] after the last
     /// one left.
@@ -70,6 +71,9 @@ const TABLET_KEPT: Duration = Duration::from_secs(30);
 
 /// The pointer's tablet and how many viewers hold it.
 struct KeptTablet {
+    /// Told apart from a tablet plugged later: a hold or an expiry of this one leaves that one
+    /// alone.
+    generation: u64,
     tablet: Tablet,
     holders: usize,
     /// The task that unplugs it once no viewer came back.
@@ -79,7 +83,9 @@ struct KeptTablet {
 /// A viewer's hold on the pointer's tablet: kept in the guest while held.
 pub struct TabletHold {
     usb: Arc<Usb>,
+    /// Of this holder, whose buttons are its own.
     tablet: Tablet,
+    generation: u64,
 }
 
 impl TabletHold {
@@ -91,7 +97,11 @@ impl TabletHold {
 impl Drop for TabletHold {
     fn drop(&mut self) {
         let mut kept = self.usb.tablet.lock().unwrap();
-        let Some(tablet) = kept.as_mut() else {
+        // A tablet that replaced this one is not this hold's.
+        let Some(tablet) = kept
+            .as_mut()
+            .filter(|tablet| tablet.generation == self.generation)
+        else {
             return;
         };
         tablet.holders -= 1;
@@ -100,11 +110,15 @@ impl Drop for TabletHold {
         }
         info!("tablet kept for its client to come back");
         let usb = self.usb.clone();
+        let generation = self.generation;
         let expiry = tokio::spawn(async move {
             tokio::time::sleep(TABLET_KEPT).await;
             let mut kept = usb.tablet.lock().unwrap();
-            // Held again since, it stays.
-            if kept.as_ref().is_some_and(|t| t.holders == 0) {
+            // Held again since, or another tablet now: it stays.
+            if kept
+                .as_ref()
+                .is_some_and(|t| t.generation == generation && t.holders == 0)
+            {
                 info!("tablet unplugged: its client did not come back");
                 // Its task ends with the last of its handles.
                 *kept = None;
@@ -197,7 +211,10 @@ impl Usb {
             }
             TabletHold {
                 usb: self.clone(),
-                tablet: kept.tablet.clone(),
+                tablet: kept
+                    .tablet
+                    .for_holder(self.parkings.fetch_add(1, Ordering::Relaxed)),
+                generation: kept.generation,
             }
         };
         {
@@ -205,7 +222,12 @@ impl Usb {
             match kept.as_mut() {
                 Some(tablet) if tablet.tablet.alive() => return Some(hold(tablet)),
                 // Its slot closed: another one.
-                Some(_) => *kept = None,
+                Some(dead) => {
+                    if let Some(expiry) = dead.expiry.take() {
+                        expiry.abort();
+                    }
+                    *kept = None;
+                }
                 None => {}
             }
         }
@@ -228,6 +250,7 @@ impl Usb {
         });
         let mut kept = self.tablet.lock().unwrap();
         let kept = kept.insert(KeptTablet {
+            generation: self.parkings.fetch_add(1, Ordering::Relaxed),
             tablet,
             holders: 0,
             expiry: None,

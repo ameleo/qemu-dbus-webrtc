@@ -20,6 +20,7 @@
 //! classifies the tablet as a pointer, not a joystick; the guest can drop the node with a udev
 //! rule on the tablet's ids.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use anyhow::{Result, bail};
@@ -254,6 +255,12 @@ struct Device {
     /// The idle rate (HID 1.11, 7.2.4), in 4 ms units: 0, a report only when it changes.
     idle: u8,
     state: State,
+    /// The buttons each holder of the tablet holds down: the report has those of all, so that
+    /// a viewer leaving releases its own only.
+    held: HashMap<u64, u8>,
+    /// The last report the guest got: one that changed while the guest did not take reports
+    /// goes when it takes them again.
+    last_sent: Vec<u8>,
     /// The id of the next report. Unsolicited, they count from 0 (usbredir, interrupt packet).
     next_id: u64,
 }
@@ -266,6 +273,8 @@ impl Device {
             receiving: false,
             idle: 0,
             state: State::default(),
+            held: HashMap::new(),
+            last_sent: State::default().report(),
             next_id: 0,
         }
     }
@@ -292,6 +301,8 @@ impl Device {
         self.configuration = 0;
         self.receiving = false;
         self.idle = 0;
+        // A guest that configures the device again has nothing of it yet.
+        self.last_sent = State::default().report();
     }
 
     /// The report of `state`, for the guest.
@@ -300,13 +311,14 @@ impl Device {
         let data = state.report();
         body.extend_from_slice(&(data.len() as u16).to_le_bytes());
         body.extend_from_slice(&data);
+        self.last_sent = data;
         let id = self.next_id;
         self.next_id += 1;
         self.out(packet::INTERRUPT_PACKET, id, &body)
     }
 
-    /// The session's event: the report to send, if the guest takes it and it changed.
-    fn event(&mut self, event: Event) -> Option<Vec<u8>> {
+    /// An event of holder `holder`: the report to send, if the guest takes it and it changed.
+    fn event(&mut self, holder: u64, event: Event) -> Option<Vec<u8>> {
         let before = self.state.held();
         let mut state = before;
         match event {
@@ -314,7 +326,14 @@ impl Device {
                 state.x = x.min(ABS_MAX);
                 state.y = y.min(ABS_MAX);
             }
-            Event::Buttons(buttons) => state.buttons = buttons & 0x1F,
+            Event::Buttons(buttons) => {
+                if buttons == 0 {
+                    self.held.remove(&holder);
+                } else {
+                    self.held.insert(holder, buttons & 0x1F);
+                }
+                state.buttons = self.held.values().fold(0, |all, b| all | b);
+            }
             Event::Wheel {
                 vertical,
                 horizontal,
@@ -390,7 +409,15 @@ impl Device {
                     self.receiving = true;
                 }
                 let status = if ours { status::SUCCESS } else { status::INVAL };
-                vec![self.out(packet::INTERRUPT_RECEIVING_STATUS, id, &[status, byte(0)])]
+                let mut out =
+                    vec![self.out(packet::INTERRUPT_RECEIVING_STATUS, id, &[status, byte(0)])];
+                // What changed while it did not take reports (a button let go): the guest
+                // holds the last one it got.
+                let state = self.state.held();
+                if ours && state.report() != self.last_sent {
+                    out.push(self.send(state));
+                }
+                out
             }
             packet::STOP_INTERRUPT_RECEIVING => {
                 let ours = byte(0) == ENDPOINT;
@@ -542,8 +569,10 @@ impl Device {
 /// The tablet for the session: its events go to the guest while it takes them.
 #[derive(Clone)]
 pub struct Tablet {
-    events: mpsc::UnboundedSender<Event>,
+    events: mpsc::UnboundedSender<(u64, Event)>,
     ready: watch::Receiver<bool>,
+    /// Whose events these are: each holder's buttons are its own.
+    holder: u64,
 }
 
 impl Tablet {
@@ -560,7 +589,15 @@ impl Tablet {
     }
 
     pub fn send(&self, event: Event) {
-        let _ = self.events.send(event);
+        let _ = self.events.send((self.holder, event));
+    }
+
+    /// The tablet for holder `holder`: its buttons, apart from the others'.
+    pub fn for_holder(&self, holder: u64) -> Self {
+        Self {
+            holder,
+            ..self.clone()
+        }
     }
 }
 
@@ -579,6 +616,7 @@ pub fn start(stream: UnixStream) -> (Tablet, impl std::future::Future<Output = (
         Tablet {
             events: events_tx,
             ready,
+            holder: 0,
         },
         task,
     )
@@ -586,10 +624,10 @@ pub fn start(stream: UnixStream) -> (Tablet, impl std::future::Future<Output = (
 
 /// The events, a move followed by another move left out: what the guest takes of them is where
 /// the pointer is at each button and wheel event, and at the end.
-fn coalesce(events: Vec<Event>) -> Vec<Event> {
-    let mut out: Vec<Event> = Vec::with_capacity(events.len());
+fn coalesce(events: Vec<(u64, Event)>) -> Vec<(u64, Event)> {
+    let mut out: Vec<(u64, Event)> = Vec::with_capacity(events.len());
     for event in events {
-        if let (Some(Event::Move { .. }), Event::Move { .. }) = (out.last(), event) {
+        if let (Some((_, Event::Move { .. })), (_, Event::Move { .. })) = (out.last(), event) {
             out.pop();
         }
         out.push(event);
@@ -599,7 +637,7 @@ fn coalesce(events: Vec<Event>) -> Vec<Event> {
 
 async fn play(
     mut stream: UnixStream,
-    mut events: mpsc::UnboundedReceiver<Event>,
+    mut events: mpsc::UnboundedReceiver<(u64, Event)>,
     ready: watch::Sender<bool>,
 ) -> Result<()> {
     let mut device = Device::new();
@@ -635,7 +673,7 @@ async fn play(
                 }
                 let reports: Vec<Vec<u8>> = coalesce(pending)
                     .into_iter()
-                    .filter_map(|event| device.event(event))
+                    .filter_map(|(holder, event)| device.event(holder, event))
                     .collect();
                 if !reports.is_empty() {
                     last_report = Instant::now();
@@ -735,36 +773,48 @@ mod tests {
     #[test]
     fn reports_go_once_polled() {
         let mut device = Device::new();
-        assert!(device.event(Event::Move { x: 10, y: 20 }).is_none());
+        assert!(device.event(0, Event::Move { x: 10, y: 20 }).is_none());
         // Not configured yet: refused.
         assert_eq!(start(&mut device, ENDPOINT), status::INVAL);
         configure(&mut device);
         // Not our endpoint.
         assert_eq!(start(&mut device, 0x82), status::INVAL);
-        assert_eq!(start(&mut device, ENDPOINT), status::SUCCESS);
+        // The move made before goes once the guest takes reports: report 0.
+        let started = device
+            .packet(Packet {
+                kind: packet::START_INTERRUPT_RECEIVING,
+                id: 3,
+                body: vec![ENDPOINT],
+            })
+            .unwrap();
+        assert_eq!(started.len(), 2);
+        assert_eq!(&started[1][16..], &[0, 10, 0, 20, 0, 0, 0]);
         assert!(device.ready());
         let report = device
-            .event(Event::Wheel {
-                vertical: -128,
-                horizontal: 0,
-            })
+            .event(
+                0,
+                Event::Wheel {
+                    vertical: -128,
+                    horizontal: 0,
+                },
+            )
             .unwrap();
         // Header, interrupt header, then the report: the position kept, the wheel within its
         // extent.
         assert_eq!(&report[12..16], &[ENDPOINT, status::SUCCESS, 7, 0]);
         assert_eq!(&report[16..], &[0, 10, 0, 20, 0, 0x81, 0]);
-        let report = device.event(Event::Buttons(button::RIGHT)).unwrap();
+        let report = device.event(0, Event::Buttons(button::RIGHT)).unwrap();
         assert_eq!(&report[16..], &[button::RIGHT, 10, 0, 20, 0, 0, 0]);
         // The reports count from 0.
-        assert_eq!(u32::from_le_bytes(report[8..12].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(report[8..12].try_into().unwrap()), 2);
         // Back and forward in the same report; nothing new, nothing sent.
         let report = device
-            .event(Event::Buttons(button::BACK | button::FORWARD))
+            .event(0, Event::Buttons(button::BACK | button::FORWARD))
             .unwrap();
         assert_eq!(&report[16..], &[0x18, 10, 0, 20, 0, 0, 0]);
         assert!(
             device
-                .event(Event::Buttons(button::BACK | button::FORWARD))
+                .event(0, Event::Buttons(button::BACK | button::FORWARD))
                 .is_none()
         );
     }
@@ -834,35 +884,95 @@ mod tests {
     /// pointer was then.
     #[test]
     fn moves_in_a_row_coalesce() {
-        let at = |x| Event::Move { x, y: 0 };
-        let events = vec![
-            at(1),
-            at(2),
-            Event::Buttons(button::LEFT),
-            at(3),
-            at(4),
-            at(5),
-            Event::Buttons(0),
+        let at = |x| (0, Event::Move { x, y: 0 });
+        let buttons = |b| (0, Event::Buttons(b));
+        let wheel = (
+            0,
             Event::Wheel {
                 vertical: 1,
                 horizontal: 0,
             },
+        );
+        let events = vec![
+            at(1),
+            at(2),
+            buttons(button::LEFT),
+            at(3),
+            at(4),
+            at(5),
+            buttons(0),
+            wheel,
             at(6),
         ];
         assert_eq!(
             coalesce(events),
             vec![
                 at(2),
-                Event::Buttons(button::LEFT),
+                buttons(button::LEFT),
                 at(5),
-                Event::Buttons(0),
-                Event::Wheel {
-                    vertical: 1,
-                    horizontal: 0,
-                },
+                buttons(0),
+                wheel,
                 at(6),
             ]
         );
+    }
+
+    /// A button let go while the guest takes no reports goes once it takes them again.
+    #[test]
+    fn a_change_while_not_polled_goes_on_start() {
+        let mut device = Device::new();
+        configure(&mut device);
+        start(&mut device, ENDPOINT);
+        device.event(0, Event::Buttons(button::LEFT)).unwrap();
+        device
+            .packet(Packet {
+                kind: packet::STOP_INTERRUPT_RECEIVING,
+                id: 4,
+                body: vec![ENDPOINT],
+            })
+            .unwrap();
+        assert!(device.event(0, Event::Buttons(0)).is_none());
+        let started = device
+            .packet(Packet {
+                kind: packet::START_INTERRUPT_RECEIVING,
+                id: 5,
+                body: vec![ENDPOINT],
+            })
+            .unwrap();
+        assert_eq!(started.len(), 2);
+        assert_eq!(started[1][16], 0);
+        // Nothing changed since: nothing more.
+        device
+            .packet(Packet {
+                kind: packet::STOP_INTERRUPT_RECEIVING,
+                id: 6,
+                body: vec![ENDPOINT],
+            })
+            .unwrap();
+        assert_eq!(start_all(&mut device).len(), 1);
+    }
+
+    fn start_all(device: &mut Device) -> Vec<Vec<u8>> {
+        device
+            .packet(Packet {
+                kind: packet::START_INTERRUPT_RECEIVING,
+                id: 7,
+                body: vec![ENDPOINT],
+            })
+            .unwrap()
+    }
+
+    /// Each holder's buttons are its own: one letting go keeps the other's down.
+    #[test]
+    fn holders_keep_their_own_buttons() {
+        let mut device = Device::new();
+        configure(&mut device);
+        start(&mut device, ENDPOINT);
+        device.event(1, Event::Buttons(button::LEFT)).unwrap();
+        let report = device.event(2, Event::Buttons(button::RIGHT)).unwrap();
+        assert_eq!(report[16], button::LEFT | button::RIGHT);
+        let report = device.event(1, Event::Buttons(0)).unwrap();
+        assert_eq!(report[16], button::RIGHT);
     }
 
     /// An idle rate repeats the report; none without one.
