@@ -1738,9 +1738,14 @@ function cameraUnit(unit, range) {
   return { to: (x) => Math.round(clamp(x) * scale), from: (v) => clamp(v / scale),
     step: Math.max(1, Math.round((range.step || 1) * scale)) };
 }
+const camSend = (field, build) => {
+  if (camera.channel?.readyState === "open") camera.channel.send(new Uint8Array(pb.message((o) => pb.bytes(o, field, pb.message(build)))));
+};
 // Pan, tilt and zoom are the track's only if asked for when it opens (W3C Image Capture: the
 // camera permission with panTiltZoom); a camera without them opens all the same.
 const CAMERA_PTZ = { pan: true, tilt: true, zoom: true };
+// What the camera can do: the usual sizes it reaches, at up to 30 frames a second, and the
+// settings the browser exposes, as the protocol measures them (`cameraUnit`).
 async function cameraProbe() {
   const stream = await navigator.mediaDevices.getUserMedia({ video: CAMERA_PTZ });
   const track = stream.getVideoTracks()[0];
