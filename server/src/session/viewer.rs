@@ -181,8 +181,8 @@ pub(crate) async fn viewer(
     // client's.
     let usb_allowed = !shadow;
     // A tablet for the pointer on every screen, without the guest agent: the user's, in one of
-    // the slots.
-    let tablet_hold = if usb_allowed {
+    // the slots. Not when QEMU places its own tablet anywhere.
+    let tablet_hold = if usb_allowed && !shared.input.places_anywhere {
         shared.usb.tablet().await
     } else {
         None

@@ -203,21 +203,23 @@ impl ViewerInput {
         placement.seen(std::time::Instant::now(), pointer);
     }
 
-    /// Move the tablet's pointer to pixel `(x, y)` of `screen`, if the guest has it in reach.
-    fn tablet_move(&mut self, tablet: &Tablet, screen: usize, x: u32, y: u32) {
+    /// Where on the tablet's range pixel `(x, y)` of `screen` is, if the guest has it in reach;
+    /// noted as sent.
+    fn place(&mut self, screen: usize, x: u32, y: u32) -> Option<(u16, u16)> {
         self.observe();
         let mut placement = self.placement.lock().unwrap();
         let placed = placement.place(screen, x, y);
         self.out_of_reach = placed.is_none();
         match placed {
-            Some((vx, vy)) => {
-                tablet.send(tablet::Event::Move { x: vx, y: vy });
-                placement.sent(std::time::Instant::now(), (vx, vy), screen, (x, y));
-            }
-            None => {
-                debug!(screen, x, y, "pointer out of the tablet's reach")
-            }
+            Some(value) => placement.sent(std::time::Instant::now(), value, screen, (x, y)),
+            None => debug!(screen, x, y, "pointer out of the tablet's reach"),
         }
+        placed
+    }
+
+    /// QEMU places its tablet's pointer on every screen, without the agent.
+    fn qemu_places(&self) -> bool {
+        self.qemu.places_anywhere && self.agent.get().is_none()
     }
 
     pub async fn apply(&mut self, input: Input) -> Result<()> {
@@ -232,7 +234,16 @@ impl ViewerInput {
                             mouse.set_abs_position(head, m.x, m.y).await?;
                         }
                         (None, _) if let Some(tablet) = tablet => {
-                            self.tablet_move(&tablet, m.screen as usize, m.x, m.y);
+                            if let Some((x, y)) = self.place(m.screen as usize, m.x, m.y) {
+                                tablet.send(tablet::Event::Move { x, y });
+                            }
+                        }
+                        // QEMU's tablet over its whole range: every screen.
+                        (None, _) if self.qemu.places_anywhere => {
+                            if let Some((x, y)) = self.place(m.screen as usize, m.x, m.y) {
+                                let range = u32::from(tablet::ABS_MAX) + 1;
+                                self.qemu.move_in(x.into(), y.into(), range, range).await?;
+                            }
                         }
                         // The QEMU tablet: the first screen only.
                         (None, _) if m.screen == 0 => self.qemu.move_to(m.x, m.y).await?,
@@ -308,7 +319,8 @@ impl ViewerInput {
             return Ok(());
         }
         let path = self.path();
-        if path == Path::Tablet && self.out_of_reach {
+        let placed = path == Path::Tablet || (path == Path::Qemu && self.qemu_places());
+        if placed && self.out_of_reach {
             debug!(?button, "press out of the tablet's reach");
             return Ok(());
         }
@@ -345,7 +357,13 @@ impl ViewerInput {
                     tablet.send(tablet::Event::Buttons(self.tablet_buttons));
                 }
             }
-            Path::Qemu => self.qemu.button(button, down).await?,
+            Path::Qemu => {
+                if self.qemu_places() {
+                    // As with the server's tablet: where the guest drew it is a sample.
+                    self.observe();
+                }
+                self.qemu.button(button, down).await?
+            }
         }
         Ok(())
     }
@@ -380,6 +398,10 @@ impl ViewerInput {
                     horizontal: horizontal as i8,
                 });
             }
+            return Ok(());
+        }
+        if self.qemu_places() && self.out_of_reach {
+            self.wheel = (0, 0);
             return Ok(());
         }
         while self.wheel.1 >= NOTCH {
