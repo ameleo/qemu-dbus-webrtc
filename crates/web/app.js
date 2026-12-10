@@ -1135,8 +1135,8 @@ function guestScale(v) {
 }
 
 // The guest pointer. Absolute (the guest places it where the user points): drawn by the browser
-// as its own cursor over each screen's video. Relative (the guest only takes moves: no tablet, no
-// guest agent): this page holds the system pointer (Pointer Lock) once the user clicks the
+// as its own cursor over each screen's video. Relative (the guest only takes moves: no tablet):
+// this page holds the system pointer (Pointer Lock) once the user clicks the
 // screen, sends its moves, and draws the guest pointer where the guest puts it.
 // PointerUpdate: shape = 1, visible = 2, screen = 3, position = 4; PointerShape: width, height,
 // hot_x, hot_y, rgba; PointerPosition: x, y.

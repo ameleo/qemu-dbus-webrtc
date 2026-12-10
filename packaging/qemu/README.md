@@ -15,7 +15,7 @@ for p in /path/to/qemu-dbus-webrtc/packaging/qemu/*.patch; do patch -p1 < "$p"; 
 | 0002 `ui/dbus: don't assert on tex_id ...` | QEMU aborts when a guest resets a GL virtio-gpu (a Windows display driver reloaded). | Local. |
 | 0003 `virtio-gpu: give each output its own EDID serial number` | All screens have the same EDID identity: Windows cannot tell them apart. | Local. |
 | 0004 `hw/display/edid: fit the range limits to the preferred mode` | At the default 75 Hz, a 3840x2160 screen is outside the EDID's horizontal rate limit (168 kHz against 160): Windows can drop the mode asked for. | Local. |
-| 0005 `ui/dbus: add Mouse.SetAbsPositionIn` | Without the guest agent, the pointer reaches the first screen only: `SetAbsPosition` takes a position in one console. The server uses the new method when QEMU has it (see `docs/guests.md`). | Local; to be proposed upstream. |
+| 0005 `ui/dbus: add Mouse.SetAbsPositionIn` | The pointer reaches the first screen only: `SetAbsPosition` takes a position in one console. The server uses the new method when QEMU has it (see `docs/guests.md`). | Local; to be proposed upstream. |
 
 The EDID that 0003 and 0004 generate can be checked with QEMU's `build/qemu-edid -x <width>
 -y <height>`.

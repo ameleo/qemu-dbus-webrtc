@@ -102,18 +102,16 @@ filter checks each interface of a composite device, and a camera's are video, cl
 </redirfilter>
 ```
 
-## The pointer without the guest agent
+## The pointer
 
-With several screens, the guest agent places the pointer: it reads the layout the guest has and
-moves the pointer to the right pixel of the right screen. Without the agent, QEMU's own tablet
-only reaches one screen. Yet the agent is not always there: before the user logs on, on the
-Windows secure desktop (Ctrl+Alt+Del, UAC prompts), while it starts or restarts, or in a guest
-that has none.
+The pointer goes through QEMU's tablet, not the guest agent: the agent is not always there
+(before the user logs on, on the Windows secure desktop for Ctrl+Alt+Del and UAC prompts, while
+it starts or restarts, in a guest that has none), and the pointer must work everywhere, as on a
+physical PC.
 
-QEMU's D-Bus `SetAbsPosition` takes a position in one console's surface. With QEMU patch 0005
-(`packaging/qemu`), `SetAbsPositionIn` takes a position spread over the tablet's whole range,
-and the server uses it whenever the agent is not connected: the tablet then reaches every
-screen. The guest spreads the tablet over its whole desktop, as the user laid the screens out;
+QEMU's D-Bus `SetAbsPosition` takes a position in one console's surface, so it only reaches one
+screen. With QEMU patch 0005 (`packaging/qemu`), `SetAbsPositionIn` takes a position spread over
+the tablet's whole range, and the server uses it: the tablet then reaches every screen. The guest spreads the tablet over its whole desktop, as the user laid the screens out;
 the server learns that layout from where the guest then draws its pointer, and follows it when
 the user changes it. The guest's layout is the reference, as on a physical PC. The server logs
 `pointer places_anywhere=true` when a VM's QEMU has the method.
