@@ -30,6 +30,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use super::usbredir::{
+    OUR_CAPS, Packet, encode, hello, packet, status, string_descriptor, take_packets,
+};
 use anyhow::{Result, bail};
 use qdw_video_vaapi::H264Decoder;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -192,134 +195,6 @@ pub fn control_value(value: &qdw_protocol::v1::CameraControlValue) -> Option<Con
         mode: u8::try_from(value.mode).ok()?,
         value: value.value,
     })
-}
-
-// --- usbredir ---------------------------------------------------------------------------------
-
-mod packet {
-    pub const HELLO: u32 = 0;
-    pub const DEVICE_CONNECT: u32 = 1;
-    pub const RESET: u32 = 3;
-    pub const INTERFACE_INFO: u32 = 4;
-    pub const EP_INFO: u32 = 5;
-    pub const SET_CONFIGURATION: u32 = 6;
-    pub const GET_CONFIGURATION: u32 = 7;
-    pub const CONFIGURATION_STATUS: u32 = 8;
-    pub const SET_ALT_SETTING: u32 = 9;
-    pub const GET_ALT_SETTING: u32 = 10;
-    pub const ALT_SETTING_STATUS: u32 = 11;
-    pub const START_ISO_STREAM: u32 = 12;
-    pub const STOP_ISO_STREAM: u32 = 13;
-    pub const ISO_STREAM_STATUS: u32 = 14;
-    pub const START_INTERRUPT_RECEIVING: u32 = 15;
-    pub const STOP_INTERRUPT_RECEIVING: u32 = 16;
-    pub const INTERRUPT_RECEIVING_STATUS: u32 = 17;
-    pub const ALLOC_BULK_STREAMS: u32 = 18;
-    pub const FREE_BULK_STREAMS: u32 = 19;
-    pub const BULK_STREAMS_STATUS: u32 = 20;
-    pub const CANCEL_DATA_PACKET: u32 = 21;
-    pub const FILTER_REJECT: u32 = 22;
-    pub const CONTROL_PACKET: u32 = 100;
-    pub const BULK_PACKET: u32 = 101;
-}
-
-mod status {
-    pub const SUCCESS: u8 = 0;
-    pub const CANCELLED: u8 = 1;
-    pub const INVAL: u8 = 2;
-    pub const STALL: u8 = 4;
-}
-
-/// Capabilities, as bit numbers. QEMU attaches a device to an xHCI controller only if the
-/// usb-host has the last three.
-mod cap {
-    pub const CONNECT_DEVICE_VERSION: u32 = 1;
-    pub const EP_INFO_MAX_PACKET_SIZE: u32 = 4;
-    pub const IDS_64BITS: u32 = 5;
-    pub const BULK_LENGTH_32BITS: u32 = 6;
-}
-
-const OUR_CAPS: u32 = 1 << cap::CONNECT_DEVICE_VERSION
-    | 1 << cap::EP_INFO_MAX_PACKET_SIZE
-    | 1 << cap::IDS_64BITS
-    | 1 << cap::BULK_LENGTH_32BITS;
-
-/// A packet of the usb-guest.
-#[derive(Debug, PartialEq)]
-struct Packet {
-    kind: u32,
-    id: u64,
-    body: Vec<u8>,
-}
-
-/// The largest packet taken from the usb-guest: it sends control transfers (at most 64 KiB)
-/// and requests, never bulk data, to a camera.
-const MAX_PACKET: usize = 70_000;
-
-/// The packets in `buffer`, taken out of it as they are whole. `ids64`: whether the header has
-/// a 64-bit id, which both sides agree on in their hellos; until then, 32 bits.
-fn take_packets(buffer: &mut Vec<u8>, ids64: &mut bool, ours: u32) -> Result<Vec<Packet>> {
-    let mut packets = Vec::new();
-    let mut at = 0;
-    loop {
-        let header = if *ids64 { 16 } else { 12 };
-        if buffer.len() - at < header {
-            break;
-        }
-        let word = |i: usize| u32::from_le_bytes(buffer[at + i..at + i + 4].try_into().unwrap());
-        let kind = word(0);
-        let length = word(4) as usize;
-        if length > MAX_PACKET {
-            bail!("usbredir packet of {length} bytes");
-        }
-        let id = if *ids64 {
-            u64::from_le_bytes(buffer[at + 8..at + 16].try_into().unwrap())
-        } else {
-            u64::from(word(8))
-        };
-        if buffer.len() - at - header < length {
-            break;
-        }
-        let body = buffer[at + header..at + header + length].to_vec();
-        at += header + length;
-        if kind == packet::HELLO {
-            let theirs = body
-                .get(64..68)
-                .map_or(0, |c| u32::from_le_bytes(c.try_into().unwrap()));
-            // Every packet after the hellos: they come first both ways.
-            *ids64 = theirs & ours & (1 << cap::IDS_64BITS) != 0;
-            for needed in [cap::EP_INFO_MAX_PACKET_SIZE, cap::BULK_LENGTH_32BITS] {
-                if theirs & (1 << needed) == 0 {
-                    bail!("the usb-guest lacks usbredir capability {needed}");
-                }
-            }
-        }
-        packets.push(Packet { kind, id, body });
-    }
-    buffer.drain(..at);
-    Ok(packets)
-}
-
-/// A packet for the usb-guest.
-fn encode(kind: u32, id: u64, ids64: bool, body: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(16 + body.len());
-    out.extend_from_slice(&kind.to_le_bytes());
-    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
-    if ids64 {
-        out.extend_from_slice(&id.to_le_bytes());
-    } else {
-        out.extend_from_slice(&(id as u32).to_le_bytes());
-    }
-    out.extend_from_slice(body);
-    out
-}
-
-fn hello() -> Vec<u8> {
-    let mut body = vec![0u8; 64];
-    let version = concat!("qemu-dbus-webrtc ", env!("CARGO_PKG_VERSION"));
-    body[..version.len()].copy_from_slice(version.as_bytes());
-    body.extend_from_slice(&OUR_CAPS.to_le_bytes());
-    encode(packet::HELLO, 0, false, &body)
 }
 
 // --- the device's descriptors ---------------------------------------------------------------
@@ -546,15 +421,6 @@ fn configuration_descriptor(
     // Two interfaces, configuration 1, no string, bus powered, 500 mA.
     d.extend_from_slice(&[2, 1, 0, 0x80, 250]);
     d.extend_from_slice(&body);
-    d
-}
-
-fn string_descriptor(text: &str) -> Vec<u8> {
-    let units: Vec<u16> = text.encode_utf16().take(126).collect();
-    let mut d = vec![(2 + units.len() * 2) as u8, 3];
-    for unit in units {
-        d.extend_from_slice(&unit.to_le_bytes());
-    }
     d
 }
 
@@ -1743,34 +1609,6 @@ mod tests {
             u32::from_le_bytes(d[frame + 17..frame + 21].try_into().unwrap()),
             640 * 480 * 3 / 2
         );
-    }
-
-    #[test]
-    fn packets_come_whole() {
-        let mut ids64 = false;
-        let mut hello_body = vec![0u8; 64];
-        hello_body.extend_from_slice(&OUR_CAPS.to_le_bytes());
-        let mut wire = encode(packet::HELLO, 0, false, &hello_body);
-        wire.extend(encode(packet::GET_CONFIGURATION, 7, true, &[]));
-        let mut buffer = wire[..20].to_vec();
-        assert!(
-            take_packets(&mut buffer, &mut ids64, OUR_CAPS)
-                .unwrap()
-                .is_empty()
-        );
-        buffer.extend_from_slice(&wire[20..]);
-        let packets = take_packets(&mut buffer, &mut ids64, OUR_CAPS).unwrap();
-        assert!(ids64);
-        assert_eq!(packets.len(), 2);
-        assert_eq!(
-            packets[1],
-            Packet {
-                kind: packet::GET_CONFIGURATION,
-                id: 7,
-                body: vec![]
-            }
-        );
-        assert!(buffer.is_empty());
     }
 
     fn control(

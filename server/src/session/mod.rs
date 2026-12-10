@@ -8,6 +8,7 @@ pub mod http;
 pub mod input;
 pub mod layout;
 pub mod peer;
+pub mod placement;
 pub mod pointer;
 pub mod shared;
 pub mod signalling;

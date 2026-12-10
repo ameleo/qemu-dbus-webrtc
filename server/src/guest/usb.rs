@@ -33,6 +33,7 @@ use tokio::net::UnixStream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tracing::{debug, info, warn};
 
+use super::tablet::Tablet;
 use crate::host::audit;
 
 /// The most bytes of a device QEMU wrote that wait for the client's connection to take them.
@@ -126,6 +127,29 @@ impl Usb {
                 0
             }
         }
+    }
+
+    /// A tablet for the pointer on every screen, on a free slot: none if there is none. It
+    /// stays in the guest while a [`Tablet`] of it is kept.
+    pub async fn tablet(self: &Arc<Self>) -> Option<Tablet> {
+        let (taken, stream) = match self.plug().await {
+            Ok(Some(plugged)) => plugged,
+            Ok(None) => {
+                info!("tablet not plugged: no free USB slot");
+                return None;
+            }
+            Err(e) => {
+                warn!(error = %format!("{e:#}"), "tablet not plugged");
+                return None;
+            }
+        };
+        info!(slot = taken.id, "tablet plugged");
+        let (tablet, play) = super::tablet::start(stream);
+        tokio::spawn(async move {
+            play.await;
+            drop(taken);
+        });
+        Some(tablet)
     }
 
     /// The devices of a viewer: none unless it may attach some (`allowed`: the user, not a
