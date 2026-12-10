@@ -88,8 +88,7 @@ A slot nobody uses is not on the guest's USB bus. Slots may also be added to a r
 (`virsh attach-device --live`): the server looks them up each time a device comes.
 
 The client's cameras take these slots too, one per camera, as USB webcams (UVC) that the server
-emulates: give the VM a slot for each camera a user may bring, besides their USB devices. So does
-the pointer's tablet, one slot while the user is connected (see below).
+emulates: give the VM a slot for each camera a user may bring, besides their USB devices.
 
 To restrict what the guest may take, add a `<redirfilter>`: QEMU checks each device against it,
 from the device's own descriptors. For example, YubiKeys and the client's cameras only (the
@@ -99,12 +98,9 @@ filter checks each interface of a composite device, and a camera's are video, cl
 <redirfilter>
   <usbdev vendor='0x1050' allow='yes'/>
   <usbdev class='0x0e' allow='yes'/>
-  <usbdev vendor='0x46f4' product='0x0101' allow='yes'/>
   <usbdev allow='no'/>
 </redirfilter>
 ```
-
-The third rule lets the pointer's tablet in (a HID device, class `0x03`).
 
 ## The pointer without the guest agent
 
@@ -114,19 +110,31 @@ only reaches one screen. Yet the agent is not always there: before the user logs
 Windows secure desktop (Ctrl+Alt+Del, UAC prompts), while it starts or restarts, or in a guest
 that has none.
 
-So the server also plugs a USB absolute tablet into one of the VM's `usb-redir` slots while the
-user is connected, and 30 seconds after they leave so that a client that reconnects finds the
-pointer as it was, and moves the pointer with it whenever the agent is not connected. The guest
-takes it with its own HID driver: nothing to install on Linux. The guest spreads the tablet over
-its whole desktop, as the user laid the screens out; the server learns that layout from where the
-guest then draws its pointer, and follows it when the user changes it. The guest's layout is the
-reference, as on a physical PC.
+QEMU's D-Bus `SetAbsPosition` takes a position in one console's surface. With QEMU patch 0005
+(`packaging/qemu`), `SetAbsPositionIn` takes a position spread over the tablet's whole range,
+and the server uses it whenever the agent is not connected: the tablet then reaches every
+screen. The guest spreads the tablet over its whole desktop, as the user laid the screens out;
+the server learns that layout from where the guest then draws its pointer, and follows it when
+the user changes it. The guest's layout is the reference, as on a physical PC. The server logs
+`pointer places_anywhere=true` when a VM's QEMU has the method.
 
-Windows maps an absolute mouse to the primary screen only, so without more, the other screens are
-out of the tablet's reach there (the pointer still lands right on the primary screen). A small
-mouse filter driver that marks the tablet's moves as relative to the virtual desktop
+Give the VM a USB tablet, and no virtio one: QEMU sends the pointer to the absolute device the
+guest took last, so with both, it may go to either. The tablet takes a port of the USB
+controller, besides the `usb-redir` slots:
+
+```xml
+<controller type='usb' model='qemu-xhci' ports='9'/>
+<input type='tablet' bus='usb'>
+  <address type='usb' bus='0' port='9'/>
+</input>
+```
+
+The guest takes it with its own HID driver: nothing to install on Linux. Windows maps an absolute
+mouse to the primary screen only, so without more, the other screens are out of the tablet's
+reach there (the pointer still lands right on the primary screen). A small mouse filter driver
+on the tablet (`HID\VID_0627&PID_0001`) that marks its moves as relative to the virtual desktop
 (`MOUSE_VIRTUAL_DESKTOP`) lifts that limit; being a driver, it loads at boot, before any agent.
 
 On Linux, the kernel's joystick driver takes an absolute mouse with more than three buttons for
-a joystick (`joydev_dev_is_absolute_mouse`), so the tablet, which has back and forward buttons,
-also gets a legacy `/dev/input/js*` node.
+a joystick (`joydev_dev_is_absolute_mouse`), so the tablet, which has five buttons, also gets a
+legacy `/dev/input/js*` node.

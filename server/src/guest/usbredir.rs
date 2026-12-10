@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! The usb-host side of usbredir, for the devices the server plays itself on a usb-redir slot
-//! (a camera, a tablet): the packet framing and the hellos. It follows the protocol
+//! (a camera): the packet framing and the hellos. It follows the protocol
 //! description, version 0.7 (usbredir's usb-redirection-protocol.md).
 
 use anyhow::{Result, bail};
@@ -31,7 +31,6 @@ pub mod packet {
     pub const FILTER_REJECT: u32 = 22;
     pub const CONTROL_PACKET: u32 = 100;
     pub const BULK_PACKET: u32 = 101;
-    pub const INTERRUPT_PACKET: u32 = 103;
 }
 
 pub mod status {
@@ -64,7 +63,7 @@ pub struct Packet {
 }
 
 /// The largest packet taken from the usb-guest: it sends control transfers (at most 64 KiB)
-/// and requests, never bulk data, to the devices played here (a camera, a tablet).
+/// and requests, never bulk data, to the devices played here (a camera).
 const MAX_PACKET: usize = 70_000;
 
 /// The packets in `buffer`, taken out of it as they are whole. `ids64`: whether the header has

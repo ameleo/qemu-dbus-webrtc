@@ -4,8 +4,8 @@
 //!
 //! The pointer goes through the guest agent when there is one: it places it on each guest
 //! screen, where the QEMU tablet knows one surface only, and scrolls by fractions of a notch.
-//! Without the agent, the server's own tablet once the guest took it, on every screen it reaches
-//! ([`crate::session::placement`]); otherwise the QEMU tablet, on the first screen.
+//! Without the agent, the QEMU tablet: on every screen it reaches when QEMU takes a position over
+//! its whole range ([`crate::session::placement`]), otherwise on the first screen.
 //!
 //! What is pressed is tracked, so that a viewer that goes away leaves no key or button stuck.
 
@@ -20,8 +20,7 @@ use qdw_qemu::input::{self as qemu, CAPS_LOCK, NUM_LOCK, SCROLL_LOCK};
 use tokio::sync::watch;
 use tracing::{debug, info};
 
-use crate::guest::tablet::{self, Tablet};
-use crate::session::placement::{Placement, Seen};
+use crate::session::placement::{ABS_MAX, Placement, Seen};
 use crate::session::pointer::Pointer;
 
 /// A wheel notch, in the units of `Wheel` messages.
@@ -109,7 +108,6 @@ pub async fn follow_mode(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Path {
     Agent,
-    Tablet,
     Qemu,
 }
 
@@ -121,14 +119,10 @@ pub struct ViewerInput {
     heads: Vec<u32>,
     keys: HashSet<u32>,
     /// The buttons down, each with where its press went: its release goes there too, whatever
-    /// places the pointer since (the agent connected, the tablet came).
+    /// places the pointer since (the agent connected or left).
     buttons: HashMap<qemu::Button, Path>,
     /// Wheel rotation not yet sent, less than a notch.
     wheel: (i32, i32),
-    /// The server's tablet, if one is plugged for this viewer.
-    tablet: Option<Tablet>,
-    /// Its buttons down.
-    tablet_buttons: u8,
     /// The last move was for a pixel out of the tablet's reach: the pointer is elsewhere, so
     /// presses and the wheel are not sent.
     out_of_reach: bool,
@@ -143,7 +137,6 @@ impl ViewerInput {
         qemu: qemu::Input,
         agent: AgentMouse,
         heads: Vec<u32>,
-        tablet: Option<Tablet>,
         pointers: watch::Receiver<Vec<Pointer>>,
         sizes: watch::Receiver<Vec<(u32, u32)>>,
         placement: Arc<Mutex<Placement>>,
@@ -155,21 +148,11 @@ impl ViewerInput {
             keys: HashSet::new(),
             buttons: HashMap::new(),
             wheel: (0, 0),
-            tablet,
-            tablet_buttons: 0,
             out_of_reach: false,
             pointers,
             sizes,
             placement,
         }
-    }
-
-    /// The server's tablet, if the pointer goes through it now: no agent, and the guest took it.
-    fn tablet(&self) -> Option<Tablet> {
-        self.tablet
-            .as_ref()
-            .filter(|t| t.ready() && self.agent.get().is_none())
-            .cloned()
     }
 
     /// Tell the placement the screens now and where the guest draws its pointer.
@@ -228,20 +211,14 @@ impl ViewerInput {
                 Some(Event::Key(key)) => self.key(&key).await?,
                 Some(Event::PointerMove(m)) => {
                     let head = self.heads.get(m.screen as usize).copied();
-                    let tablet = self.tablet();
                     match (self.agent.get(), head) {
                         (Some(mouse), Some(head)) => {
                             mouse.set_abs_position(head, m.x, m.y).await?;
                         }
-                        (None, _) if let Some(tablet) = tablet => {
-                            if let Some((x, y)) = self.place(m.screen as usize, m.x, m.y) {
-                                tablet.send(tablet::Event::Move { x, y });
-                            }
-                        }
                         // QEMU's tablet over its whole range: every screen.
                         (None, _) if self.qemu.places_anywhere => {
                             if let Some((x, y)) = self.place(m.screen as usize, m.x, m.y) {
-                                let range = u32::from(tablet::ABS_MAX) + 1;
+                                let range = u32::from(ABS_MAX) + 1;
                                 self.qemu.move_in(x.into(), y.into(), range, range).await?;
                             }
                         }
@@ -301,8 +278,6 @@ impl ViewerInput {
     fn path(&self) -> Path {
         if self.agent.get().is_some() {
             Path::Agent
-        } else if self.tablet().is_some() {
-            Path::Tablet
         } else {
             Path::Qemu
         }
@@ -319,8 +294,7 @@ impl ViewerInput {
             return Ok(());
         }
         let path = self.path();
-        let placed = path == Path::Tablet || (path == Path::Qemu && self.qemu_places());
-        if placed && self.out_of_reach {
+        if self.qemu_places() && self.out_of_reach {
             debug!(?button, "press out of the tablet's reach");
             return Ok(());
         }
@@ -337,29 +311,9 @@ impl ViewerInput {
                 Some(mouse) => mouse.release(button as u32).await?,
                 None => {}
             },
-            Path::Tablet => {
-                let bit = match button {
-                    qemu::Button::Left => tablet::button::LEFT,
-                    qemu::Button::Right => tablet::button::RIGHT,
-                    qemu::Button::Middle => tablet::button::MIDDLE,
-                    qemu::Button::Side => tablet::button::BACK,
-                    qemu::Button::Extra => tablet::button::FORWARD,
-                    _ => 0,
-                };
-                if down {
-                    self.tablet_buttons |= bit;
-                } else {
-                    self.tablet_buttons &= !bit;
-                }
-                // A click comes after the pointer stopped: where the guest drew it is a sample.
-                self.observe();
-                if let Some(tablet) = &self.tablet {
-                    tablet.send(tablet::Event::Buttons(self.tablet_buttons));
-                }
-            }
             Path::Qemu => {
                 if self.qemu_places() {
-                    // As with the server's tablet: where the guest drew it is a sample.
+                    // A click comes after the pointer stopped: where the guest drew it is a sample.
                     self.observe();
                 }
                 self.qemu.button(button, down).await?
@@ -384,22 +338,6 @@ impl ViewerInput {
         // The rest of the last steps is less than a notch: no overflow.
         self.wheel.0 += dx;
         self.wheel.1 += dy;
-        if let Some(tablet) = self.tablet() {
-            if self.out_of_reach {
-                self.wheel = (0, 0);
-                return Ok(());
-            }
-            // Whole notches, at most 20 of them a step: within the report's -127 to 127.
-            let (horizontal, vertical) = (self.wheel.0 / NOTCH, self.wheel.1 / NOTCH);
-            self.wheel = (self.wheel.0 % NOTCH, self.wheel.1 % NOTCH);
-            if horizontal != 0 || vertical != 0 {
-                tablet.send(tablet::Event::Wheel {
-                    vertical: vertical as i8,
-                    horizontal: horizontal as i8,
-                });
-            }
-            return Ok(());
-        }
         if self.qemu_places() && self.out_of_reach {
             self.wheel = (0, 0);
             return Ok(());

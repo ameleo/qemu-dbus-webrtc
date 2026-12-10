@@ -49,7 +49,7 @@ pub struct Shared {
     /// The guest's microphone.
     pub mic: Arc<Mic>,
     pub requests: mpsc::UnboundedSender<Request>,
-    /// The keyboard, and the QEMU tablet of the first screen.
+    /// The keyboard, and the QEMU tablet.
     pub input: qdw_qemu::input::Input,
     /// The pointer through the guest agent, on every screen.
     pub agent_mouse: AgentMouse,

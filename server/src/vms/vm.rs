@@ -324,8 +324,8 @@ async fn start_in(
     ));
     // How the guest takes the pointer: relative without its agent nor a tablet.
     let input = qdw_qemu::input::Input::new(&vm_connection, first).await?;
-    // Without the agent, the pointer reaches every screen through QEMU, else the server's
-    // tablet.
+    // Without the agent, whether the pointer reaches every screen through QEMU's tablet, or
+    // the first one only.
     info!(places_anywhere = input.places_anywhere, "pointer");
     let (mode_tx, pointer_mode) = tokio::sync::watch::channel(false);
     // Each screen's latency on the server over the last second, for the clients.

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! Where the tablet's absolute position lands on the guest's screens ([`crate::guest::tablet`]).
+//! Where the absolute position of QEMU's tablet lands on the guest's screens, given over the
+//! device's whole range (`SetAbsPositionIn`).
 //!
 //! A guest spreads an absolute pointing device over its desktop as it lays its screens out,
 //! which the host does not see. So the server starts from the layout guests make on their own,
@@ -19,12 +20,15 @@
 //! pixels, both ways: its place in the guest's desktop, whatever the user arranged, and its
 //! scale. A screen of which the guest drew no pointer yet keeps the layout of guests, unless a
 //! screen known from its samples takes the position there: Windows spreads the device over its
-//! primary screen alone, and the others are then out of its reach.
+//! primary screen alone, without a filter driver that marks its moves for the whole desktop,
+//! and the others are then out of its reach.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use crate::guest::tablet::ABS_MAX;
+/// The largest value of QEMU's absolute pointing device, each way (`INPUT_EVENT_ABS_MAX` in QEMU's
+/// `include/ui/input.h`).
+pub const ABS_MAX: u16 = 0x7FFF;
 
 /// The device's values, each way: `ABS_MAX + 1`.
 const RANGE: f64 = ABS_MAX as f64 + 1.0;
