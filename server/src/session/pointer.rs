@@ -16,12 +16,15 @@ pub struct Pointer {
     /// as QEMU gives it (its SPICE display adds the hot spot to it), so negative near the top
     /// and the left of the screen.
     pub position: Option<(i32, i32)>,
+    /// When the guest last set it (`MouseSet`), even where it was: a screen's pointer the guest
+    /// stopped setting keeps its old position, visible.
+    pub set_at: Option<std::time::Instant>,
 }
 
 impl Pointer {
     /// Where its hot spot is on the screen, as the clients take it: the corner of its shape
     /// plus the shape's hot spot.
-    fn hot_spot(&self) -> Option<(u32, u32)> {
+    pub fn hot_spot(&self) -> Option<(u32, u32)> {
         let (x, y) = self.position?;
         let (hot_x, hot_y) = self
             .shape
@@ -157,6 +160,7 @@ mod tests {
                 shape: Some(shape.clone()),
                 visible: true,
                 position: Some((x - 4, -1)),
+                set_at: None,
             }]
         };
         let mut sent = Sent::default();

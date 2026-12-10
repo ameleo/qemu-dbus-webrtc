@@ -88,7 +88,8 @@ A slot nobody uses is not on the guest's USB bus. Slots may also be added to a r
 (`virsh attach-device --live`): the server looks them up each time a device comes.
 
 The client's cameras take these slots too, one per camera, as USB webcams (UVC) that the server
-emulates: give the VM a slot for each camera a user may bring, besides their USB devices.
+emulates: give the VM a slot for each camera a user may bring, besides their USB devices. So does
+the pointer's tablet, one slot while the user is connected (see below).
 
 To restrict what the guest may take, add a `<redirfilter>`: QEMU checks each device against it,
 from the device's own descriptors. For example, YubiKeys and the client's cameras only (the
@@ -98,6 +99,34 @@ filter checks each interface of a composite device, and a camera's are video, cl
 <redirfilter>
   <usbdev vendor='0x1050' allow='yes'/>
   <usbdev class='0x0e' allow='yes'/>
+  <usbdev vendor='0x46f4' product='0x0101' allow='yes'/>
   <usbdev allow='no'/>
 </redirfilter>
 ```
+
+The third rule lets the pointer's tablet in (a HID device, class `0x03`).
+
+## The pointer without the guest agent
+
+With several screens, the guest agent places the pointer: it reads the layout the guest has and
+moves the pointer to the right pixel of the right screen. Without the agent, QEMU's own tablet
+only reaches one screen. Yet the agent is not always there: before the user logs on, on the
+Windows secure desktop (Ctrl+Alt+Del, UAC prompts), while it starts or restarts, or in a guest
+that has none.
+
+So the server also plugs a USB absolute tablet into one of the VM's `usb-redir` slots while the
+user is connected, and 30 seconds after they leave so that a client that reconnects finds the
+pointer as it was, and moves the pointer with it whenever the agent is not connected. The guest
+takes it with its own HID driver: nothing to install on Linux. The guest spreads the tablet over
+its whole desktop, as the user laid the screens out; the server learns that layout from where the
+guest then draws its pointer, and follows it when the user changes it. The guest's layout is the
+reference, as on a physical PC.
+
+Windows maps an absolute mouse to the primary screen only, so without more, the other screens are
+out of the tablet's reach there (the pointer still lands right on the primary screen). A small
+mouse filter driver that marks the tablet's moves as relative to the virtual desktop
+(`MOUSE_VIRTUAL_DESKTOP`) lifts that limit; being a driver, it loads at boot, before any agent.
+
+On Linux, the kernel's joystick driver takes an absolute mouse with more than three buttons for
+a joystick (`joydev_dev_is_absolute_mouse`), so the tablet, which has back and forward buttons,
+also gets a legacy `/dev/input/js*` node.

@@ -351,6 +351,7 @@ async fn start_in(
         clipboard: clipboard.clone(),
         printers: printers.clone(),
         usb,
+        placement: Arc::default(),
         layout: layout.clone(),
         user: Default::default(),
         agent,
@@ -781,6 +782,7 @@ async fn start_in(
                     let position = Some((x, y));
                     pointer_tx.send_if_modified(|pointers| {
                         let pointer = &mut pointers[screen];
+                        pointer.set_at = Some(Instant::now());
                         let shown = std::mem::replace(&mut pointer.visible, visible) != visible;
                         let moved = std::mem::replace(&mut pointer.position, position) != position;
                         shown || (relative && moved)

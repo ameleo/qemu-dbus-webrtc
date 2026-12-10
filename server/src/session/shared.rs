@@ -64,6 +64,9 @@ pub struct Shared {
     pub printers: Arc<Printers>,
     /// The VM's usb-redir slots, for the user's USB devices.
     pub usb: Arc<crate::guest::usb::Usb>,
+    /// Where the tablet's pointer lands on the guest's screens, as learned: the guest's layout,
+    /// kept from a viewer to the next.
+    pub placement: Arc<std::sync::Mutex<crate::session::placement::Placement>>,
     /// The size and place of the guest's screens.
     pub layout: Arc<Layout>,
     /// The user of the session.

@@ -33,6 +33,7 @@ use tokio::net::UnixStream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tracing::{debug, info, warn};
 
+use super::tablet::Tablet;
 use crate::host::audit;
 
 /// The most bytes of a device QEMU wrote that wait for the client's connection to take them.
@@ -54,8 +55,77 @@ pub struct Usb {
     /// [`CAMERA_KEPT`], by account and camera name: the account's next viewer that announces
     /// the same camera takes them back.
     parked: Mutex<HashMap<(String, String), Parked>>,
-    /// The generation of the next camera parked, so that an expiry removes only its own.
+    /// The generation of the next camera parked, so that an expiry removes only its own; also
+    /// of the next tablet plugged and its holders.
     parkings: AtomicU64,
+    /// The pointer's tablet, while a viewer holds it and for [`TABLET_KEPT`] after the last
+    /// one left.
+    tablet: Mutex<Option<KeptTablet>>,
+    /// Held while a tablet is plugged: two viewers at once get the same one.
+    tablet_plugging: tokio::sync::Mutex<()>,
+}
+
+/// How long the pointer's tablet stays in the guest after its last viewer left: a client that
+/// comes back finds the pointer as it was, without the guest taking a new device.
+const TABLET_KEPT: Duration = Duration::from_secs(30);
+
+/// The pointer's tablet and how many viewers hold it.
+struct KeptTablet {
+    /// Told apart from a tablet plugged later: a hold or an expiry of this one leaves that one
+    /// alone.
+    generation: u64,
+    tablet: Tablet,
+    holders: usize,
+    /// The task that unplugs it once no viewer came back.
+    expiry: Option<tokio::task::AbortHandle>,
+}
+
+/// A viewer's hold on the pointer's tablet: kept in the guest while held.
+pub struct TabletHold {
+    usb: Arc<Usb>,
+    /// Of this holder, whose buttons are its own.
+    tablet: Tablet,
+    generation: u64,
+}
+
+impl TabletHold {
+    pub fn tablet(&self) -> Tablet {
+        self.tablet.clone()
+    }
+}
+
+impl Drop for TabletHold {
+    fn drop(&mut self) {
+        let mut kept = self.usb.tablet.lock().unwrap();
+        // A tablet that replaced this one is not this hold's.
+        let Some(tablet) = kept
+            .as_mut()
+            .filter(|tablet| tablet.generation == self.generation)
+        else {
+            return;
+        };
+        tablet.holders -= 1;
+        if tablet.holders > 0 {
+            return;
+        }
+        info!("tablet kept for its client to come back");
+        let usb = self.usb.clone();
+        let generation = self.generation;
+        let expiry = tokio::spawn(async move {
+            tokio::time::sleep(TABLET_KEPT).await;
+            let mut kept = usb.tablet.lock().unwrap();
+            // Held again since, or another tablet now: it stays.
+            if kept
+                .as_ref()
+                .is_some_and(|t| t.generation == generation && t.holders == 0)
+            {
+                info!("tablet unplugged: its client did not come back");
+                // Its task ends with the last of its handles.
+                *kept = None;
+            }
+        });
+        tablet.expiry = Some(expiry.abort_handle());
+    }
 }
 
 /// How long a camera stays in the guest after its viewer left (the client closed, the link
@@ -113,6 +183,8 @@ impl Usb {
             taken: Mutex::default(),
             parked: Mutex::default(),
             parkings: AtomicU64::new(0),
+            tablet: Mutex::default(),
+            tablet_plugging: tokio::sync::Mutex::default(),
         })
     }
 
@@ -126,6 +198,64 @@ impl Usb {
                 0
             }
         }
+    }
+
+    /// The tablet for the pointer on every screen: the one in the guest already, if it still
+    /// plays, otherwise one on a free slot; none if there is none.
+    pub async fn tablet(self: &Arc<Self>) -> Option<TabletHold> {
+        let _plugging = self.tablet_plugging.lock().await;
+        let hold = |kept: &mut KeptTablet| {
+            kept.holders += 1;
+            if let Some(expiry) = kept.expiry.take() {
+                expiry.abort();
+            }
+            TabletHold {
+                usb: self.clone(),
+                tablet: kept
+                    .tablet
+                    .for_holder(self.parkings.fetch_add(1, Ordering::Relaxed)),
+                generation: kept.generation,
+            }
+        };
+        {
+            let mut kept = self.tablet.lock().unwrap();
+            match kept.as_mut() {
+                Some(tablet) if tablet.tablet.alive() => return Some(hold(tablet)),
+                // Its slot closed: another one.
+                Some(dead) => {
+                    if let Some(expiry) = dead.expiry.take() {
+                        expiry.abort();
+                    }
+                    *kept = None;
+                }
+                None => {}
+            }
+        }
+        let (taken, stream) = match self.plug().await {
+            Ok(Some(plugged)) => plugged,
+            Ok(None) => {
+                info!("tablet not plugged: no free USB slot");
+                return None;
+            }
+            Err(e) => {
+                warn!(error = %format!("{e:#}"), "tablet not plugged");
+                return None;
+            }
+        };
+        info!(slot = taken.id, "tablet plugged");
+        let (tablet, play) = super::tablet::start(stream);
+        tokio::spawn(async move {
+            play.await;
+            drop(taken);
+        });
+        let mut kept = self.tablet.lock().unwrap();
+        let kept = kept.insert(KeptTablet {
+            generation: self.parkings.fetch_add(1, Ordering::Relaxed),
+            tablet,
+            holders: 0,
+            expiry: None,
+        });
+        Some(hold(kept))
     }
 
     /// The devices of a viewer: none unless it may attach some (`allowed`: the user, not a

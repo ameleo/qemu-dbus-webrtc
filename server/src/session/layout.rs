@@ -100,6 +100,11 @@ impl Layout {
         self.wanted.subscribe()
     }
 
+    /// The size each guest screen shows at, by screen, as it changes: 0 by 0 for a screen off.
+    pub fn shown_sizes(&self) -> watch::Receiver<Vec<(u32, u32)>> {
+        self.shown.subscribe()
+    }
+
     /// Guest screen `screen` shows at this size now.
     pub fn shown(&self, screen: usize, width: u32, height: u32) {
         self.shown.send_modify(|shown| {
