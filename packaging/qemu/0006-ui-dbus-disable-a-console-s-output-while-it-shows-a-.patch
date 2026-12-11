@@ -1,0 +1,102 @@
+From 5ba56ee48663e3bb21c93ad8a0936b4b9e0fe653 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Micka=C3=ABl=20Bourneuf?= <mickael.bourneuf@ameleo.fr>
+Date: Fri, 11 Dec 2026 18:46:33 +0100
+Subject: [PATCH] ui/dbus: disable a console's output while it shows a
+ placeholder
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A console whose output the guest does not drive shows a placeholder
+surface ("Display output is not active.", "Guest has not initialized
+the display (yet)."). The D-Bus listener sends it as the guest's
+picture, so a client cannot tell an output that is off from a 640x480
+screen: it lays it out as one, and spreads an absolute pointing device
+over it. Windows' installer, with a two-output virtio-gpu, shows a
+placeholder on the second output, and the pointer stops short of the
+first output's right edge.
+
+Call the listener's Disable when the console switches to a placeholder,
+as for a disabled GL scanout, and send none of its updates.
+
+AI-used-for: code, docs
+Signed-off-by: Mickaël Bourneuf <mickael.bourneuf@ameleo.fr>
+---
+ ui/dbus-listener.c | 33 ++++++++++++++++++++++++++++++++-
+ 1 file changed, 32 insertions(+), 1 deletion(-)
+
+diff --git a/ui/dbus-listener.c b/ui/dbus-listener.c
+index 5c0c289..7456757 100644
+--- a/ui/dbus-listener.c
++++ b/ui/dbus-listener.c
+@@ -116,6 +116,19 @@ static void ddl_discard_cursor_messages(DBusDisplayListener *ddl)
+     g_atomic_int_set(&ddl->cursor_serial_to_discard, serial);
+ }
+ 
++/*
++ * A placeholder surface ("Display output is not active.", "Guest has not
++ * initialized the display (yet).") is no output of the guest: tell the
++ * client the output is off rather than send it as the guest's picture.
++ */
++static void ddl_disable_placeholder(DBusDisplayListener *ddl)
++{
++    ddl_discard_display_messages(ddl);
++
++    qemu_dbus_display1_listener_call_disable(
++        ddl->proxy, G_DBUS_CALL_FLAGS_NONE, -1, NULL, NULL, NULL);
++}
++
+ #ifdef CONFIG_OPENGL
+ static void dbus_scanout_disable(DisplayChangeListener *dcl)
+ {
+@@ -750,6 +763,15 @@ static void dbus_gl_refresh(DisplayChangeListener *dcl)
+         return;
+     }
+ 
++    if (surface_is_placeholder(ddl->ds)) {
++#ifdef CONFIG_PIXMAN
++        pixman_region32_clear(&ddl->gl_damage);
++#else
++        ddl->gl_damage = 0;
++#endif
++        return;
++    }
++
+ #ifdef CONFIG_PIXMAN
+     int n_rects = pixman_region32_n_rects(&ddl->gl_damage);
+ 
+@@ -859,6 +881,10 @@ static void dbus_gfx_update(DisplayChangeListener *dcl,
+ 
+     assert(ddl->ds);
+ 
++    if (surface_is_placeholder(ddl->ds)) {
++        return;
++    }
++
+     trace_dbus_update(x, y, w, h);
+ 
+     if (dbus_scanout_map(ddl)) {
+@@ -895,7 +921,9 @@ static void dbus_gl_gfx_switch(DisplayChangeListener *dcl,
+ 
+     ddl->ds = new_surface;
+     ddl->ds_share = SHARE_KIND_NONE;
+-    if (ddl->ds) {
++    if (ddl->ds && surface_is_placeholder(ddl->ds)) {
++        dbus_scanout_disable(dcl);
++    } else if (ddl->ds) {
+         int width = surface_width(ddl->ds);
+         int height = surface_height(ddl->ds);
+ 
+@@ -913,6 +941,9 @@ static void dbus_gfx_switch(DisplayChangeListener *dcl,
+ 
+     ddl->ds = new_surface;
+     ddl->ds_share = SHARE_KIND_NONE;
++    if (ddl->ds && surface_is_placeholder(ddl->ds)) {
++        ddl_disable_placeholder(ddl);
++    }
+ }
+ 
+ static void dbus_mouse_set(DisplayChangeListener *dcl,
+-- 
+2.52.1
+
