@@ -1,0 +1,99 @@
+# SELinux policy module for qemu-dbus-webrtc on Enterprise Linux 10 (targeted policy).
+#
+# The distribution's policy does not cover libvirt's D-Bus display: libvirt starts a private
+# dbus-daemon for each VM in the VM's own domain (svirt_t), which may not run dbus-daemon, and
+# virtqemud may not open the GPU render node of <graphics type='dbus' gl='yes'/>. Each rule below
+# answers a denial measured on a libvirt 12.5 / QEMU 11.1 host in permissive mode; refusals the
+# display works without are kept quiet (dontaudit) rather than allowed, so that the VMs' domain
+# gets no more than the bus needs.
+
+module qemu-dbus-webrtc 1.0;
+
+require {
+    type svirt_t;
+    type virtqemud_t;
+    type virtlogd_t;
+    type unconfined_service_t;
+    type virt_dbus_t;
+    type dbusd_exec_t;
+    type default_context_t;
+    type security_t;
+    type systemd_logind_var_run_t;
+    type systemd_userdbd_t;
+    type systemd_userdbd_runtime_t;
+    type systemd_machined_t;
+    type init_var_run_t;
+    type dri_device_t;
+    type qemu_var_run_t;
+    class file { entrypoint execute execute_no_trans getattr map open read write create append };
+    class dir { read search write add_name };
+    class lnk_file read;
+    class sock_file write;
+    class chr_file { getattr open read write ioctl lock setattr };
+    class unix_stream_socket { connectto getattr getopt setopt read write };
+    class netlink_selinux_socket { create bind read write };
+    class security compute_av;
+    class capability { dac_override dac_read_search };
+    class dbus { acquire_svc send_msg };
+}
+
+# --- libvirt: the per-VM dbus-daemon, in the VM's domain -----------------------------------
+
+# virtqemud execs dbus-daemon under the VM's label (qemuDBusStart): dbus-daemon becomes an
+# entry point of svirt_t.
+allow virtqemud_t dbusd_exec_t:file { getattr open read map execute };
+allow svirt_t dbusd_exec_t:file { entrypoint getattr open read map execute };
+
+# The bus configuration libvirt writes includes the SELinux D-Bus contexts, and dbus-daemon
+# checks each message against the policy: its access vector cache.
+allow svirt_t default_context_t:file { getattr open read };
+allow svirt_t security_t:dir read;
+allow svirt_t security_t:file { getattr map open read write };
+allow svirt_t security_t:security compute_av;
+allow svirt_t self:netlink_selinux_socket { create bind read write };
+
+# Peers' credentials with <auth>EXTERNAL</auth>: user names through systemd-userdbd (and its
+# machined backend), the uid's login state through logind's runtime files.
+allow svirt_t systemd_userdbd_runtime_t:dir read;
+allow svirt_t systemd_userdbd_runtime_t:lnk_file read;
+allow svirt_t systemd_userdbd_runtime_t:sock_file write;
+allow svirt_t systemd_userdbd_t:unix_stream_socket connectto;
+allow svirt_t systemd_machined_t:unix_stream_socket connectto;
+allow svirt_t systemd_logind_var_run_t:file { getattr open read };
+
+# The bus's own messages, and QEMU owning org.qemu on it.
+allow svirt_t self:dbus { acquire_svc send_msg };
+allow virtqemud_t svirt_t:dbus send_msg;
+allow svirt_t virtqemud_t:dbus send_msg;
+
+# dbus-daemon inherits virtqemud's NOTIFY_SOCKET, which systemd ignores from it: no need to
+# let a VM's domain write to init's socket.
+dontaudit svirt_t init_var_run_t:sock_file write;
+
+# virtlogd keeps the bus's log in /run/libvirt/qemu/dbus, owned by qemu.
+allow virtlogd_t qemu_var_run_t:dir { search write add_name };
+allow virtlogd_t qemu_var_run_t:file { create append open getattr };
+allow virtlogd_t self:capability dac_override;
+dontaudit virtlogd_t self:capability dac_read_search;
+
+# virtqemud opens the render node of gl='yes' to hand it to QEMU, and sets its ownership.
+allow virtqemud_t dri_device_t:chr_file { getattr open read write ioctl lock setattr };
+
+# --- qemu-dbus-webrtc: a service started from /usr/bin, in unconfined_service_t -------------
+
+# Its calls to libvirt-dbus on the system bus, and their replies.
+allow unconfined_service_t virt_dbus_t:dbus send_msg;
+allow virt_dbus_t unconfined_service_t:dbus send_msg;
+
+# Its messages on each VM's bus (display, input, audio, clipboard, usbredir), both ways.
+allow unconfined_service_t svirt_t:dbus send_msg;
+allow svirt_t unconfined_service_t:dbus send_msg;
+
+# The sockets it hands QEMU over D-Bus (display listener, audio, usbredir): QEMU sets them up
+# and uses them.
+allow svirt_t unconfined_service_t:unix_stream_socket { getattr getopt setopt read write };
+
+# dbus-daemon reads a peer's /proc/<pid>/cmdline for its log only: the VMs' domain need not see
+# the service's processes.
+dontaudit svirt_t unconfined_service_t:dir search;
+dontaudit svirt_t unconfined_service_t:file { open read };
