@@ -29,6 +29,10 @@ What each release brings. The packages are on the
   (`qemu_dbus_webrtc_t`), with types for its configuration, certificate and state. Tested
   enforcing with a Windows and a Linux guest, in broker and direct mode, with a key sealed to
   the TPM; not with a TPM-held broker key (`[broker] tpm`), whose rule is untested.
+- **Security standards:** [docs/security-standards.md](docs/security-standards.md) maps the
+  project against ANSSI's TLS, authentication, GNU/Linux, administration and post-quantum
+  recommendations and NIST SP 800-63B, with the gaps (password length and blocklist, session
+  lifetime, attempt limits, media key exchange).
 - **libvirt patch:** stock libvirt lets only the QEMU user and root onto a VM's private display
   bus, so the service under its own account cannot reach libvirt VMs. The patch in
   [packaging/libvirt](packaging/libvirt) adds `dbus_allowed_users` to `qemu.conf`. On an
