@@ -269,18 +269,19 @@ server process still does not get the host.
   ([qemu-dbus-webrtc.service](packaging/qemu-dbus-webrtc.service));
 - the certificate and key in `/etc/qemu-dbus-webrtc/tls`, readable by root and the service's
   group only;
-- SELinux enforcing: the `qemu-dbus-webrtc-selinux` package adds the rules Enterprise Linux's
-  targeted policy lacks for libvirt's D-Bus display ([packaging/selinux](packaging/selinux)),
-  so that VMs keep sVirt's isolation from each other and from the host.
+- SELinux enforcing, with the service confined to a domain of its own (`qemu_dbus_webrtc_t`):
+  it reads its configuration and certificate, writes only its state directory, and reaches the
+  GPU, the network, the system bus and the VMs' display buses, nothing else. The
+  `qemu-dbus-webrtc-selinux` package also adds the rules Enterprise Linux's targeted policy
+  lacks for libvirt's D-Bus display ([packaging/selinux](packaging/selinux)), so that VMs keep
+  sVirt's isolation from each other and from the host.
 
-**Limits, stated plainly:**
+**Deployment notes:**
 
 - membership in `qemu` still gives full control of every VM through its QMP socket and display
   bus: anyone who takes over the server process takes over the host's VMs, though not root;
-- the service runs in SELinux's `unconfined_service_t`, not yet in a domain of its own;
-- the code is young and has not been audited; its HTTPS page and signaling answer before
-  authentication. Without a broker, put it behind a VPN, or a reverse proxy that only lets known
-  users through, rather than directly on the internet;
+- without a broker, the host's HTTPS page and signaling answer before authentication: for
+  access from the internet, prefer the broker mode, which opens no port on the host, or a VPN;
 - the media (DTLS-SRTP) key exchange is not post-quantum yet;
 - `/metrics` (`[metrics] listen`, off by default) is plain HTTP without authentication. It
   exposes the UUIDs of the VMs in use, which the server otherwise never shows before
@@ -299,7 +300,7 @@ server process still does not get the host.
 | [ARCHITECTURE.md](ARCHITECTURE.md) | How the server works, with sequence diagrams |
 | [packaging/qemu](packaging/qemu) | The optional QEMU patches |
 | [packaging/libvirt](packaging/libvirt) | The libvirt patch for running the service under its own account |
-| [packaging/selinux](packaging/selinux) | The SELinux module for libvirt's D-Bus display |
+| [packaging/selinux](packaging/selinux) | The SELinux module: the service's domain, libvirt's D-Bus display |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | How to give feedback and contribute |
 
 ## Goals

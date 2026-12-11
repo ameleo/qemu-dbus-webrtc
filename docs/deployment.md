@@ -57,8 +57,33 @@ Enterprise Linux's targeted policy does not cover libvirt's D-Bus display: each 
 `dbus-daemon`, which libvirt starts in the VM's domain (`svirt_t`), may not run, and virtqemud
 may not open the GPU render node of `gl='yes'`. With SELinux enforcing, no D-Bus display works,
 with or without qemu-dbus-webrtc. The `qemu-dbus-webrtc-selinux` package, installed with the
-service where the targeted policy is, adds a module for it, and for the service's messages on
-the VMs' buses and to libvirt-dbus ([packaging/selinux](../packaging/selinux/qemu-dbus-webrtc.te)).
+service where the targeted policy is, adds a module for it
+([packaging/selinux](../packaging/selinux/qemu-dbus-webrtc.te)).
+
+The module also confines the service to a domain of its own, `qemu_dbus_webrtc_t`, with these
+types:
+
+| Path | Type | The service |
+|---|---|---|
+| `/usr/bin/qemu-dbus-webrtc` | `qemu_dbus_webrtc_exec_t` | Runs from it |
+| `/etc/qemu-dbus-webrtc` | `qemu_dbus_webrtc_conf_t` | Reads |
+| `/etc/qemu-dbus-webrtc/tls` | `qemu_dbus_webrtc_cert_t` | Reads (systemd too, for a credential) |
+| `/var/lib/qemu-dbus-webrtc` | `qemu_dbus_webrtc_var_lib_t` | Reads and writes |
+
+It may listen on the HTTP ports (`http_port_t`: 443, 8443...) and any port from 1024 to 32767,
+and connect to the same. A port outside them, for `[listen]` or a broker, needs its type:
+
+```
+semanage port -a -t http_port_t -p tcp 4443
+```
+
+A binary installed elsewhere than `/usr/bin` runs outside the domain, and is refused its own
+files: label it, as `restorecon` does not know it.
+
+```
+semanage fcontext -a -t qemu_dbus_webrtc_exec_t '/opt/qemu-dbus-webrtc/qemu-dbus-webrtc'
+restorecon /opt/qemu-dbus-webrtc/qemu-dbus-webrtc
+```
 
 VM disks outside libvirt's own directories need libvirt's image type, for libvirt to label
 them for their VM:

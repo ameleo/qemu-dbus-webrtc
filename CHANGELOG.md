@@ -25,7 +25,10 @@ What each release brings. The packages are on the
 - **SELinux:** a `qemu-dbus-webrtc-selinux` package, installed with the service under the
   targeted policy, with a policy module for libvirt's D-Bus display (which the distribution's
   policy does not cover: each VM's `dbus-daemon`, the GPU render node) and for the service on
-  the VMs' buses and libvirt-dbus. Tested enforcing with a Windows and a Linux guest.
+  the VMs' buses and libvirt-dbus. The service runs confined, in a domain of its own
+  (`qemu_dbus_webrtc_t`), with types for its configuration, certificate and state. Tested
+  enforcing with a Windows and a Linux guest, in broker and direct mode, with a key sealed to
+  the TPM; not with a TPM-held broker key (`[broker] tpm`), whose rule is untested.
 - **libvirt patch:** stock libvirt lets only the QEMU user and root onto a VM's private display
   bus, so the service under its own account cannot reach libvirt VMs. The patch in
   [packaging/libvirt](packaging/libvirt) adds `dbus_allowed_users` to `qemu.conf`. On an
