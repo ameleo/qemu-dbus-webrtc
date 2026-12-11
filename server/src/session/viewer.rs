@@ -79,11 +79,15 @@ pub(crate) enum Departure {
     /// To a shadow client: the guest's user stopped being watched, or their consent no longer
     /// holds.
     ConsentStopped,
+    /// The sign-in's lifetime is over: the user signs in again.
+    Expired,
 }
 
 /// The session of a client of the VM: `codecs` it decodes, from its hello, whether it only
 /// watches, and what else it may do (`rights`). Returns how it ended, and the id of its user
-/// (`None` for a shadow client, or a session that did not start).
+/// (`None` for a shadow client, or a session that did not start). A session signed in with an
+/// account ends at `expires`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn viewer(
     mut socket: Socket,
     client: &Client,
@@ -92,6 +96,7 @@ pub(crate) async fn viewer(
     rights: Rights,
     audited: crate::host::audit::Client,
     server_stopping: watch::Receiver<bool>,
+    expires: Option<tokio::time::Instant>,
 ) -> (Result<Departure>, Option<u64>) {
     let stopping = server_stopping.clone();
     let shared = client.shared().clone();
@@ -223,6 +228,7 @@ pub(crate) async fn viewer(
                 usb_slots,
                 taken_over,
                 server_stopping,
+                expires,
                 // The VM's power actions, for a user who may ask them.
                 power_actions: match &shared.power {
                     Some(control) if rights.power && !shadow => control.actions().to_vec(),
@@ -448,6 +454,8 @@ struct Follow {
     taken_over: Option<oneshot::Receiver<()>>,
     /// Turns true when the server stops.
     server_stopping: watch::Receiver<bool>,
+    /// When the sign-in's lifetime is over, if the session has one.
+    expires: Option<tokio::time::Instant>,
     /// The power actions the user may ask; none for a shadow client.
     power_actions: Vec<PowerAction>,
     /// For a shadow client: the consent it watches by, until the guest's user stops it.
@@ -490,6 +498,14 @@ async fn run(
     // A shadow client only watches: what it sends to the guest is ignored, and it gets nothing
     // of the guest's clipboard.
     let mut server_stopping = follow.server_stopping.clone();
+    let expires = follow.expires;
+    let expired = async move {
+        match expires {
+            Some(at) => tokio::time::sleep_until(at).await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::pin!(expired);
     let taken_over = follow.taken_over.take();
     let user = taken_over.is_some();
     let taken_over = async move {
@@ -572,6 +588,11 @@ async fn run(
             true = async { server_stopping.wait_for(|stopping| *stopping).await.is_ok() } => {
                 send(socket, server_message::Message::Ended(Ended { reason: ended::Reason::ServerStopping.into() })).await?;
                 return Ok(Departure::ServerStopping);
+            }
+            () = &mut expired => {
+                info!("the sign-in's lifetime is over: the session ends");
+                send(socket, server_message::Message::Ended(Ended { reason: ended::Reason::Expired.into() })).await?;
+                return Ok(Departure::Expired);
             }
             answer = async {
                 match &mut control_asked {

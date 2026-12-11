@@ -166,6 +166,9 @@ struct AuthFile {
     user: Option<String>,
     /// Its Argon2id hash: `qemu-dbus-webrtc hash-password`.
     password: Option<String>,
+    /// How long a signed-in session lasts, in hours, before its user signs in again: 12 by
+    /// default, from 1 to 720 (30 days).
+    session_hours: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -441,7 +444,11 @@ pub fn parse(args: Vec<String>) -> Result<Config> {
         if listen.certificate.is_some() || listen.key.is_some() {
             direct.push("[listen] certificate and key (--tls)");
         }
-        if file.auth.method.is_some() || file.auth.user.is_some() || file.auth.password.is_some() {
+        if file.auth.method.is_some()
+            || file.auth.user.is_some()
+            || file.auth.password.is_some()
+            || file.auth.session_hours.is_some()
+        {
             direct.push("[auth]");
         }
         if !file.account.is_empty() {
@@ -531,8 +538,18 @@ pub fn parse(args: Vec<String>) -> Result<Config> {
             if accounts.is_empty() {
                 None
             } else {
-                Some(Auth::Password(Accounts::new(accounts)?))
+                let mut accounts = Accounts::new(accounts)?;
+                if let Some(hours) = file.auth.session_hours {
+                    if !(1..=720).contains(&hours) {
+                        bail!("[auth] session_hours = {hours}: from 1 to 720 (30 days)");
+                    }
+                    accounts.session_lifetime = std::time::Duration::from_secs(hours * 3600);
+                }
+                Some(Auth::Password(accounts))
             }
+        }
+        Some("none") if file.auth.session_hours.is_some() => {
+            bail!("[auth] session_hours is for accounts: method none has no sign-in")
         }
         Some("none") if file.account.is_empty() => Some(Auth::None),
         Some("none") => bail!("[auth] method none lets anyone in: no [[account]] with it"),
@@ -680,6 +697,20 @@ mod tests {
             parse_with(&alone).unwrap().auth(),
             Ok(Auth::Password(_))
         ));
+        // A session's lifetime: 12 hours unless said, from 1 to 720.
+        let lifetime = |text: &str| match parse_with(text).unwrap().auth() {
+            Ok(Auth::Password(accounts)) => accounts.session_lifetime,
+            _ => panic!("accounts expected"),
+        };
+        assert_eq!(lifetime(&alone), crate::host::access::SESSION_LIFETIME);
+        assert_eq!(
+            lifetime(&format!("[auth]\nsession_hours = 8\n{alone}")),
+            std::time::Duration::from_secs(8 * 3600)
+        );
+        for hours in [0, 721] {
+            assert!(parse_with(&format!("[auth]\nsession_hours = {hours}\n{alone}")).is_err());
+        }
+        assert!(parse_with("[auth]\nmethod = \"none\"\nsession_hours = 8\n").is_err());
         // No VM, the same user twice, anyone let in beside accounts: refused.
         let no_vm = format!("[[account]]\nuser = \"alice\"\npassword = \"{alice}\"\nvms = []\n");
         assert!(parse_with(&no_vm).is_err());

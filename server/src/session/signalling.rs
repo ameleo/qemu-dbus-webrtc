@@ -86,7 +86,8 @@ pub async fn open(
     // the broker names, for a connection it relays. And what else it may do, as its account or
     // the broker says (never without accounts): ask the VM's power actions, watch its session.
     // Who, for the audit trail: the account, the client's address when the server sees it.
-    let (grant, rights, account, addr) = match admission {
+    // When a signed-in session ends, for its user to sign in again: with the server's accounts.
+    let (grant, rights, account, addr, expires) = match admission {
         Admission::Broker {
             user,
             account,
@@ -106,6 +107,7 @@ pub async fn open(
                 rights,
                 account,
                 None,
+                None,
             )
         }
         Admission::Local {
@@ -117,6 +119,7 @@ pub async fn open(
             Rights::default(),
             String::new(),
             Some(peer),
+            None,
         ),
         Admission::Local {
             auth: Auth::Password(accounts),
@@ -128,6 +131,7 @@ pub async fn open(
                 refuse(&mut socket, ACCOUNT_REQUIRED).await;
                 return Ok(());
             }
+            let lifetime = accounts.session_lifetime;
             let (accounts, user, password) =
                 (accounts.clone(), hello.user.clone(), hello.password.clone());
             // Argon2 takes its time and memory: off the async threads, a few at once.
@@ -170,7 +174,8 @@ pub async fn open(
                 "logged in"
             );
             let (grant, rights) = grant;
-            (grant, rights, hello.user.clone(), Some(peer))
+            let expires = tokio::time::Instant::now() + lifetime;
+            (grant, rights, hello.user.clone(), Some(peer), Some(expires))
         }
     };
     // The client, in the audit trail from here: past its sign-in, if the server has accounts.
@@ -250,9 +255,11 @@ pub async fn open(
     // The user's session, then the guest told the user left: the server waits for both, should
     // it stop meanwhile.
     let departing = (!shadow).then(|| vms.departing());
-    let (ended, user) = viewer(socket, &client, codecs, shadow, rights, audited, stopping)
-        .instrument(span.clone())
-        .await;
+    let (ended, user) = viewer(
+        socket, &client, codecs, shadow, rights, audited, stopping, expires,
+    )
+    .instrument(span.clone())
+    .await;
     let departure = {
         let _entered = span.enter();
         match &ended {
@@ -277,7 +284,7 @@ pub async fn open(
         return Ok(());
     };
     let delay = match departure {
-        Departure::Left | Departure::ServerStopping => Duration::ZERO,
+        Departure::Left | Departure::ServerStopping | Departure::Expired => Duration::ZERO,
         Departure::Lost => TELL_AFTER_LOST,
         Departure::TakenOver | Departure::VmStopped | Departure::ConsentStopped => return Ok(()),
     };

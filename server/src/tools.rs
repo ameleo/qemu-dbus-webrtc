@@ -3,7 +3,8 @@
 //! The administrator's commands, next to the server:
 //!
 //! - `qemu-dbus-webrtc hash-password`: asks for a password, and prints its Argon2id hash, for
-//!   `[auth] password` in the configuration.
+//!   an account's `password` in the configuration. It refuses a password shorter than 15
+//!   characters, or common or easy to guess, and says why.
 
 use anyhow::{Result, bail};
 
@@ -21,6 +22,7 @@ fn hash_password() -> Result<()> {
     if password != again {
         bail!("the two passwords differ");
     }
+    crate::host::access::acceptable(&password)?;
     println!("{}", crate::host::access::hash(&password)?);
     Ok(())
 }

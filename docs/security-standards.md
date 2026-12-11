@@ -56,13 +56,13 @@ authenticated connection to the broker.
 | ANSSI Auth R29; NIST 800-63B §3.1.1.2: memory-hard password hashing | Met | Argon2id with m = 64 MiB, t = 3, p = 4: RFC 9106's second recommended option |
 | ANSSI Auth R28: a random salt of at least 128 bits; NIST 800-63B §3.1.1.2: at least 32 bits | Met | 128-bit random salt per hash |
 | ANSSI Auth R14: no information on why authentication failed | Met | One answer for a wrong password, an unknown user, and a VM the account may not open or that does not exist; one hash check whatever the user |
-| ANSSI Auth R10; NIST 800-63B §3.2.2: limit failed attempts (NIST: disable after at most 100 consecutive failures) | Partial | One second of delay on every refusal, per connection; no per-account count or lockout |
+| ANSSI Auth R10; NIST 800-63B §3.2.2: limit failed attempts (NIST: disable after at most 100 consecutive failures) | Met | Per user name, known or not: after 5 consecutive failures, a wait from 30 s doubling up to an hour; at 100, disabled until the server restarts; one second of delay on every refusal |
 | ANSSI Auth R9: keep a history of authentication use | Met | Sign-ins and refusals in the Linux audit trail |
-| ANSSI Auth R21; NIST 800-63B §3.1.1.2: minimum length (ANSSI: 9 to 15 and more by sensitivity; NIST: 15 single-factor) | Gap | `hash-password` refuses an empty password only |
-| ANSSI Auth R27; NIST 800-63B §3.1.1.2: check against a blocklist of common and compromised passwords | Gap | No check |
+| ANSSI Auth R21; NIST 800-63B §3.1.1.2: minimum length (ANSSI: 9 to 15 and more by sensitivity; NIST: 15 single-factor) | Met | `hash-password` takes 15 characters or more, counted as Unicode code points |
+| ANSSI Auth R27; NIST 800-63B §3.1.1.2: check against a blocklist of common and compromised passwords | Met | `hash-password` refuses what zxcvbn finds in its lists of leaked passwords and common words, or in predictable patterns, and says why. Passwords hashed before this were not checked |
 | ANSSI Auth R22; NIST 800-63B §3.1.1.2: no maximum length (NIST: at least 64 accepted) | Met | No maximum |
 | ANSSI Auth R24; NIST 800-63B §3.1.1.2: no periodic expiry, no composition rules | Met | None imposed |
-| ANSSI Auth R12; NIST 800-63B §2.1.3, §5.2: limit an authenticated session's lifetime (NIST AAL1: overall timeout, at most 30 days) | Gap | A session lasts as long as its connection; no overall or idle timeout |
+| ANSSI Auth R12; NIST 800-63B §2.1.3, §5.2: limit an authenticated session's lifetime (NIST AAL1: overall timeout, at most 30 days) | Met | `[auth] session_hours`, 12 by default, 1 to 720: the server ends the session and the page asks for the password again. Counted from each sign-in. No idle timeout (optional at AAL1) |
 
 ## The host (packaged service on Enterprise Linux)
 

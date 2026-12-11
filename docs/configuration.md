@@ -34,6 +34,17 @@ Clients authenticate with an account before the server starts or attaches to a V
 open to none. When a client asks for a VM its account does not name, the server answers as if the
 host did not run that VM.
 
+`hash-password` takes passwords of at least 15 characters, and refuses common, leaked or easily
+guessed ones, saying why (it estimates them with zxcvbn). There is no other composition rule.
+
+After 5 consecutive failed sign-ins, a user name waits before its next attempt: 30 seconds,
+doubled at each further failure, up to an hour. At 100 consecutive failures it is disabled until
+the server restarts. A successful sign-in starts the count over. Unknown names are counted the
+same way, and a refused attempt gets the same answer as a wrong password.
+
+A signed-in session lasts 12 hours (`[auth] session_hours`, from 1 to 720). Then the server
+ends it, and the page forgets the password and asks for it again.
+
 Accounts protect access to the server. The guest still requires its own logon. For many users or
 hosts, use a [connection broker](#connection-broker).
 
