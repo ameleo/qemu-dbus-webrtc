@@ -276,13 +276,12 @@ server process still does not get the host.
   lacks for libvirt's D-Bus display ([packaging/selinux](packaging/selinux)), so that VMs keep
   sVirt's isolation from each other and from the host.
 
-**Limits, stated plainly:**
+**Deployment notes:**
 
 - membership in `qemu` still gives full control of every VM through its QMP socket and display
   bus: anyone who takes over the server process takes over the host's VMs, though not root;
-- the code is young and has not been audited; its HTTPS page and signaling answer before
-  authentication. Without a broker, put it behind a VPN, or a reverse proxy that only lets known
-  users through, rather than directly on the internet;
+- without a broker, the host's HTTPS page and signaling answer before authentication: for
+  access from the internet, prefer the broker mode, which opens no port on the host, or a VPN;
 - the media (DTLS-SRTP) key exchange is not post-quantum yet;
 - `/metrics` (`[metrics] listen`, off by default) is plain HTTP without authentication. It
   exposes the UUIDs of the VMs in use, which the server otherwise never shows before
