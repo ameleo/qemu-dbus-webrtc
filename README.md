@@ -296,6 +296,7 @@ server process still does not get the host.
 |---|---|
 | [docs/configuration.md](docs/configuration.md) | Command-line options, accounts, network, TURN relay, connection broker, metrics, codecs |
 | [docs/deployment.md](docs/deployment.md) | The RPM and systemd service, certificates, TPM sealing, certbot renewal |
+| [docs/security-standards.md](docs/security-standards.md) | How the project stands against ANSSI and NIST recommendations, gaps included |
 | [docs/guests.md](docs/guests.md) | Guests that suspend themselves, a GPU in the guest, hosts without GL |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | How the server works, with sequence diagrams |
 | [packaging/qemu](packaging/qemu) | The optional QEMU patches |
