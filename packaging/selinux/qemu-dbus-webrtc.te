@@ -1,19 +1,18 @@
 # SELinux policy module for qemu-dbus-webrtc on Enterprise Linux 10 (targeted policy).
 #
-# The distribution's policy does not cover libvirt's D-Bus display: libvirt starts a private
-# dbus-daemon for each VM in the VM's own domain (svirt_t), which may not run dbus-daemon, and
-# virtqemud may not open the GPU render node of <graphics type='dbus' gl='yes'/>. Each rule below
-# answers a denial measured on a libvirt 12.5 / QEMU 11.1 host in permissive mode; refusals the
-# display works without are kept quiet (dontaudit) rather than allowed, so that the VMs' domain
-# gets no more than the bus needs.
+# Two parts. The distribution's policy does not cover libvirt's D-Bus display: libvirt starts a
+# private dbus-daemon for each VM in the VM's own domain (svirt_t), which may not run
+# dbus-daemon, and virtqemud may not open the GPU render node of <graphics type='dbus'
+# gl='yes'/>. And the service gets a domain of its own, qemu_dbus_webrtc_t, instead of running
+# unconfined. Each rule answers a denial measured on a libvirt 12.5 / QEMU 11.1 host; refusals
+# the display works without are kept quiet (dontaudit) rather than allowed.
 
-module qemu-dbus-webrtc 1.0;
+policy_module(qemu-dbus-webrtc, 2.0)
 
-require {
+gen_require(`
     type svirt_t;
     type virtqemud_t;
     type virtlogd_t;
-    type unconfined_service_t;
     type virt_dbus_t;
     type dbusd_exec_t;
     type default_context_t;
@@ -25,17 +24,42 @@ require {
     type init_var_run_t;
     type dri_device_t;
     type qemu_var_run_t;
-    class file { entrypoint execute execute_no_trans getattr map open read write create append };
-    class dir { read search write add_name };
-    class lnk_file read;
-    class sock_file write;
-    class chr_file { getattr open read write ioctl lock setattr };
-    class unix_stream_socket { connectto getattr getopt setopt read write };
-    class netlink_selinux_socket { create bind read write };
-    class security compute_av;
-    class capability { dac_override dac_read_search };
+    type svirt_image_t;
+    type virt_var_run_t;
     class dbus { acquire_svc send_msg };
-}
+')
+
+# --- The service's types -------------------------------------------------------------------
+
+type qemu_dbus_webrtc_t;
+type qemu_dbus_webrtc_exec_t;
+init_daemon_domain(qemu_dbus_webrtc_t, qemu_dbus_webrtc_exec_t)
+# The unit sets NoNewPrivileges: the transition must be allowed under it.
+init_nnp_daemon_domain(qemu_dbus_webrtc_t)
+
+# /etc/qemu-dbus-webrtc: the configuration (accounts' password hashes).
+type qemu_dbus_webrtc_conf_t;
+files_config_file(qemu_dbus_webrtc_conf_t)
+
+# /etc/qemu-dbus-webrtc/tls: the certificate and private key of the host's own page.
+type qemu_dbus_webrtc_cert_t;
+files_type(qemu_dbus_webrtc_cert_t)
+
+# systemd reads the key to hand it as a credential (LoadCredential, or LoadCredentialEncrypted
+# for a key sealed to the TPM).
+gen_require(`
+    type init_t;
+')
+list_dirs_pattern(init_t, qemu_dbus_webrtc_cert_t, qemu_dbus_webrtc_cert_t)
+read_files_pattern(init_t, qemu_dbus_webrtc_cert_t, qemu_dbus_webrtc_cert_t)
+
+# ... and the service reads it in /run/credentials, which systemd labels init_var_run_t. Other
+# services' credentials stay out of reach: each directory is 0500, its service's own.
+init_read_pid_files(qemu_dbus_webrtc_t)
+
+# /var/lib/qemu-dbus-webrtc: the broker mode's state (ACME account, the host's certificate).
+type qemu_dbus_webrtc_var_lib_t;
+files_type(qemu_dbus_webrtc_var_lib_t)
 
 # --- libvirt: the per-VM dbus-daemon, in the VM's domain -----------------------------------
 
@@ -79,21 +103,76 @@ dontaudit virtlogd_t self:capability dac_read_search;
 # virtqemud opens the render node of gl='yes' to hand it to QEMU, and sets its ownership.
 allow virtqemud_t dri_device_t:chr_file { getattr open read write ioctl lock setattr };
 
-# --- qemu-dbus-webrtc: a service started from /usr/bin, in unconfined_service_t -------------
+# --- The service's own domain ---------------------------------------------------------------
+
+# Its configuration and certificate, read only; its state (broker mode), its own.
+read_files_pattern(qemu_dbus_webrtc_t, qemu_dbus_webrtc_conf_t, qemu_dbus_webrtc_conf_t)
+read_files_pattern(qemu_dbus_webrtc_t, qemu_dbus_webrtc_cert_t, qemu_dbus_webrtc_cert_t)
+list_dirs_pattern(qemu_dbus_webrtc_t, qemu_dbus_webrtc_conf_t, qemu_dbus_webrtc_cert_t)
+manage_dirs_pattern(qemu_dbus_webrtc_t, qemu_dbus_webrtc_var_lib_t, qemu_dbus_webrtc_var_lib_t)
+manage_files_pattern(qemu_dbus_webrtc_t, qemu_dbus_webrtc_var_lib_t, qemu_dbus_webrtc_var_lib_t)
+files_search_var_lib(qemu_dbus_webrtc_t)
+
+# A client of the system bus (libvirt-dbus), logging to the journal, and writing sign-ins and
+# sessions to the audit trail (CAP_AUDIT_WRITE, the unit's only capability).
+dbus_system_bus_client(qemu_dbus_webrtc_t)
+logging_send_syslog_msg(qemu_dbus_webrtc_t)
+logging_send_audit_msgs(qemu_dbus_webrtc_t)
+
+# The GPU's render node (VA-API encoding), and the sysfs entries libva and libdrm read to
+# find it.
+dev_rw_dri(qemu_dbus_webrtc_t)
+dev_read_sysfs(qemu_dbus_webrtc_t)
+
+# The CPU quota, read from its cgroup to size the runtime's threads.
+fs_search_cgroup_dirs(qemu_dbus_webrtc_t)
+fs_read_cgroup_files(qemu_dbus_webrtc_t)
+
+# Network: name resolution, the host's addresses (netlink) for the ICE candidates, UDP for the
+# media on any of them, TCP to the broker, its ACME server and TURN relays (HTTPS or a port of
+# their own above 1024).
+sysnet_read_config(qemu_dbus_webrtc_t)
+allow qemu_dbus_webrtc_t self:netlink_route_socket { create_netlink_socket_perms nlmsg_read };
+allow qemu_dbus_webrtc_t self:udp_socket create_socket_perms;
+allow qemu_dbus_webrtc_t self:tcp_socket create_stream_socket_perms;
+corenet_udp_bind_generic_node(qemu_dbus_webrtc_t)
+corenet_tcp_connect_http_port(qemu_dbus_webrtc_t)
+corenet_tcp_connect_unreserved_ports(qemu_dbus_webrtc_t)
+
+# The viewer's page and signaling ([listen], HTTPS: 443, 8443, or a port above 1024), and the
+# metrics ([metrics], above 1024).
+corenet_tcp_bind_generic_node(qemu_dbus_webrtc_t)
+corenet_tcp_bind_http_port(qemu_dbus_webrtc_t)
+corenet_tcp_bind_unreserved_ports(qemu_dbus_webrtc_t)
+
+# The VMs' display buses, which libvirt creates in /run/libvirt/qemu/dbus under each VM's
+# label.
+allow qemu_dbus_webrtc_t virt_var_run_t:dir search;
+allow qemu_dbus_webrtc_t qemu_var_run_t:dir search;
+allow qemu_dbus_webrtc_t svirt_image_t:sock_file write;
+allow qemu_dbus_webrtc_t svirt_t:unix_stream_socket connectto;
+
+# The host's TPM, which holds its key to a broker ([broker] tpm). UNTESTED: the test host runs
+# without one (tpm = "none").
+dev_rw_tpm(qemu_dbus_webrtc_t)
+
+# --- The service with the VMs and libvirt-dbus ---------------------------------------------
+# The other side of these exchanges is enforced while the service's domain is measured, so
+# they are written out ahead.
 
 # Its calls to libvirt-dbus on the system bus, and their replies.
-allow unconfined_service_t virt_dbus_t:dbus send_msg;
-allow virt_dbus_t unconfined_service_t:dbus send_msg;
+allow qemu_dbus_webrtc_t virt_dbus_t:dbus send_msg;
+allow virt_dbus_t qemu_dbus_webrtc_t:dbus send_msg;
 
 # Its messages on each VM's bus (display, input, audio, clipboard, usbredir), both ways.
-allow unconfined_service_t svirt_t:dbus send_msg;
-allow svirt_t unconfined_service_t:dbus send_msg;
+allow qemu_dbus_webrtc_t svirt_t:dbus send_msg;
+allow svirt_t qemu_dbus_webrtc_t:dbus send_msg;
 
 # The sockets it hands QEMU over D-Bus (display listener, audio, usbredir): QEMU sets them up
 # and uses them.
-allow svirt_t unconfined_service_t:unix_stream_socket { getattr getopt setopt read write };
+allow svirt_t qemu_dbus_webrtc_t:unix_stream_socket { getattr getopt setopt read write };
 
 # dbus-daemon reads a peer's /proc/<pid>/cmdline for its log only: the VMs' domain need not see
 # the service's processes.
-dontaudit svirt_t unconfined_service_t:dir search;
-dontaudit svirt_t unconfined_service_t:file { open read };
+dontaudit svirt_t qemu_dbus_webrtc_t:dir search;
+dontaudit svirt_t qemu_dbus_webrtc_t:file { open read };

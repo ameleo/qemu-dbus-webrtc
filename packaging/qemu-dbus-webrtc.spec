@@ -27,7 +27,7 @@ BuildRequires:  pkgconfig
 BuildRequires:  tpm2-tss-devel
 BuildRequires:  systemd-rpm-macros
 # The SELinux policy module (the selinux subpackage).
-BuildRequires:  checkpolicy
+BuildRequires:  selinux-policy-devel
 BuildRequires:  bzip2
 
 # The VA driver of the GPU encodes the video: Intel's (iHD, from RPM Fusion) or Mesa's.
@@ -54,8 +54,8 @@ Requires:       selinux-policy-targeted
 
 %description selinux
 The targeted policy's module for libvirt's D-Bus display, which the distribution's policy does
-not cover (each VM's dbus-daemon, the GPU render node of gl='yes'), and for qemu-dbus-webrtc on
-the VMs' buses and libvirt-dbus.
+not cover (each VM's dbus-daemon, the GPU render node of gl='yes'), and a domain of its own for
+qemu-dbus-webrtc, with types for its configuration, certificate and state.
 
 %prep
 %autosetup -p1
@@ -64,9 +64,8 @@ the VMs' buses and libvirt-dbus.
 # The commit the tarball comes from, logged by the server at startup.
 %{?commit:export QDW_COMMIT=%{commit}}
 cargo build --release --locked -p qemu-dbus-webrtc
-checkmodule -M -m -o qemu-dbus-webrtc.mod packaging/selinux/qemu-dbus-webrtc.te
-semodule_package -o qemu-dbus-webrtc.pp -m qemu-dbus-webrtc.mod
-bzip2 -9 qemu-dbus-webrtc.pp
+make -C packaging/selinux -f %{_datadir}/selinux/devel/Makefile qemu-dbus-webrtc.pp
+bzip2 -9c packaging/selinux/qemu-dbus-webrtc.pp > qemu-dbus-webrtc.pp.bz2
 
 %install
 install -D -m 0755 target/release/qemu-dbus-webrtc %{buildroot}%{_bindir}/qemu-dbus-webrtc
