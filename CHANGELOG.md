@@ -31,8 +31,12 @@ What each release brings. The packages are on the
   the TPM; not with a TPM-held broker key (`[broker] tpm`), whose rule is untested.
 - **Security standards:** [docs/security-standards.md](docs/security-standards.md) maps the
   project against ANSSI's TLS, authentication, GNU/Linux, administration and post-quantum
-  recommendations and NIST SP 800-63B, with the gaps (password length and blocklist, session
-  lifetime, attempt limits, media key exchange).
+  recommendations and NIST SP 800-63B, with the gaps.
+- **Sign-ins:** `hash-password` takes passwords of 15 characters or more and refuses common,
+  leaked or predictable ones. After 5 consecutive failed sign-ins a user name waits (30 seconds,
+  doubling up to an hour); at 100 it is disabled until the server restarts. A signed-in session
+  lasts `[auth] session_hours` (12 by default), then the page asks for the password again
+  (`Ended` reason `EXPIRED`). Existing hashes keep working.
 - **libvirt patch:** stock libvirt lets only the QEMU user and root onto a VM's private display
   bus, so the service under its own account cannot reach libvirt VMs. The patch in
   [packaging/libvirt](packaging/libvirt) adds `dbus_allowed_users` to `qemu.conf`. On an
