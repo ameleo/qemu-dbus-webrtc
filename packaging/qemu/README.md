@@ -16,6 +16,7 @@ for p in /path/to/qemu-dbus-webrtc/packaging/qemu/*.patch; do patch -p1 < "$p"; 
 | 0003 `virtio-gpu: give each output its own EDID serial number` | All screens have the same EDID identity: Windows cannot tell them apart. | Local. |
 | 0004 `hw/display/edid: fit the range limits to the preferred mode` | At the default 75 Hz, a 3840x2160 screen is outside the EDID's horizontal rate limit (168 kHz against 160): Windows can drop the mode asked for. | Local. |
 | 0005 `ui/dbus: add Mouse.SetAbsPositionIn` | The pointer reaches the first screen only: `SetAbsPosition` takes a position in one console. The server uses the new method when QEMU has it (see `docs/guests.md`). | Local; to be proposed upstream. |
+| 0006 `ui/dbus: disable a console's output while it shows a placeholder` | An output the guest does not drive ("Display output is not active.") comes as a 640x480 screen: the server lays it out, and the pointer stops short of the real screen's right edge (Windows' installer with two outputs). QEMU now disables the output instead (`Disable`), which the server already handles. | Local; to be proposed upstream. |
 
 The EDID that 0003 and 0004 generate can be checked with QEMU's `build/qemu-edid -x <width>
 -y <height>`.
