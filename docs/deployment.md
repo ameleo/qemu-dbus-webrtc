@@ -35,7 +35,19 @@ service refuses to start until each one is a real hash or removed.
    systemctl enable --now qemu-dbus-webrtc
    ```
 
-libvirt VMs need no further setup. For VMs reached through their QMP socket (Proxmox VE,
+For libvirt VMs, libvirt must let the service's account onto each VM's private display bus,
+which stock libvirt keeps to the QEMU user and root. Rebuild libvirt with the patch in
+[packaging/libvirt](../packaging/libvirt), then add to `/etc/libvirt/qemu.conf`:
+
+```
+dbus_allowed_users = [ "qemu-dbus-webrtc" ]
+```
+
+restart `virtqemud`, and shut down then start the VMs already running. Without the patch, run
+the service as root instead (a drop-in with `User=root` and `Group=root`), which gives up the
+protection of its own account.
+
+For VMs reached through their QMP socket (Proxmox VE,
 `[[vm]] qmp`), the socket must be writable by the service user, as `connect()` requires write
 access.
 

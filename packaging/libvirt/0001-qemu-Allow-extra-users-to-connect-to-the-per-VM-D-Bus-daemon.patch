@@ -1,0 +1,147 @@
+From c5d3291434ccd563cdf23dc4a7ea18b83188fdd5 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Micka=C3=ABl=20Bourneuf?= <mickael.bourneuf@ameleo.fr>
+Date: Fri, 11 Dec 2026 15:52:36 +0100
+Subject: [PATCH] qemu: Allow extra users to connect to the per-VM D-Bus daemon
+
+When a domain uses -display dbus, libvirt spawns a private dbus-daemon
+whose policy only lets the QEMU user and root connect. That is fine as
+long as everything talking to the bus runs as one of those two, but it
+breaks as soon as the display is consumed by a separate service with
+its own account. qemu-dbus-webrtc is one such service: its connection
+is simply refused, and today the only workaround is to run it as root
+or as the QEMU user.
+
+Add a dbus_allowed_users list to qemu.conf. Each entry becomes an extra
+<allow user='...'/> rule in the generated daemon policy, so an admin
+can grant a specific account access to the bus without giving it more
+privileges than it needs.
+---
+ src/qemu/libvirtd_qemu.aug         |  1 +
+ src/qemu/qemu.conf.in              | 11 +++++++++++
+ src/qemu/qemu_conf.c               |  5 +++++
+ src/qemu/qemu_conf.h               |  1 +
+ src/qemu/qemu_dbus.c               | 10 ++++++++--
+ src/qemu/test_libvirtd_qemu.aug.in |  3 +++
+ 6 files changed, 29 insertions(+), 2 deletions(-)
+
+diff --git a/src/qemu/libvirtd_qemu.aug b/src/qemu/libvirtd_qemu.aug
+index 311992e..4b66b64 100644
+--- a/src/qemu/libvirtd_qemu.aug
++++ b/src/qemu/libvirtd_qemu.aug
+@@ -125,6 +125,7 @@ module Libvirtd_qemu =
+                  | str_entry "qemu_rdp"
+                  | str_entry "qemu_vnc"
+                  | str_entry "dbus_daemon"
++                 | str_array_entry "dbus_allowed_users"
+                  | bool_entry "set_process_name"
+                  | int_entry "max_processes"
+                  | int_entry "max_files"
+diff --git a/src/qemu/qemu.conf.in b/src/qemu/qemu.conf.in
+index 97b0141..673d091 100644
+--- a/src/qemu/qemu.conf.in
++++ b/src/qemu/qemu.conf.in
+@@ -1107,6 +1107,17 @@
+ # in $PATH.
+ #dbus_daemon = "dbus-daemon"
+ 
++# By default, only the user the per-VM D-Bus daemon runs as (and root,
++# for the privileged daemon) may connect to it. If the display of a VM
++# using -display dbus is served by a separate program with its own
++# account, such as a remote desktop or WebRTC gateway, list that
++# account here so it can reach the bus.
++#
++# Be aware that every user listed gets full access to the bus, with
++# the same rights as QEMU's own user: only add accounts you trust.
++#
++#dbus_allowed_users = [ "qemu-dbus-webrtc" ]
++
+ 
+ # User for the swtpm TPM Emulator
+ #
+diff --git a/src/qemu/qemu_conf.c b/src/qemu/qemu_conf.c
+index e30b146..25d49d8 100644
+--- a/src/qemu/qemu_conf.c
++++ b/src/qemu/qemu_conf.c
+@@ -422,6 +422,7 @@ static void virQEMUDriverConfigDispose(void *obj)
+     g_free(cfg->prHelperName);
+     g_free(cfg->slirpHelperName);
+     g_free(cfg->dbusDaemonName);
++    g_strfreev(cfg->dbusAllowedUsers);
+     g_free(cfg->qemuRdpName);
+     g_free(cfg->qemuVncName);
+ 
+@@ -858,6 +859,10 @@ virQEMUDriverConfigLoadProcessEntry(virQEMUDriverConfig *cfg,
+     if (virConfGetValueString(conf, "dbus_daemon", &cfg->dbusDaemonName) < 0)
+         return -1;
+ 
++    if (virConfGetValueStringList(conf, "dbus_allowed_users", false,
++                                  &cfg->dbusAllowedUsers) < 0)
++        return -1;
++
+     if (virConfGetValueString(conf, "qemu_rdp", &cfg->qemuRdpName) < 0)
+         return -1;
+ 
+diff --git a/src/qemu/qemu_conf.h b/src/qemu/qemu_conf.h
+index 1d29f35..0823057 100644
+--- a/src/qemu/qemu_conf.h
++++ b/src/qemu/qemu_conf.h
+@@ -198,6 +198,7 @@ struct _virQEMUDriverConfig {
+     char *prHelperName;
+     char *slirpHelperName;
+     char *dbusDaemonName;
++    char **dbusAllowedUsers;
+     char *qemuRdpName;
+     char *qemuVncName;
+ 
+diff --git a/src/qemu/qemu_dbus.c b/src/qemu/qemu_dbus.c
+index 625884a..df2d8c1 100644
+--- a/src/qemu/qemu_dbus.c
++++ b/src/qemu/qemu_dbus.c
+@@ -116,7 +116,10 @@ qemuDBusConnect(virQEMUDriver *driver,
+ 
+ 
+ static int
+-qemuDBusWriteConfig(const char *filename, const char *path, bool privileged)
++qemuDBusWriteConfig(const char *filename,
++                    const char *path,
++                    bool privileged,
++                    char **allowedUsers)
+ {
+     g_auto(virBuffer) buf = VIR_BUFFER_INITIALIZER;
+     g_autofree char *config = NULL;
+@@ -140,6 +143,8 @@ qemuDBusWriteConfig(const char *filename, const char *path, bool privileged)
+     virBufferAddLit(&buf, "<allow own='*'/>\n");
+     if (privileged)
+         virBufferAddLit(&buf, "<allow user='root'/>\n");
++    for (; allowedUsers && *allowedUsers; allowedUsers++)
++        virBufferEscapeString(&buf, "<allow user='%s'/>\n", *allowedUsers);
+ 
+     virBufferAdjustIndent(&buf, -2);
+     virBufferAddLit(&buf, "</policy>\n");
+@@ -245,7 +250,8 @@ qemuDBusStart(virQEMUDriver *driver,
+     configfile = qemuDBusCreateConfPath(cfg, shortName);
+     sockpath = qemuDBusCreateSocketPath(cfg, shortName);
+ 
+-    if (qemuDBusWriteConfig(configfile, sockpath, driver->privileged) < 0) {
++    if (qemuDBusWriteConfig(configfile, sockpath, driver->privileged,
++                            cfg->dbusAllowedUsers) < 0) {
+         virReportSystemError(errno, _("Failed to write '%1$s'"), configfile);
+         return -1;
+     }
+diff --git a/src/qemu/test_libvirtd_qemu.aug.in b/src/qemu/test_libvirtd_qemu.aug.in
+index c4cf9cf..94c0238 100644
+--- a/src/qemu/test_libvirtd_qemu.aug.in
++++ b/src/qemu/test_libvirtd_qemu.aug.in
+@@ -131,6 +131,9 @@ module Test_libvirtd_qemu =
+ { "qemu_rdp" = "qemu-rdp" }
+ { "qemu_vnc" = "qemu-vnc" }
+ { "dbus_daemon" = "dbus-daemon" }
++{ "dbus_allowed_users"
++    { "1" = "qemu-dbus-webrtc" }
++}
+ { "swtpm_user" = "tss" }
+ { "swtpm_group" = "tss" }
+ { "capability_filters"
+-- 
+2.52.1
+

@@ -27,6 +27,12 @@ What each release brings. The packages are on the
   policy does not cover: each VM's `dbus-daemon`, the GPU render node) and for the service on
   the VMs' buses and libvirt-dbus. Tested enforcing with Windows and Linux guests: display,
   sound, microphone, pointer, USB, camera, clipboard.
+- **libvirt patch:** stock libvirt lets only the QEMU user and root onto a VM's private display
+  bus, so the service under its own account cannot reach libvirt VMs. The patch in
+  [packaging/libvirt](packaging/libvirt) adds `dbus_allowed_users` to `qemu.conf`. On an
+  upgrade with libvirt VMs, install a patched libvirt and set
+  `dbus_allowed_users = [ "qemu-dbus-webrtc" ]`, or run the service as root (see
+  [deployment](docs/deployment.md)).
 - **QEMU patch 0006:** an output the guest does not drive is disabled over D-Bus instead of
   shown as a 640x480 screen, which put the pointer off in Windows' installer.
 

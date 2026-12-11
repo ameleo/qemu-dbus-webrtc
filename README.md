@@ -140,6 +140,12 @@ against a real Proxmox VE host. A tested Proxmox VE guide will come with the fir
 | 0002 | A Windows guest with a GL virtio-gpu | QEMU aborts when the guest reloads its display driver | No |
 | 0003 | Windows with several monitors | Windows cannot tell the screens apart | No |
 | 0004 | Windows at 3840x2160 | Windows may drop the requested mode | No |
+| 0005 | Several monitors | The pointer reaches the first screen only | No |
+| 0006 | A guest that drives fewer outputs than it has (Windows' installer) | The pointer stops short of the screen's right edge | No |
+
+**libvirt:** to run the service under its own account rather than root, libvirt needs the patch
+in [packaging/libvirt](packaging/libvirt) and `dbus_allowed_users = [ "qemu-dbus-webrtc" ]` in
+`/etc/libvirt/qemu.conf`.
 
 ### Prepare a VM
 
@@ -227,38 +233,59 @@ One server handles all the VMs of its host. It finds them through libvirt (domai
 
 ## Security
 
-**What the server can do on the host.** The service runs in the `qemu` and `render` groups, not
-in `libvirt`, whose membership is equivalent to root on the host (it can define a VM that mounts
-the host's `/`). Through libvirt-dbus, a D-Bus policy (`qemu-dbus-webrtc-libvirt.conf`) lets it
-list the domains, read their definition and properties, start and reset them, and nothing else.
-Membership in `qemu` still gives full control of every VM through its QMP socket and display bus:
-anyone who takes over the server process takes over the host's VMs.
+The server holds the keys to every VM of its host. It is built so that an attacker on the
+network must first get through several independent barriers, and so that one taking over the
+server process still does not get the host.
 
-**Why not expose it directly to the internet yet.** The code is young and has not been audited.
-Its HTTPS page and signaling answer before authentication. Put it behind a VPN, or a reverse
-proxy that only lets known users through. Behind a connection broker (`[broker]`), the host opens
-no inbound port at all.
+**On the network:**
 
-**Metrics.** `/metrics` (`[metrics] listen`) is plain HTTP without authentication. It exposes
-the UUIDs of the VMs in use, which the server otherwise never shows before authentication, and how
-sessions reach them. Keep it on the loopback, or on an
-administration network that only the monitoring system reaches. It is off by default.
-
-**Protections in place:**
-
-- systemd sandboxing in the packaged service: no new privileges, no capability but writing to
-  the audit trail, read-only
-  system, system call filter, restricted address families
-  ([qemu-dbus-webrtc.service](packaging/qemu-dbus-webrtc.service));
+- HTTPS and secure WebSockets only, with rustls (no OpenSSL) and a hybrid post-quantum key
+  exchange first (X25519MLKEM768, then X25519); the private key can be sealed to the host's TPM;
 - accounts with Argon2id password hashes (RFC 9106 parameters), checked before the server looks
-  up or attaches to any VM;
+  up or attaches to any VM, and a per-account list of the VMs it may open;
 - one hash check whatever the user, a one-second delay on every refusal, and the same answer for
   a VM the account may not open as for a VM that does not exist;
-- HTTPS only; the private key readable by root only, handed to the service by systemd, and
-  optionally sealed to the TPM;
+- behind a connection broker (`[broker]`), no inbound port at all: the host calls the broker in
+  mutual TLS, with a certificate whose key lives in its TPM, proven to the broker by hardware
+  attestation (ACME `device-attest-01`);
 - shadowing only with the consent of the user signed in to the guest;
 - sign-ins, refusals and sessions in the Linux audit trail (auditd), as sshd records its own
-  ([docs/deployment.md](docs/deployment.md#audit-trail)).
+  ([docs/deployment.md](docs/deployment.md#audit-trail));
+- the parsers of everything a client or a guest sends (STUN, data channel messages, clipboard
+  and file lists, audio, frame buffers, audit fields) fuzzed every night (`cargo fuzz`, eight
+  targets).
+
+**On the host** (the packaged service, [docs/deployment.md](docs/deployment.md)):
+
+- a dedicated, unprivileged `qemu-dbus-webrtc` account, not root and not in the `libvirt`
+  group, whose membership is equivalent to root (it can define a VM that mounts the host's `/`);
+- for libvirt, a D-Bus policy (`qemu-dbus-webrtc-libvirt.conf`) that lets it list the domains,
+  read their definition and properties, start and reset them, and nothing else;
+- a libvirt patch ([packaging/libvirt](packaging/libvirt)) that lets that account, by name, onto
+  each VM's private display bus: stock libvirt admits the QEMU user and root only, so without it
+  the service must run as root;
+- systemd sandboxing: no new privileges, no capability but writing to the audit trail, read-only
+  system, private `/tmp`, system call filter, restricted address families
+  ([qemu-dbus-webrtc.service](packaging/qemu-dbus-webrtc.service));
+- the certificate and key in `/etc/qemu-dbus-webrtc/tls`, readable by root and the service's
+  group only;
+- SELinux enforcing: the `qemu-dbus-webrtc-selinux` package adds the rules Enterprise Linux's
+  targeted policy lacks for libvirt's D-Bus display ([packaging/selinux](packaging/selinux)),
+  so that VMs keep sVirt's isolation from each other and from the host.
+
+**Limits, stated plainly:**
+
+- membership in `qemu` still gives full control of every VM through its QMP socket and display
+  bus: anyone who takes over the server process takes over the host's VMs, though not root;
+- the service runs in SELinux's `unconfined_service_t`, not yet in a domain of its own;
+- the code is young and has not been audited; its HTTPS page and signaling answer before
+  authentication. Without a broker, put it behind a VPN, or a reverse proxy that only lets known
+  users through, rather than directly on the internet;
+- the media (DTLS-SRTP) key exchange is not post-quantum yet;
+- `/metrics` (`[metrics] listen`, off by default) is plain HTTP without authentication. It
+  exposes the UUIDs of the VMs in use, which the server otherwise never shows before
+  authentication, and how sessions reach them. Keep it on the loopback, or on an administration
+  network that only the monitoring system reaches.
 
 **Reporting a vulnerability:** see [SECURITY.md](SECURITY.md). Please do not open a public issue.
 
@@ -271,6 +298,8 @@ administration network that only the monitoring system reaches. It is off by def
 | [docs/guests.md](docs/guests.md) | Guests that suspend themselves, a GPU in the guest, hosts without GL |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | How the server works, with sequence diagrams |
 | [packaging/qemu](packaging/qemu) | The optional QEMU patches |
+| [packaging/libvirt](packaging/libvirt) | The libvirt patch for running the service under its own account |
+| [packaging/selinux](packaging/selinux) | The SELinux module for libvirt's D-Bus display |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | How to give feedback and contribute |
 
 ## Goals
@@ -292,4 +321,5 @@ Desktop Protocol's device redirection formats carried over WebRTC data channels.
 Mozilla Public License 2.0, see [LICENSE](LICENSE). In short: you may use this code in any
 project, open or proprietary; modifications to this project's files must be published under the
 same license. The QEMU patches in [packaging/qemu](packaging/qemu) are under QEMU's license,
-GPL-2.0-or-later.
+GPL-2.0-or-later, and the libvirt patch in [packaging/libvirt](packaging/libvirt) under
+libvirt's, LGPL-2.1-or-later.
