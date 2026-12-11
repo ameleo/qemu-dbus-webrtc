@@ -55,7 +55,7 @@ install -D -m 0644 packaging/qemu-dbus-webrtc.service %{buildroot}%{_unitdir}/qe
 install -D -m 0644 %{SOURCE1} %{buildroot}%{_sysusersdir}/qemu-dbus-webrtc.conf
 install -D -m 0644 %{SOURCE2} %{buildroot}%{_datadir}/dbus-1/system.d/qemu-dbus-webrtc-libvirt.conf
 install -D -m 0640 config.example.toml %{buildroot}%{_sysconfdir}/qemu-dbus-webrtc/config.toml
-install -d -m 0700 %{buildroot}%{_sysconfdir}/qemu-dbus-webrtc/tls
+install -d -m 0750 %{buildroot}%{_sysconfdir}/qemu-dbus-webrtc/tls
 
 %pre
 %sysusers_create_compat %{SOURCE1}
@@ -77,10 +77,9 @@ install -d -m 0700 %{buildroot}%{_sysconfdir}/qemu-dbus-webrtc/tls
 %{_sysusersdir}/qemu-dbus-webrtc.conf
 %{_datadir}/dbus-1/system.d/qemu-dbus-webrtc-libvirt.conf
 %dir %attr(0755,root,root) %{_sysconfdir}/qemu-dbus-webrtc
-# Read by the service's account; the certificate's directory, by root alone (systemd hands its
-# files to the service).
+# Read by the service's account, as the certificate and key in tls/ (named in [listen]).
 %config(noreplace) %attr(0640,root,qemu-dbus-webrtc) %{_sysconfdir}/qemu-dbus-webrtc/config.toml
-%dir %attr(0700,root,root) %{_sysconfdir}/qemu-dbus-webrtc/tls
+%dir %attr(0750,root,qemu-dbus-webrtc) %{_sysconfdir}/qemu-dbus-webrtc/tls
 
 %changelog
 * Tue Dec 08 2026 Mickaël Bourneuf <mickael.bourneuf@ameleo.fr> - 0.5.0-1

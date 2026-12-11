@@ -8,8 +8,10 @@ Each release provides an RPM for Enterprise Linux 10 (Rocky, Alma, RHEL) on the
 | Group | For |
 |---|---|
 | `qemu` | VM QMP sockets and display buses |
-| `libvirt` | libvirt-dbus |
 | `render` | The GPU |
+
+It is not in the group `libvirt`, which is root on the host: a D-Bus policy lets it make the few
+libvirt-dbus calls it needs (see [Security](../README.md#security)).
 
 The configuration file is `/etc/qemu-dbus-webrtc/config.toml`. The RPM installs it from
 [config.example.toml](../config.example.toml), whose password hashes are placeholders. The
@@ -19,7 +21,7 @@ service refuses to start until each one is a real hash or removed.
 
    ```
    dnf install ./qemu-dbus-webrtc-<version>-1.el10.x86_64.rpm
-   install -m 0600 cert.pem key.pem /etc/qemu-dbus-webrtc/tls/
+   install -m 0640 -g qemu-dbus-webrtc cert.pem key.pem /etc/qemu-dbus-webrtc/tls/
    ```
 
 2. Hash a password with `qemu-dbus-webrtc hash-password`, then edit
@@ -39,9 +41,9 @@ access.
 
 ## Certificate
 
-The certificate and private key stay readable by root only. systemd passes them to the service
-(`LoadCredential=`). The service picks up a renewed certificate on
-`systemctl restart qemu-dbus-webrtc`. Connected clients reconnect by themselves after the
+`[listen]` names the certificate and private key, in `/etc/qemu-dbus-webrtc/tls/`: root writes
+them, the service's group reads them. A host behind a broker has none (the broker refuses them).
+The service picks up a renewed certificate on `systemctl restart qemu-dbus-webrtc`. Connected clients reconnect by themselves after the
 restart, to a guest session locked as on any departure.
 
 **Sealing the key to the TPM.** With a TPM 2.0, the key can be sealed to the machine, so that a
@@ -53,13 +55,19 @@ shred -u /etc/qemu-dbus-webrtc/tls/key.pem
 systemctl edit qemu-dbus-webrtc
 ```
 
-with this drop-in:
+with this drop-in, so that systemd decrypts the key for the service at each start:
 
 ```
 [Service]
-LoadCredential=
-LoadCredential=cert.pem:/etc/qemu-dbus-webrtc/tls/cert.pem
 LoadCredentialEncrypted=key.pem:/etc/qemu-dbus-webrtc/tls/key.pem.cred
+```
+
+and, in `config.toml`, the key taken from the service's credentials, whose directory systemd
+names after the unit:
+
+```
+[listen]
+key = "/run/credentials/qemu-dbus-webrtc.service/key.pem"
 ```
 
 Also delete the original `key.pem` that was copied into `tls/` (`shred -u key.pem`), and any other
@@ -74,8 +82,8 @@ here):
 #!/bin/sh
 set -e
 [ "$RENEWED_LINEAGE" = /etc/letsencrypt/live/vdi.example.com ] || exit 0
-install -m 0600 "$RENEWED_LINEAGE/fullchain.pem" /etc/qemu-dbus-webrtc/tls/cert.pem
-install -m 0600 "$RENEWED_LINEAGE/privkey.pem" /etc/qemu-dbus-webrtc/tls/key.pem
+install -m 0640 -g qemu-dbus-webrtc "$RENEWED_LINEAGE/fullchain.pem" /etc/qemu-dbus-webrtc/tls/cert.pem
+install -m 0640 -g qemu-dbus-webrtc "$RENEWED_LINEAGE/privkey.pem" /etc/qemu-dbus-webrtc/tls/key.pem
 systemctl restart qemu-dbus-webrtc
 ```
 
