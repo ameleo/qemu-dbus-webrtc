@@ -48,7 +48,7 @@ allow svirt_t dbusd_exec_t:file { entrypoint getattr open read map execute };
 # checks each message against the policy: its access vector cache.
 allow svirt_t default_context_t:file { getattr open read };
 allow svirt_t security_t:dir read;
-allow svirt_t security_t:file { map open read write };
+allow svirt_t security_t:file { getattr map open read write };
 allow svirt_t security_t:security compute_av;
 allow svirt_t self:netlink_selinux_socket { create bind read write };
 
