@@ -54,6 +54,7 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", 
 rpassword = "7"
 rustix = "1"
 subtle = "2"
+zxcvbn = { version = "3", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # WebRTC without a media framework; its crypto in pure Rust, as the rest of the server.

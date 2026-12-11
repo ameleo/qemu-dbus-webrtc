@@ -112,6 +112,9 @@ message Ended {
     // To a shadow client: the user signed in to the guest stopped being watched, or their
     // consent no longer holds (the session locked, or its user changed).
     CONSENT_STOPPED = 3;
+    // The sign-in's lifetime is over ([auth] session_hours): the client asks its user for the
+    // account again, rather than signing in again with what it kept.
+    EXPIRED = 4;
   }
   Reason reason = 1;
 }

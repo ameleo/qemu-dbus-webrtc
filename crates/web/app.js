@@ -26,6 +26,7 @@ const WORDS = {
     user: "User",
     password: "Password",
     wrongPassword: "Wrong user or password.",
+    expired: "Your sign-in has expired: sign in again.",
     reconnecting: "Connection lost",
     reconnectingIn: (s, n, max) => `Trying again in ${s} s (attempt ${n} of ${max}).`,
     retryNow: "Try now",
@@ -133,6 +134,7 @@ const WORDS = {
     user: "Utilisateur",
     password: "Mot de passe",
     wrongPassword: "Utilisateur ou mot de passe incorrect.",
+    expired: "Votre connexion a expiré : identifiez-vous de nouveau.",
     reconnecting: "Connexion perdue",
     reconnectingIn: (s, n, max) => `Nouvelle tentative dans ${s} s (essai ${n} sur ${max}).`,
     retryNow: "Réessayer",
@@ -680,9 +682,9 @@ window.addEventListener("pagehide", () => {
 // ServerMessage: offer = 1, ice = 2, error = 3, ended = 4, power_done = 5; SessionDescription:
 // sdp = 1, vm_name = 2, ice_servers = 3, turn_servers = 4 (TurnServer: urls = 1, username = 2,
 // credential = 3), relay_only = 5, power_actions = 6; Ended: reason = 1 (1 another client took
-// the session over, 2 the server stops, 3 the guest's user stopped being watched); PowerDone:
-// action = 1, error = 2; waiting = 6 (the guest's user is asked); control = 7 (Control: granted =
-// 1). The server ends a session by closing the WebSocket cleanly.
+// the session over, 2 the server stops, 3 the guest's user stopped being watched, 4 the sign-in
+// expired); PowerDone: action = 1, error = 2; waiting = 6 (the guest's user is asked);
+// control = 7 (Control: granted = 1). The server ends a session by closing the WebSocket cleanly.
 const onMessage = async (event) => {
   const message = pb.parse(new Uint8Array(event.data));
   const peer = pc;
@@ -753,6 +755,10 @@ const onMessage = async (event) => {
       session.lost(T.serverStopped);
     } else if (reason === 3) {
       session.end({ icon: "ended", title: T.consentStoppedTitle, text: T.consentStoppedText });
+    } else if (reason === 4) {
+      // The sign-in expired: its password is forgotten, the user types it again.
+      account.password = "";
+      login.ask(T.expired);
     } else {
       session.end({ icon: "ended", title: T.endedTitle, text: T.endedText });
     }

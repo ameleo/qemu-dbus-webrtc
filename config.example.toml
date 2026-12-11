@@ -14,6 +14,8 @@ method = "password"
 # An account that may open every VM. Optional with [[account]] entries.
 user = "admin"
 password = "$argon2id$v=19$m=65536,t=3,p=4$..."
+# How long a signed-in session lasts, in hours, before its user signs in again (1 to 720).
+# session_hours = 12
 
 # Accounts, each with the VMs it may open: by UUID or name (libvirt domain, Proxmox VM ID or
 # name), or "*" for all of them. A VM that no account names is open to none.
