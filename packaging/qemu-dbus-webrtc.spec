@@ -26,11 +26,16 @@ BuildRequires:  pkgconfig
 # The host's TPM, for its certificate to a broker (tss-esapi); the library is required by rpm.
 BuildRequires:  tpm2-tss-devel
 BuildRequires:  systemd-rpm-macros
+# The SELinux policy module (the selinux subpackage).
+BuildRequires:  checkpolicy
+BuildRequires:  bzip2
 
 # The VA driver of the GPU encodes the video: Intel's (iHD, from RPM Fusion) or Mesa's.
 Recommends:     (intel-media-driver or mesa-va-drivers)
 # libvirt's VMs are found through libvirt-dbus.
 Recommends:     libvirt-dbus
+# Under SELinux's targeted policy, libvirt's D-Bus display and the service need its module.
+Requires:       (%{name}-selinux = %{version}-%{release} if selinux-policy-targeted)
 %{?sysusers_requires_compat}
 
 # Rust's release profile: no separate debug information to extract.
@@ -41,6 +46,17 @@ qemu-dbus-webrtc serves the console of QEMU virtual machines (screens, sound, ke
 pointer, clipboard, printers, cameras, USB devices) over WebRTC, from QEMU's D-Bus display,
 with the video encoded on the GPU (AV1, HEVC, VP9 through VA-API) or on the CPU (VP9).
 
+%package selinux
+Summary:        SELinux policy module for qemu-dbus-webrtc
+BuildArch:      noarch
+Requires:       selinux-policy-targeted
+%selinux_requires_min
+
+%description selinux
+The targeted policy's module for libvirt's D-Bus display, which the distribution's policy does
+not cover (each VM's dbus-daemon, the GPU render node of gl='yes'), and for qemu-dbus-webrtc on
+the VMs' buses and libvirt-dbus.
+
 %prep
 %autosetup -p1
 
@@ -48,6 +64,9 @@ with the video encoded on the GPU (AV1, HEVC, VP9 through VA-API) or on the CPU 
 # The commit the tarball comes from, logged by the server at startup.
 %{?commit:export QDW_COMMIT=%{commit}}
 cargo build --release --locked -p qemu-dbus-webrtc
+checkmodule -M -m -o qemu-dbus-webrtc.mod packaging/selinux/qemu-dbus-webrtc.te
+semodule_package -o qemu-dbus-webrtc.pp -m qemu-dbus-webrtc.mod
+bzip2 -9 qemu-dbus-webrtc.pp
 
 %install
 install -D -m 0755 target/release/qemu-dbus-webrtc %{buildroot}%{_bindir}/qemu-dbus-webrtc
@@ -56,6 +75,7 @@ install -D -m 0644 %{SOURCE1} %{buildroot}%{_sysusersdir}/qemu-dbus-webrtc.conf
 install -D -m 0644 %{SOURCE2} %{buildroot}%{_datadir}/dbus-1/system.d/qemu-dbus-webrtc-libvirt.conf
 install -D -m 0640 config.example.toml %{buildroot}%{_sysconfdir}/qemu-dbus-webrtc/config.toml
 install -d -m 0750 %{buildroot}%{_sysconfdir}/qemu-dbus-webrtc/tls
+install -D -m 0644 qemu-dbus-webrtc.pp.bz2 %{buildroot}%{_datadir}/selinux/packages/targeted/qemu-dbus-webrtc.pp.bz2
 
 %pre
 %sysusers_create_compat %{SOURCE1}
@@ -69,6 +89,18 @@ install -d -m 0750 %{buildroot}%{_sysconfdir}/qemu-dbus-webrtc/tls
 %postun
 %systemd_postun_with_restart qemu-dbus-webrtc.service
 
+%pre selinux
+%selinux_relabel_pre -s targeted
+
+%post selinux
+%selinux_modules_install -s targeted %{_datadir}/selinux/packages/targeted/qemu-dbus-webrtc.pp.bz2
+
+%postun selinux
+%selinux_modules_uninstall -s targeted qemu-dbus-webrtc
+
+%posttrans selinux
+%selinux_relabel_post -s targeted
+
 %files
 %license LICENSE
 %doc README.md ARCHITECTURE.md config.example.toml docs
@@ -80,6 +112,10 @@ install -d -m 0750 %{buildroot}%{_sysconfdir}/qemu-dbus-webrtc/tls
 # Read by the service's account, as the certificate and key in tls/ (named in [listen]).
 %config(noreplace) %attr(0640,root,qemu-dbus-webrtc) %{_sysconfdir}/qemu-dbus-webrtc/config.toml
 %dir %attr(0750,root,qemu-dbus-webrtc) %{_sysconfdir}/qemu-dbus-webrtc/tls
+
+%files selinux
+%license LICENSE
+%{_datadir}/selinux/packages/targeted/qemu-dbus-webrtc.pp.bz2
 
 %changelog
 * Tue Dec 08 2026 Mickaël Bourneuf <mickael.bourneuf@ameleo.fr> - 0.5.0-1

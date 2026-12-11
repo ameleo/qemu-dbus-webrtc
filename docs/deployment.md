@@ -39,6 +39,26 @@ libvirt VMs need no further setup. For VMs reached through their QMP socket (Pro
 `[[vm]] qmp`), the socket must be writable by the service user, as `connect()` requires write
 access.
 
+## SELinux
+
+Enterprise Linux's targeted policy does not cover libvirt's D-Bus display: each VM's private
+`dbus-daemon`, which libvirt starts in the VM's domain (`svirt_t`), may not run, and virtqemud
+may not open the GPU render node of `gl='yes'`. With SELinux enforcing, no D-Bus display works,
+with or without qemu-dbus-webrtc. The `qemu-dbus-webrtc-selinux` package, installed with the
+service where the targeted policy is, adds a module for it, and for the service's messages on
+the VMs' buses and to libvirt-dbus ([packaging/selinux](../packaging/selinux/qemu-dbus-webrtc.te)).
+
+VM disks outside libvirt's own directories need libvirt's image type, for libvirt to label
+them for their VM:
+
+```
+semanage fcontext -a -t virt_image_t '/srv/disks(/.*)?'
+restorecon -R /srv/disks
+```
+
+A denial shows in `ausearch -m avc,user_avc -ts recent` (the VMs' buses log theirs in the
+journal, `dbus-daemon`).
+
 ## Certificate
 
 `[listen]` names the certificate and private key, in `/etc/qemu-dbus-webrtc/tls/`: root writes

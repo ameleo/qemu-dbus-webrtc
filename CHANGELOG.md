@@ -22,6 +22,14 @@ What each release brings. The packages are on the
   and name them in `[listen]` if the configuration relied on `--tls`. A TPM-sealed key now goes
   through `[listen] key` (see [deployment](docs/deployment.md#certificate)).
 
+- **SELinux:** a `qemu-dbus-webrtc-selinux` package, installed with the service under the
+  targeted policy, with a policy module for libvirt's D-Bus display (which the distribution's
+  policy does not cover: each VM's `dbus-daemon`, the GPU render node) and for the service on
+  the VMs' buses and libvirt-dbus. Tested enforcing with Windows and Linux guests: display,
+  sound, microphone, pointer, USB, camera, clipboard.
+- **QEMU patch 0006:** an output the guest does not drive is disabled over D-Bus instead of
+  shown as a 640x480 screen, which put the pointer off in Windows' installer.
+
 ### Removed
 
 - The guest agent's camera interface (`fr.ameleo.Agent.Camera1`), with qdw-agent-protocol 0.5.0.
