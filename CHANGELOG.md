@@ -14,6 +14,14 @@ What each release brings. The packages are on the
   to come back with it. A VM needs a slot per camera, and a `<redirfilter>` must let in the video
   class (`0x0e`). `CameraAdded` now says whether a slot took the camera.
 
+- **Service:** out of the group `libvirt`, which is root on the host; a D-Bus policy
+  (`qemu-dbus-webrtc-libvirt.conf`) lets it make only the libvirt-dbus calls it needs. The unit
+  no longer passes `--tls`, which a host behind a broker refuses: `[listen]` names the
+  certificate and key, which the service's group reads. On an upgrade, make them readable:
+  `chgrp qemu-dbus-webrtc /etc/qemu-dbus-webrtc/tls/*.pem && chmod 0640 /etc/qemu-dbus-webrtc/tls/*.pem`,
+  and name them in `[listen]` if the configuration relied on `--tls`. A TPM-sealed key now goes
+  through `[listen] key` (see [deployment](docs/deployment.md#certificate)).
+
 ### Removed
 
 - The guest agent's camera interface (`fr.ameleo.Agent.Camera1`), with qdw-agent-protocol 0.5.0.

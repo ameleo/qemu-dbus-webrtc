@@ -12,11 +12,10 @@ Type=exec
 User=qemu-dbus-webrtc
 Group=qemu-dbus-webrtc
 SupplementaryGroups=qemu render
-# The certificate and its private key, read by systemd and handed to the service alone: the key
-# stays readable by root only on disk. A renewed certificate is taken at the next restart.
-LoadCredential=cert.pem:/etc/qemu-dbus-webrtc/tls/cert.pem
-LoadCredential=key.pem:/etc/qemu-dbus-webrtc/tls/key.pem
-ExecStart=/usr/bin/qemu-dbus-webrtc --config /etc/qemu-dbus-webrtc/config.toml --tls %d/cert.pem %d/key.pem
+# The certificate and key, when the host serves its own page, are named in the configuration's
+# [listen] (none with a broker, which refuses them): /etc/qemu-dbus-webrtc/tls is readable by the
+# service's group. A renewed certificate is taken at the next restart.
+ExecStart=/usr/bin/qemu-dbus-webrtc --config /etc/qemu-dbus-webrtc/config.toml
 Restart=on-failure
 RestartSec=2s
 
