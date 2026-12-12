@@ -14,6 +14,7 @@ use std::time::Duration;
 use anyhow::{Result, bail};
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
+use qdw_protocol::broker::v1::VmState;
 use qdw_qemu::display::{self, Attach, VmProxy};
 use tracing::{debug, warn};
 
@@ -36,6 +37,7 @@ pub struct Candidate {
     pub names: Vec<String>,
     /// Off, the provider starts it when a client asks for it.
     pub startable: bool,
+    pub state: VmState,
 }
 
 /// A VM, as the inventory lists it.
@@ -47,6 +49,7 @@ pub struct Listed {
     pub running: bool,
     /// Off, the server starts it when a client asks for it.
     pub startable: bool,
+    pub state: VmState,
 }
 
 /// A VM manager.
@@ -110,6 +113,7 @@ impl Statics {
                     uuid: None,
                     names: Vec::new(),
                     startable: false,
+                    state: VmState::Unspecified,
                 }
             })
             .collect()
@@ -226,6 +230,7 @@ impl Providers {
                     names,
                     running: candidate.attach.is_some(),
                     startable: candidate.startable,
+                    state: candidate.state,
                 });
             }
         }

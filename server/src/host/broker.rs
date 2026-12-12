@@ -202,7 +202,12 @@ async fn connected(
                     return Ok(());
                 }
             },
-            _ = check.tick() => {
+            _ = async {
+                tokio::select! {
+                    _ = check.tick() => {},
+                    () = vms.inventory_changed() => {},
+                }
+            } => {
                 let now = inventory(vms).await;
                 if now != listed {
                     listed = now;
@@ -300,6 +305,7 @@ async fn inventory(vms: &Vms) -> Inventory {
                 names: vm.names,
                 running: vm.running,
                 startable: vm.startable,
+                state: vm.state.into(),
             })
             .collect(),
     }
