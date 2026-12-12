@@ -675,15 +675,15 @@ dependencies = [
 
 [[package]]
 name = "qdw-agent-protocol"
-version = "0.4.1"
-source = "git+https://github.com/ameleo/qdw-agent-protocol?tag=v0.4.1#864add18a53fba8eaf9075080dd29b75fa7ceb45"
+version = "0.7.0"
+source = "git+https://github.com/ameleo/qdw-agent-protocol?tag=v0.7.0#003de5295c6d3ee6807a5fe5f834a5fcbac51b42"
 dependencies = [
  "zbus",
 ]
 
 [[package]]
 name = "qdw-audio"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "bindgen",
@@ -694,7 +694,7 @@ dependencies = [
 
 [[package]]
 name = "qdw-protocol"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "prost",
  "prost-build",
@@ -703,7 +703,7 @@ dependencies = [
 
 [[package]]
 name = "qdw-qemu"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "futures-util",
