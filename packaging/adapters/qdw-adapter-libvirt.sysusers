@@ -1,0 +1,4 @@
+#Type Name                ID GECOS                                       Home
+u     qdw-adapter-libvirt -  "libvirt's VMs for qemu-dbus-webrtc"        /
+# Reaches the server's socket (/run/qemu-dbus-webrtc).
+m     qdw-adapter-libvirt qemu-dbus-webrtc-adapters

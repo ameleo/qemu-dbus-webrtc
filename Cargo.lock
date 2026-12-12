@@ -2239,6 +2239,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "qdw-adapter-libvirt"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "futures-util",
+ "qdw-adapter",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "zbus",
+]
+
+[[package]]
 name = "qdw-agent-protocol"
 version = "0.7.0"
 source = "git+https://github.com/ameleo/qdw-agent-protocol?tag=v0.7.0#003de5295c6d3ee6807a5fe5f834a5fcbac51b42"

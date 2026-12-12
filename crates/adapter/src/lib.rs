@@ -239,10 +239,15 @@ pub async fn run_at<A: Adapter>(adapter: A, socket: &Path) -> Infallible {
     loop {
         // What changed while not connected: the server lists the VMs anew.
         while pending.try_recv().is_ok() {}
+        let connected = tokio::time::Instant::now();
         match serve(&adapter, socket, &mut pending).await {
             Ok(()) => {
                 info!(socket = %socket.display(), "the server closed the connection");
-                wait = FIRST_RETRY;
+                // A server that closes at once (it refused the VMs) is not hammered: only a
+                // connection that lasted starts the waits over.
+                if connected.elapsed() >= LONGEST_RETRY {
+                    wait = FIRST_RETRY;
+                }
             }
             Err(e) => {
                 warn!(socket = %socket.display(), error = %e, "not connected to the server")

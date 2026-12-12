@@ -3,3 +3,4 @@
 /etc/qemu-dbus-webrtc/tls(/.*)?		gen_context(system_u:object_r:qemu_dbus_webrtc_cert_t,s0)
 /var/lib/qemu-dbus-webrtc(/.*)?		gen_context(system_u:object_r:qemu_dbus_webrtc_var_lib_t,s0)
 /run/qemu-dbus-webrtc(/.*)?		gen_context(system_u:object_r:qemu_dbus_webrtc_runtime_t,s0)
+/usr/bin/qdw-adapter-libvirt	--	gen_context(system_u:object_r:qdw_adapter_libvirt_exec_t,s0)

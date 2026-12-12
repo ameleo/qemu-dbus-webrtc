@@ -188,3 +188,25 @@ allow svirt_t qemu_dbus_webrtc_t:unix_stream_socket { getattr getopt setopt read
 # the service's processes.
 dontaudit svirt_t qemu_dbus_webrtc_t:dir search;
 dontaudit svirt_t qemu_dbus_webrtc_t:file { open read };
+
+# --- qdw-adapter-libvirt: libvirt's VMs, announced to the service ---------------------------
+# A domain of its own: a service of /usr/bin runs as unconfined_service_t, which may not send
+# libvirt-dbus a message.
+
+type qdw_adapter_libvirt_t;
+type qdw_adapter_libvirt_exec_t;
+init_daemon_domain(qdw_adapter_libvirt_t, qdw_adapter_libvirt_exec_t)
+init_nnp_daemon_domain(qdw_adapter_libvirt_t)
+
+# libvirt-dbus on the system bus, both ways (its replies and its domain events).
+dbus_system_bus_client(qdw_adapter_libvirt_t)
+allow qdw_adapter_libvirt_t virt_dbus_t:dbus send_msg;
+allow virt_dbus_t qdw_adapter_libvirt_t:dbus send_msg;
+
+# The CPU quota, read from its cgroup to size the runtime's threads.
+fs_search_cgroup_dirs(qdw_adapter_libvirt_t)
+fs_read_cgroup_files(qdw_adapter_libvirt_t)
+
+# The service's socket.
+files_search_pids(qdw_adapter_libvirt_t)
+stream_connect_pattern(qdw_adapter_libvirt_t, qemu_dbus_webrtc_runtime_t, qemu_dbus_webrtc_runtime_t, qemu_dbus_webrtc_t)

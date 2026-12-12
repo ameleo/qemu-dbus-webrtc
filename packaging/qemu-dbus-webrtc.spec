@@ -14,6 +14,7 @@ Source0:        %{name}-%{version}.tar.gz
 Source1:        qemu-dbus-webrtc.sysusers
 Source2:        qemu-dbus-webrtc-libvirt.conf
 Source3:        qemu-dbus-webrtc.tmpfiles
+Source4:        qdw-adapter-libvirt.sysusers
 
 ExclusiveArch:  x86_64
 
@@ -56,7 +57,18 @@ Requires:       selinux-policy-targeted
 %description selinux
 The targeted policy's module for libvirt's D-Bus display, which the distribution's policy does
 not cover (each VM's dbus-daemon, the GPU render node of gl='yes'), and a domain of its own for
-qemu-dbus-webrtc, with types for its configuration, certificate and state.
+qemu-dbus-webrtc, with types for its configuration, certificate, state and adapters' socket,
+and one for the libvirt adapter.
+
+%package adapter-libvirt
+Summary:        libvirt's VMs for qemu-dbus-webrtc
+Requires:       %{name} = %{version}-%{release}
+Requires:       libvirt-dbus
+%{?sysusers_requires_compat}
+
+%description adapter-libvirt
+The VM adapter for libvirt: announces the domains with a D-Bus display to qemu-dbus-webrtc,
+follows their changes, starts, resets and powers them off through libvirt-dbus.
 
 %prep
 %autosetup -p1
@@ -64,7 +76,7 @@ qemu-dbus-webrtc, with types for its configuration, certificate and state.
 %build
 # The commit the tarball comes from, logged by the server at startup.
 %{?commit:export QDW_COMMIT=%{commit}}
-cargo build --release --locked -p qemu-dbus-webrtc
+cargo build --release --locked -p qemu-dbus-webrtc -p qdw-adapter-libvirt
 make -C packaging/selinux -f %{_datadir}/selinux/devel/Makefile qemu-dbus-webrtc.pp
 bzip2 -9c packaging/selinux/qemu-dbus-webrtc.pp > qemu-dbus-webrtc.pp.bz2
 
@@ -72,6 +84,10 @@ bzip2 -9c packaging/selinux/qemu-dbus-webrtc.pp > qemu-dbus-webrtc.pp.bz2
 install -D -m 0755 target/release/qemu-dbus-webrtc %{buildroot}%{_bindir}/qemu-dbus-webrtc
 install -D -m 0644 packaging/qemu-dbus-webrtc.service %{buildroot}%{_unitdir}/qemu-dbus-webrtc.service
 install -D -m 0644 %{SOURCE1} %{buildroot}%{_sysusersdir}/qemu-dbus-webrtc.conf
+install -D -m 0755 target/release/qdw-adapter-libvirt %{buildroot}%{_bindir}/qdw-adapter-libvirt
+install -D -m 0644 packaging/adapters/qdw-adapter-libvirt.service %{buildroot}%{_unitdir}/qdw-adapter-libvirt.service
+install -D -m 0644 %{SOURCE4} %{buildroot}%{_sysusersdir}/qdw-adapter-libvirt.conf
+install -D -m 0644 packaging/adapters/qdw-adapter-libvirt-dbus.conf %{buildroot}%{_datadir}/dbus-1/system.d/qdw-adapter-libvirt.conf
 install -D -m 0644 %{SOURCE3} %{buildroot}%{_tmpfilesdir}/qemu-dbus-webrtc.conf
 install -D -m 0644 %{SOURCE2} %{buildroot}%{_datadir}/dbus-1/system.d/qemu-dbus-webrtc-libvirt.conf
 install -D -m 0640 config.example.toml %{buildroot}%{_sysconfdir}/qemu-dbus-webrtc/config.toml
@@ -90,6 +106,18 @@ install -D -m 0644 qemu-dbus-webrtc.pp.bz2 %{buildroot}%{_datadir}/selinux/packa
 
 %postun
 %systemd_postun_with_restart qemu-dbus-webrtc.service
+
+%pre adapter-libvirt
+%sysusers_create_compat %{SOURCE4}
+
+%post adapter-libvirt
+%systemd_post qdw-adapter-libvirt.service
+
+%preun adapter-libvirt
+%systemd_preun qdw-adapter-libvirt.service
+
+%postun adapter-libvirt
+%systemd_postun_with_restart qdw-adapter-libvirt.service
 
 %pre selinux
 %selinux_relabel_pre -s targeted
@@ -115,6 +143,13 @@ install -D -m 0644 qemu-dbus-webrtc.pp.bz2 %{buildroot}%{_datadir}/selinux/packa
 # Read by the service's account, as the certificate and key in tls/ (named in [listen]).
 %config(noreplace) %attr(0640,root,qemu-dbus-webrtc) %{_sysconfdir}/qemu-dbus-webrtc/config.toml
 %dir %attr(0750,root,qemu-dbus-webrtc) %{_sysconfdir}/qemu-dbus-webrtc/tls
+
+%files adapter-libvirt
+%license LICENSE
+%{_bindir}/qdw-adapter-libvirt
+%{_unitdir}/qdw-adapter-libvirt.service
+%{_sysusersdir}/qdw-adapter-libvirt.conf
+%{_datadir}/dbus-1/system.d/qdw-adapter-libvirt.conf
 
 %files selinux
 %license LICENSE
