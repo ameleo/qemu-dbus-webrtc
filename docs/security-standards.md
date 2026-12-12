@@ -71,13 +71,13 @@ authenticated connection to the broker.
 
 | Recommendation | Status | How |
 |---|---|---|
-| ANSSI Linux R35: a unique, dedicated service account | Met | `qemu-dbus-webrtc`, not root, not in `libvirt` |
+| ANSSI Linux R35: a unique, dedicated service account | Met | `qemu-dbus-webrtc`, not root, not in `libvirt`; libvirt's adapter has its own, `qdw-adapter-libvirt` |
 | ANSSI Linux R37, R46: mandatory access control, SELinux enforcing with the targeted policy | Met | Tested enforcing; the `-selinux` package adds the module |
 | ANSSI Linux R64: run services with the least privileges | Met | One capability (`CAP_AUDIT_WRITE`), `NoNewPrivileges` |
 | ANSSI Linux R65: isolate services with the kernel's confinement and filtering | Met | Own SELinux domain (`qemu_dbus_webrtc_t`); systemd sandbox: read-only system, private `/tmp`, system call filter, restricted address families, namespaces |
 | ANSSI Linux R78: network services in separate environments | Met | Own account and SELinux domain |
 | ANSSI Linux R50, R51: restrict access to sensitive files | Met | Configuration 0640 and `tls/` 0750, root and the service's group; state 0700; the key can be sealed to the TPM |
-| ANSSI Linux R52: restrict access to sockets | Partial | Each VM's display bus admits the service by name (libvirt patch); the `qemu` group still opens every VM's QMP socket and bus |
+| ANSSI Linux R52: restrict access to sockets | Partial | Each VM's display bus admits the service by name (libvirt patch); the adapters' socket admits the group `qemu-dbus-webrtc-adapters` only; the `qemu` group still opens every VM's QMP socket and bus |
 | ANSSI Linux R72, R73: dedicated service logs, auditd | Met | The service's journal; sign-ins and sessions in auditd |
 | ANSSI Linux R80: reduce network services' attack surface | Met | Broker mode opens no inbound port; metrics off by default |
 

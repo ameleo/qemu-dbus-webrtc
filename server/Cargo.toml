@@ -20,6 +20,7 @@ tower.workspace = true
 qdw-audio.workspace = true
 qdw-protocol = { workspace = true, features = ["broker"] }
 qdw-web.workspace = true
+qdw-adapter.workspace = true
 qdw-qemu.workspace = true
 qdw-screen.workspace = true
 qdw-video-vaapi.workspace = true

@@ -1,0 +1,45 @@
+[Unit]
+Description=libvirt's VMs for qemu-dbus-webrtc
+Documentation=https://github.com/ameleo/qemu-dbus-webrtc/blob/main/docs/design/vm-adapters.md
+After=libvirt-dbus.service qemu-dbus-webrtc.service
+Wants=libvirt-dbus.service
+
+[Service]
+Type=exec
+# Its own account: a member of qemu-dbus-webrtc-adapters, which reaches the server's socket,
+# and allowed by qdw-adapter-libvirt-dbus.conf the few libvirt-dbus calls it makes. Not the
+# group libvirt, which is root on the host.
+User=qdw-adapter-libvirt
+Group=qdw-adapter-libvirt
+SupplementaryGroups=qemu-dbus-webrtc-adapters
+ExecStart=/usr/bin/qdw-adapter-libvirt
+Restart=on-failure
+RestartSec=2s
+
+# Hardening: it talks to the system bus and to the server's socket, nothing else.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+RestrictAddressFamilies=AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

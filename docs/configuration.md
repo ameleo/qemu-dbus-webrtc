@@ -16,7 +16,7 @@ Command-line options override the file.
 | `--listen <address:port>` | Listening address |
 | `--tls <cert.pem> <key.pem>` | Certificate and key, unless set in the file |
 | `--record <path prefix>` | Record each screen's stream to a file |
-| `--domain <name>`, `--dbus <address>`, `--qmp <socket>` | A static VM |
+| `--dbus <address>`, `--qmp <socket>` | A static VM |
 | `--codecs` | List the codecs each GPU, and the CPU, can encode |
 | `hash-password` | Hash a password for the configuration |
 
@@ -170,6 +170,35 @@ rate(qdw_dropped_frames_total[5m]) / (rate(qdw_dropped_frames_total[5m]) + rate(
 # Password guessing: more than 10 refused sign-ins in 5 minutes
 increase(qdw_auth_failures_total[5m]) > 10
 ```
+
+## VM managers
+
+The server finds the VMs through the VM managers' adapters, and in a static list.
+
+An adapter is a process of its own that connects to the server's socket, announces its manager's
+VMs and their changes, starts a VM that is off when a client asks for it, and may reset it. For
+libvirt, run `qdw-adapter-libvirt` (package `qemu-dbus-webrtc-adapter-libvirt`): it announces the
+domains with `<graphics type='dbus'/>` and starts them through libvirt-dbus. With `--no-start`,
+it leaves the domains that are off to libvirt. Any other VM manager plugs in with an adapter of
+its own: see [design/vm-adapters.md](design/vm-adapters.md).
+
+`[adapters]` sets the socket:
+
+| Setting | Default | Effect |
+|---|---|---|
+| `enabled` | `true` | Listen for adapters |
+| `socket` | `/run/qemu-dbus-webrtc/adapters.socket` | Where; an absolute path |
+
+The socket's directory decides who may connect. The packaged one
+([qemu-dbus-webrtc.tmpfiles](../packaging/qemu-dbus-webrtc.tmpfiles)) is set-group-ID, of the
+group `qemu-dbus-webrtc-adapters`: its members may connect, nobody else. Without the directory,
+the server runs without adapters, unless `socket` is set, when it fails to start.
+
+`[[vm]]` lists VMs of no VM manager, each with its QMP socket (`qmp`, for
+`-display dbus,p2p=on`) or the D-Bus bus on which QEMU owns `org.qemu` (`dbus`).
+
+`[libvirt]`, `[proxmox]`, `[[vm]] domain` and `--domain` are no longer supported: the server
+refuses to start with them, and names the adapter to run instead.
 
 ## When the server attaches
 

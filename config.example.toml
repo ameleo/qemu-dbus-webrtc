@@ -17,14 +17,14 @@ password = "$argon2id$v=19$m=65536,t=3,p=4$..."
 # How long a signed-in session lasts, in hours, before its user signs in again (1 to 720).
 # session_hours = 12
 
-# Accounts, each with the VMs it may open: by UUID or name (libvirt domain, Proxmox VM ID or
-# name), or "*" for all of them. A VM that no account names is open to none.
+# Accounts, each with the VMs it may open: by UUID or name (as the VM's adapter names it: a
+# libvirt domain's name), or "*" for all of them. A VM that no account names is open to none.
 [[account]]
 user = "alice"
 password = "$argon2id$v=19$m=65536,t=3,p=4$..."
 vms = ["win11-alice", "b8ff54ee-77f5-43dd-aa19-de8eaed5eb75"]
 # It may also reset these VMs from the console's toolbar, for a guest that no longer answers
-# (through libvirt, or QEMU's QMP socket). Default: false.
+# (through the VM's adapter, or QEMU's QMP socket). Default: false.
 power = true
 # It may also watch these VMs' sessions (?shadow in the address), and ask to control them, once
 # the user signed in to the guest agreed, through the guest agent. Default: false.
@@ -125,26 +125,16 @@ min = 4000
 start = 10000
 max = 30000
 
-# VM discovery: all enabled VM managers, plus the static VMs below.
+# VM discovery: the VMs the VM managers' adapters announce (qdw-adapter-libvirt for libvirt,
+# see docs/design/vm-adapters.md), plus the static VMs below.
 
-[libvirt]
-# libvirt domains with <graphics type='dbus'>. Default: enabled.
+[adapters]
+# The socket adapters connect to. Default: enabled, at the path below; its directory decides
+# who may connect (the packaged one: the group qemu-dbus-webrtc-adapters).
 enabled = true
-# Start a stopped domain when a client requests it (through libvirt-dbus). Default: false;
-# without authentication, anyone who can reach the server could start the host's VMs.
-start = false
-# Directory of libvirt's display buses, used without libvirt-dbus (running domains only).
-# dir = "/run/libvirt/qemu/dbus"
+# socket = "/run/qemu-dbus-webrtc/adapters.socket"
 
-[proxmox]
-# Proxmox VE VMs started with -display dbus,p2p=on (`args:` in their configuration).
-# Default: disabled. Untested.
-enabled = false
-# run_dir = "/var/run/qemu-server"
-# conf_dir = "/etc/pve/qemu-server"
-
-# Static VMs, outside any VM manager above, each with one of: qmp (its QMP socket, for
-# -display dbus,p2p=on), dbus (the D-Bus bus on which QEMU owns org.qemu), or domain (a libvirt
-# domain name).
+# Static VMs, of no VM manager, each with one of: qmp (its QMP socket, for
+# -display dbus,p2p=on) or dbus (the D-Bus bus on which QEMU owns org.qemu).
 [[vm]]
 qmp = "/run/qemu/vm.qmp"

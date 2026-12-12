@@ -7,7 +7,7 @@
 # unconfined. Each rule answers a denial measured on a libvirt 12.5 / QEMU 11.1 host; refusals
 # the display works without are kept quiet (dontaudit) rather than allowed.
 
-policy_module(qemu-dbus-webrtc, 2.0)
+policy_module(qemu-dbus-webrtc, 2.1)
 
 gen_require(`
     type svirt_t;
@@ -61,6 +61,10 @@ init_read_pid_files(qemu_dbus_webrtc_t)
 type qemu_dbus_webrtc_var_lib_t;
 files_type(qemu_dbus_webrtc_var_lib_t)
 
+# /run/qemu-dbus-webrtc: the socket VM adapters connect to.
+type qemu_dbus_webrtc_runtime_t;
+files_pid_file(qemu_dbus_webrtc_runtime_t)
+
 # --- libvirt: the per-VM dbus-daemon, in the VM's domain -----------------------------------
 
 # virtqemud execs dbus-daemon under the VM's label (qemuDBusStart): dbus-daemon becomes an
@@ -113,9 +117,8 @@ manage_dirs_pattern(qemu_dbus_webrtc_t, qemu_dbus_webrtc_var_lib_t, qemu_dbus_we
 manage_files_pattern(qemu_dbus_webrtc_t, qemu_dbus_webrtc_var_lib_t, qemu_dbus_webrtc_var_lib_t)
 files_search_var_lib(qemu_dbus_webrtc_t)
 
-# A client of the system bus (libvirt-dbus), logging to the journal, and writing sign-ins and
-# sessions to the audit trail (CAP_AUDIT_WRITE, the unit's only capability).
-dbus_system_bus_client(qemu_dbus_webrtc_t)
+# Logging to the journal, and writing sign-ins and sessions to the audit trail
+# (CAP_AUDIT_WRITE, the unit's only capability).
 logging_send_syslog_msg(qemu_dbus_webrtc_t)
 logging_send_audit_msgs(qemu_dbus_webrtc_t)
 
@@ -152,17 +155,21 @@ allow qemu_dbus_webrtc_t qemu_var_run_t:dir search;
 allow qemu_dbus_webrtc_t svirt_image_t:sock_file write;
 allow qemu_dbus_webrtc_t svirt_t:unix_stream_socket connectto;
 
+# The socket VM adapters connect to: replaced at each start, in its directory; the adapters'
+# connections on it. An unconfined adapter needs nothing more; a confined one calls
+# qemu_dbus_webrtc_stream_connect (qemu-dbus-webrtc.if).
+files_search_pids(qemu_dbus_webrtc_t)
+allow qemu_dbus_webrtc_t qemu_dbus_webrtc_runtime_t:dir { getattr search write add_name remove_name };
+manage_sock_files_pattern(qemu_dbus_webrtc_t, qemu_dbus_webrtc_runtime_t, qemu_dbus_webrtc_runtime_t)
+allow qemu_dbus_webrtc_t self:unix_stream_socket create_stream_socket_perms;
+
 # The host's TPM, which holds its key to a broker ([broker] tpm). UNTESTED: the test host runs
 # without one (tpm = "none").
 dev_rw_tpm(qemu_dbus_webrtc_t)
 
-# --- The service with the VMs and libvirt-dbus ---------------------------------------------
+# --- The service with the VMs ----------------------------------------------------------------
 # The other side of these exchanges is enforced while the service's domain is measured, so
 # they are written out ahead.
-
-# Its calls to libvirt-dbus on the system bus, and their replies.
-allow qemu_dbus_webrtc_t virt_dbus_t:dbus send_msg;
-allow virt_dbus_t qemu_dbus_webrtc_t:dbus send_msg;
 
 # Its messages on each VM's bus (display, input, audio, clipboard, usbredir), both ways.
 allow qemu_dbus_webrtc_t svirt_t:dbus send_msg;
@@ -176,3 +183,25 @@ allow svirt_t qemu_dbus_webrtc_t:unix_stream_socket { getattr getopt setopt read
 # the service's processes.
 dontaudit svirt_t qemu_dbus_webrtc_t:dir search;
 dontaudit svirt_t qemu_dbus_webrtc_t:file { open read };
+
+# --- qdw-adapter-libvirt: libvirt's VMs, announced to the service ---------------------------
+# A domain of its own: a service of /usr/bin runs as unconfined_service_t, which may not send
+# libvirt-dbus a message.
+
+type qdw_adapter_libvirt_t;
+type qdw_adapter_libvirt_exec_t;
+init_daemon_domain(qdw_adapter_libvirt_t, qdw_adapter_libvirt_exec_t)
+init_nnp_daemon_domain(qdw_adapter_libvirt_t)
+
+# libvirt-dbus on the system bus, both ways (its replies and its domain events).
+dbus_system_bus_client(qdw_adapter_libvirt_t)
+allow qdw_adapter_libvirt_t virt_dbus_t:dbus send_msg;
+allow virt_dbus_t qdw_adapter_libvirt_t:dbus send_msg;
+
+# The CPU quota, read from its cgroup to size the runtime's threads.
+fs_search_cgroup_dirs(qdw_adapter_libvirt_t)
+fs_read_cgroup_files(qdw_adapter_libvirt_t)
+
+# The service's socket.
+files_search_pids(qdw_adapter_libvirt_t)
+stream_connect_pattern(qdw_adapter_libvirt_t, qemu_dbus_webrtc_runtime_t, qemu_dbus_webrtc_runtime_t, qemu_dbus_webrtc_t)

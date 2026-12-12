@@ -17,7 +17,7 @@ use crate::session::transport;
 use crate::vms::providers::{Providers, Source};
 
 pub const USAGE: &str = "usage: qemu-dbus-webrtc [--config <file.toml>] \
-                         [--qmp <QMP socket> | --dbus <D-Bus address> | --domain <libvirt domain>]... \
+                         [--qmp <QMP socket> | --dbus <D-Bus address>]... \
                          [--codec av1|vp9|hevc] [--chroma 420|444] [--software] [--bitrate <max kbit/s>] \
                          [--record <path prefix>] [--listen <address:port>] \
                          --tls <certificate.pem> <key.pem>\n       \
@@ -39,11 +39,8 @@ const MAX_BITRATE: u32 = 30_000;
 /// the host's network, behind a NAT, reaches no session unless the router forwards ports to it.
 const DEFAULT_STUN: &str = "stun.l.google.com:19302";
 
-/// Where libvirt puts the D-Bus bus of a domain's display.
-const LIBVIRT_DBUS_DIR: &str = "/run/libvirt/qemu/dbus";
-/// Where Proxmox VE puts the VMs' QMP sockets and their configurations.
-const PROXMOX_RUN_DIR: &str = "/var/run/qemu-server";
-const PROXMOX_CONF_DIR: &str = "/etc/pve/qemu-server";
+/// Where VM adapters connect by default (see `vms::adapters`).
+const ADAPTERS_SOCKET: &str = qdw_adapter::SOCKET;
 
 /// The configuration file. Every setting is optional; an unknown one is an error, so that a
 /// typing mistake does not go unnoticed.
@@ -56,8 +53,11 @@ struct File {
     listen: Listen,
     video: Video,
     bitrate: Bitrate,
-    libvirt: Libvirt,
-    proxmox: ProxmoxFile,
+    /// Removed: the server found libvirt's and Proxmox VE's VMs itself; adapters do now.
+    /// Named, for a clear error.
+    libvirt: Option<serde::de::IgnoredAny>,
+    proxmox: Option<serde::de::IgnoredAny>,
+    adapters: AdaptersFile,
     vm: Vec<Vm>,
     account: Vec<AccountFile>,
     turn: Vec<TurnFile>,
@@ -206,31 +206,21 @@ struct Bitrate {
     max: Option<u32>,
 }
 
-/// The VMs of libvirt: on by default.
+/// The socket VM adapters connect to: on by default.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct Libvirt {
+struct AdaptersFile {
     enabled: Option<bool>,
-    dir: Option<PathBuf>,
-    /// Start a domain that is off when a client asks for it: off by default.
-    start: Option<bool>,
+    socket: Option<PathBuf>,
 }
 
-/// The VMs of Proxmox VE: off by default.
-#[derive(Debug, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct ProxmoxFile {
-    enabled: Option<bool>,
-    run_dir: Option<PathBuf>,
-    conf_dir: Option<PathBuf>,
-}
-
-/// A VM of no VM manager the server knows: one of the three.
+/// A VM given by hand, of no VM manager: one of the two.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Vm {
     qmp: Option<PathBuf>,
     dbus: Option<String>,
+    /// Removed with libvirt's provider. Named, for a clear error.
     domain: Option<String>,
 }
 
@@ -294,6 +284,9 @@ pub struct Config {
     tls: Option<session::Tls>,
     /// Where the VMs are found.
     pub providers: Providers,
+    /// The socket VM adapters connect to, if any, and whether the configuration names it: a
+    /// socket named is required, the default one is not.
+    pub adapters: Option<(PathBuf, bool)>,
     /// The connection broker the host reaches, if it has one.
     pub broker: Option<crate::host::broker::Settings>,
     /// How the host gets its certificate from the broker's ACME server, if it does.
@@ -321,6 +314,13 @@ pub fn parse(args: Vec<String>) -> Result<Config> {
             bail!(USAGE)
         };
         file = read(Path::new(path))?;
+    }
+    if file.libvirt.is_some() || file.proxmox.is_some() {
+        bail!(
+            "[libvirt] and [proxmox] are no longer supported: the server finds the VMs through \
+             adapters ([adapters]); for libvirt, run qdw-adapter-libvirt (see \
+             docs/design/vm-adapters.md)"
+        );
     }
     if file.acme.is_some() {
         bail!(
@@ -354,10 +354,10 @@ pub fn parse(args: Vec<String>) -> Result<Config> {
                 dbus: Some(value),
                 ..Vm::default()
             }),
-            "--domain" => vms.push(Vm {
-                domain: Some(value),
-                ..Vm::default()
-            }),
+            "--domain" => bail!(
+                "--domain is no longer supported: run qdw-adapter-libvirt, or give the domain's \
+                 bus with --dbus"
+            ),
             "--codec" => video.codec = Some(value),
             "--chroma" => video.chroma = Some(value),
             "--bitrate" => max_bitrate = Some(value.parse().context(USAGE)?),
@@ -372,38 +372,33 @@ pub fn parse(args: Vec<String>) -> Result<Config> {
         }
     }
 
-    let libvirt_dir = file.libvirt.dir.unwrap_or_else(|| LIBVIRT_DBUS_DIR.into());
     let statics = vms
         .into_iter()
         .map(|vm| match (vm.qmp, vm.dbus, vm.domain) {
+            (_, _, Some(_)) => bail!(
+                "a [[vm]] domain is no longer supported: run qdw-adapter-libvirt, or give the \
+                 domain's bus in dbus"
+            ),
             (Some(qmp), None, None) => Ok(Source::Qmp(qmp)),
             (None, Some(address), None) => Ok(Source::Dbus(address)),
-            (None, None, Some(domain)) => Ok(Source::Domain {
-                dir: libvirt_dir.clone(),
-                domain,
-            }),
-            _ => bail!("a [[vm]] takes one of qmp, dbus or domain"),
+            _ => bail!("a [[vm]] takes one of qmp or dbus"),
         })
         .collect::<Result<Vec<_>>>()?;
-    let providers = Providers::new(
-        file.libvirt.enabled.unwrap_or(true).then(|| {
-            crate::vms::libvirt::Libvirt::new(libvirt_dir, file.libvirt.start.unwrap_or(false))
-        }),
-        file.proxmox
-            .enabled
-            .unwrap_or(false)
-            .then(|| crate::vms::proxmox::Proxmox {
-                run_dir: file
-                    .proxmox
-                    .run_dir
-                    .unwrap_or_else(|| PROXMOX_RUN_DIR.into()),
-                conf_dir: file
-                    .proxmox
-                    .conf_dir
-                    .unwrap_or_else(|| PROXMOX_CONF_DIR.into()),
-            }),
-        statics,
-    );
+    let providers = Providers::new(statics);
+
+    let adapters = file.adapters.enabled.unwrap_or(true).then(|| {
+        let named = file.adapters.socket.is_some();
+        let socket = file
+            .adapters
+            .socket
+            .unwrap_or_else(|| ADAPTERS_SOCKET.into());
+        (socket, named)
+    });
+    if let Some((socket, _)) = &adapters
+        && !socket.is_absolute()
+    {
+        bail!("[adapters] socket: an absolute path");
+    }
 
     let codec_given = video.codec.is_some();
     let software = video.software.unwrap_or(false);
@@ -611,6 +606,7 @@ pub fn parse(args: Vec<String>) -> Result<Config> {
         listen,
         tls,
         providers,
+        adapters,
         broker,
         attestation,
         metrics: file.metrics.listen,
@@ -652,7 +648,6 @@ mod tests {
         assert_eq!(file.listen.address, Some("0.0.0.0:8090".parse().unwrap()));
         assert_eq!(file.video.codec.as_deref(), Some("av1"));
         assert_eq!(file.bitrate.max, Some(30_000));
-        assert_eq!(file.libvirt.enabled, Some(true));
         assert_eq!(file.vm.len(), 1);
         assert_eq!(file.account.len(), 1);
         assert_eq!(file.account[0].vms.len(), 2);
@@ -821,7 +816,7 @@ mod tests {
         std::fs::write(
             &path,
             "[listen]\ncertificate = \"c.pem\"\nkey = \"k.pem\"\n[video]\ncodec = \"hevc\"\n\
-             [bitrate]\nmax = 20000\n[libvirt]\nenabled = false\n[[vm]]\nqmp = \"/run/vm.qmp\"\n",
+             [bitrate]\nmax = 20000\n[[vm]]\nqmp = \"/run/vm.qmp\"\n",
         )
         .unwrap();
         let config = path.to_str().unwrap();
@@ -831,7 +826,6 @@ mod tests {
         .unwrap();
         assert_eq!(c.vm.settings.codec, Codec::Av1);
         assert_eq!(c.vm.bitrates.max, 20_000);
-        assert!(c.providers.libvirt.is_none());
         assert_eq!(c.providers.statics.0.len(), 2);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -856,11 +850,29 @@ mod tests {
     }
 
     #[test]
-    fn libvirt_by_default_proxmox_on_demand() {
+    fn adapters_by_default_and_the_vm_managers_sections_refused() {
         let c = parse(args("--tls c.pem k.pem")).unwrap();
-        assert!(c.providers.libvirt.is_some());
-        assert!(c.providers.proxmox.is_none());
         assert!(c.providers.statics.0.is_empty());
+        assert_eq!(
+            c.adapters,
+            Some((PathBuf::from(qdw_adapter::SOCKET), false))
+        );
+        let dir = std::env::temp_dir().join(format!("qdw-config-managers-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, text) in [
+            ("libvirt", "[libvirt]\nstart = true\n"),
+            ("proxmox", "[proxmox]\nenabled = true\n"),
+            ("domain", "[[vm]]\ndomain = \"win\"\n"),
+        ] {
+            let path = dir.join(format!("{name}.toml"));
+            std::fs::write(&path, text).unwrap();
+            let error = parse(args(&format!("--config {}", path.to_str().unwrap())))
+                .err()
+                .unwrap();
+            assert!(error.to_string().contains("qdw-adapter-libvirt"), "{error}");
+        }
+        assert!(parse(args("--domain win")).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

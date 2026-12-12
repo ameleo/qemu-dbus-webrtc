@@ -1,0 +1,18 @@
+[package]
+name = "qdw-adapter-libvirt"
+description = "The VMs of libvirt for qemu-dbus-webrtc, through libvirt-dbus"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+futures-util.workspace = true
+qdw-adapter.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "time"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+zbus.workspace = true
