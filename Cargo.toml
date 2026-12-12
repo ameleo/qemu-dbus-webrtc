@@ -11,6 +11,7 @@ repository = "https://github.com/ameleo/qemu-dbus-webrtc"
 publish = false
 
 [workspace.dependencies]
+qdw-adapter = { path = "crates/adapter" }
 qdw-audio = { path = "crates/audio" }
 qdw-protocol = { path = "crates/protocol" }
 qdw-qemu = { path = "crates/qemu" }

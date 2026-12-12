@@ -4,7 +4,8 @@
 //! to attach to their display. Each one lists the VMs it sees (their way in while they run,
 //! and their UUID and names when it knows them without attaching), and may start one that is
 //! off; the server takes the VM a client asks for by its UUID or name. A new VM manager is a
-//! new provider: libvirt is in `libvirt.rs`, Proxmox VE in `proxmox.rs`.
+//! new provider: libvirt is in `libvirt.rs`, Proxmox VE in `proxmox.rs`; or, without a change
+//! to the server, an adapter (`adapters.rs`).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -17,6 +18,7 @@ use futures_util::future::BoxFuture;
 use qdw_qemu::display::{self, Attach, VmProxy};
 use tracing::{debug, warn};
 
+use crate::vms::adapters::Adapters;
 use crate::vms::libvirt::Libvirt;
 use crate::vms::proxmox::Proxmox;
 
@@ -158,6 +160,8 @@ struct Probed {
 /// The VM managers the server asks, in order.
 #[derive(Default)]
 pub struct Providers {
+    /// The VM managers connected to the server's socket: asked first.
+    pub adapters: Adapters,
     pub libvirt: Option<Libvirt>,
     pub proxmox: Option<Proxmox>,
     pub statics: Statics,
@@ -169,6 +173,7 @@ pub struct Providers {
 impl Providers {
     pub fn new(libvirt: Option<Libvirt>, proxmox: Option<Proxmox>, statics: Vec<Source>) -> Self {
         Self {
+            adapters: Adapters::default(),
             libvirt,
             proxmox,
             statics: Statics(statics),
@@ -177,7 +182,7 @@ impl Providers {
     }
 
     fn all(&self) -> Vec<&dyn Provider> {
-        let mut all: Vec<&dyn Provider> = Vec::new();
+        let mut all: Vec<&dyn Provider> = vec![&self.adapters];
         if let Some(libvirt) = &self.libvirt {
             all.push(libvirt);
         }

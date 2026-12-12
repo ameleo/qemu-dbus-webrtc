@@ -7,7 +7,7 @@
 # unconfined. Each rule answers a denial measured on a libvirt 12.5 / QEMU 11.1 host; refusals
 # the display works without are kept quiet (dontaudit) rather than allowed.
 
-policy_module(qemu-dbus-webrtc, 2.0)
+policy_module(qemu-dbus-webrtc, 2.1)
 
 gen_require(`
     type svirt_t;
@@ -60,6 +60,10 @@ init_read_pid_files(qemu_dbus_webrtc_t)
 # /var/lib/qemu-dbus-webrtc: the broker mode's state (ACME account, the host's certificate).
 type qemu_dbus_webrtc_var_lib_t;
 files_type(qemu_dbus_webrtc_var_lib_t)
+
+# /run/qemu-dbus-webrtc: the socket VM adapters connect to.
+type qemu_dbus_webrtc_runtime_t;
+files_pid_file(qemu_dbus_webrtc_runtime_t)
 
 # --- libvirt: the per-VM dbus-daemon, in the VM's domain -----------------------------------
 
@@ -151,6 +155,14 @@ allow qemu_dbus_webrtc_t virt_var_run_t:dir search;
 allow qemu_dbus_webrtc_t qemu_var_run_t:dir search;
 allow qemu_dbus_webrtc_t svirt_image_t:sock_file write;
 allow qemu_dbus_webrtc_t svirt_t:unix_stream_socket connectto;
+
+# The socket VM adapters connect to: replaced at each start, in its directory; the adapters'
+# connections on it. An unconfined adapter needs nothing more; a confined one calls
+# qemu_dbus_webrtc_stream_connect (qemu-dbus-webrtc.if).
+files_search_pids(qemu_dbus_webrtc_t)
+allow qemu_dbus_webrtc_t qemu_dbus_webrtc_runtime_t:dir { getattr search write add_name remove_name };
+manage_sock_files_pattern(qemu_dbus_webrtc_t, qemu_dbus_webrtc_runtime_t, qemu_dbus_webrtc_runtime_t)
+allow qemu_dbus_webrtc_t self:unix_stream_socket create_stream_socket_perms;
 
 # The host's TPM, which holds its key to a broker ([broker] tpm). UNTESTED: the test host runs
 # without one (tpm = "none").

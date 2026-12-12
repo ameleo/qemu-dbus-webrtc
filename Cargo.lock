@@ -2228,6 +2228,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "qdw-adapter"
+version = "0.5.0"
+dependencies = [
+ "futures-util",
+ "serde",
+ "tokio",
+ "tracing",
+ "zbus",
+]
+
+[[package]]
 name = "qdw-agent-protocol"
 version = "0.7.0"
 source = "git+https://github.com/ameleo/qdw-agent-protocol?tag=v0.7.0#003de5295c6d3ee6807a5fe5f834a5fcbac51b42"
@@ -2328,6 +2339,7 @@ dependencies = [
  "hyper-util",
  "if-addrs",
  "prometheus-client",
+ "qdw-adapter",
  "qdw-audio",
  "qdw-protocol",
  "qdw-qemu",

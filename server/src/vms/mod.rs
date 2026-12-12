@@ -4,6 +4,7 @@
 //! detaches a while after the last one left, so that a VM nobody watches costs nothing, to the
 //! server or to QEMU, and a client that reconnects finds its VM still attached.
 
+pub mod adapters;
 pub mod copied;
 pub mod libvirt;
 pub mod power;

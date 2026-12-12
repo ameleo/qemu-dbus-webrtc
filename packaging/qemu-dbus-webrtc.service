@@ -30,6 +30,10 @@ ProtectSystem=strict
 # /var/lib/qemu-dbus-webrtc: writable despite ProtectSystem, the account's own.
 StateDirectory=qemu-dbus-webrtc
 StateDirectoryMode=0700
+# The socket VM adapters connect to, in the directory tmpfiles.d makes for it (set-group-ID, the
+# group qemu-dbus-webrtc-adapters): not RuntimeDirectory, which would make it the service's
+# group.
+ReadWritePaths=/run/qemu-dbus-webrtc
 ProtectHome=yes
 PrivateTmp=yes
 ProtectKernelTunables=yes

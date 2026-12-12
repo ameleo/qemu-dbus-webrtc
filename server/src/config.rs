@@ -42,6 +42,8 @@ const DEFAULT_STUN: &str = "stun.l.google.com:19302";
 /// Where libvirt puts the D-Bus bus of a domain's display.
 const LIBVIRT_DBUS_DIR: &str = "/run/libvirt/qemu/dbus";
 /// Where Proxmox VE puts the VMs' QMP sockets and their configurations.
+/// Where VM adapters connect by default (see `vms::adapters`).
+const ADAPTERS_SOCKET: &str = qdw_adapter::SOCKET;
 const PROXMOX_RUN_DIR: &str = "/var/run/qemu-server";
 const PROXMOX_CONF_DIR: &str = "/etc/pve/qemu-server";
 
@@ -58,6 +60,7 @@ struct File {
     bitrate: Bitrate,
     libvirt: Libvirt,
     proxmox: ProxmoxFile,
+    adapters: AdaptersFile,
     vm: Vec<Vm>,
     account: Vec<AccountFile>,
     turn: Vec<TurnFile>,
@@ -225,6 +228,14 @@ struct ProxmoxFile {
     conf_dir: Option<PathBuf>,
 }
 
+/// The socket VM adapters connect to: on by default.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct AdaptersFile {
+    enabled: Option<bool>,
+    socket: Option<PathBuf>,
+}
+
 /// A VM of no VM manager the server knows: one of the three.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -294,6 +305,9 @@ pub struct Config {
     tls: Option<session::Tls>,
     /// Where the VMs are found.
     pub providers: Providers,
+    /// The socket VM adapters connect to, if any, and whether the configuration names it: a
+    /// socket named is required, the default one is not.
+    pub adapters: Option<(PathBuf, bool)>,
     /// The connection broker the host reaches, if it has one.
     pub broker: Option<crate::host::broker::Settings>,
     /// How the host gets its certificate from the broker's ACME server, if it does.
@@ -404,6 +418,20 @@ pub fn parse(args: Vec<String>) -> Result<Config> {
             }),
         statics,
     );
+
+    let adapters = file.adapters.enabled.unwrap_or(true).then(|| {
+        let named = file.adapters.socket.is_some();
+        let socket = file
+            .adapters
+            .socket
+            .unwrap_or_else(|| ADAPTERS_SOCKET.into());
+        (socket, named)
+    });
+    if let Some((socket, _)) = &adapters
+        && !socket.is_absolute()
+    {
+        bail!("[adapters] socket: an absolute path");
+    }
 
     let codec_given = video.codec.is_some();
     let software = video.software.unwrap_or(false);
@@ -611,6 +639,7 @@ pub fn parse(args: Vec<String>) -> Result<Config> {
         listen,
         tls,
         providers,
+        adapters,
         broker,
         attestation,
         metrics: file.metrics.listen,

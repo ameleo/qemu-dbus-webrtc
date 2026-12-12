@@ -13,6 +13,7 @@ Source0:        %{name}-%{version}.tar.gz
 # The account, also in the tarball: a source of its own, which %%pre takes in when built.
 Source1:        qemu-dbus-webrtc.sysusers
 Source2:        qemu-dbus-webrtc-libvirt.conf
+Source3:        qemu-dbus-webrtc.tmpfiles
 
 ExclusiveArch:  x86_64
 
@@ -71,6 +72,7 @@ bzip2 -9c packaging/selinux/qemu-dbus-webrtc.pp > qemu-dbus-webrtc.pp.bz2
 install -D -m 0755 target/release/qemu-dbus-webrtc %{buildroot}%{_bindir}/qemu-dbus-webrtc
 install -D -m 0644 packaging/qemu-dbus-webrtc.service %{buildroot}%{_unitdir}/qemu-dbus-webrtc.service
 install -D -m 0644 %{SOURCE1} %{buildroot}%{_sysusersdir}/qemu-dbus-webrtc.conf
+install -D -m 0644 %{SOURCE3} %{buildroot}%{_tmpfilesdir}/qemu-dbus-webrtc.conf
 install -D -m 0644 %{SOURCE2} %{buildroot}%{_datadir}/dbus-1/system.d/qemu-dbus-webrtc-libvirt.conf
 install -D -m 0640 config.example.toml %{buildroot}%{_sysconfdir}/qemu-dbus-webrtc/config.toml
 install -d -m 0750 %{buildroot}%{_sysconfdir}/qemu-dbus-webrtc/tls
@@ -80,6 +82,7 @@ install -D -m 0644 qemu-dbus-webrtc.pp.bz2 %{buildroot}%{_datadir}/selinux/packa
 %sysusers_create_compat %{SOURCE1}
 
 %post
+%tmpfiles_create qemu-dbus-webrtc.conf
 %systemd_post qemu-dbus-webrtc.service
 
 %preun
@@ -106,6 +109,7 @@ install -D -m 0644 qemu-dbus-webrtc.pp.bz2 %{buildroot}%{_datadir}/selinux/packa
 %{_bindir}/qemu-dbus-webrtc
 %{_unitdir}/qemu-dbus-webrtc.service
 %{_sysusersdir}/qemu-dbus-webrtc.conf
+%{_tmpfilesdir}/qemu-dbus-webrtc.conf
 %{_datadir}/dbus-1/system.d/qemu-dbus-webrtc-libvirt.conf
 %dir %attr(0755,root,root) %{_sysconfdir}/qemu-dbus-webrtc
 # Read by the service's account, as the certificate and key in tls/ (named in [listen]).
