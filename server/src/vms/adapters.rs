@@ -18,6 +18,7 @@ use qdw_adapter::wire::{
     ADAPTER_INTERFACE, ADAPTER_PATH, AdapterProxy, HOST_PATH, VERSION, VmDict,
 };
 use qdw_adapter::{Action, Display, State, Vm};
+use qdw_protocol::broker::v1::VmState;
 use qdw_qemu::display::Attach;
 use tracing::{debug, info, warn};
 
@@ -35,6 +36,7 @@ const RESET_TIME: Duration = Duration::from_secs(30);
 #[derive(Clone, Default)]
 pub struct Adapters {
     registry: Arc<Mutex<Registry<AdapterProxy<'static>>>>,
+    inventory_changed: Arc<tokio::sync::Notify>,
 }
 
 /// What the adapters announced. A VM two of them announce is kept by the first to announce
@@ -179,6 +181,13 @@ impl Provider for Adapters {
                 uuid: Some(uuid.clone()),
                 names: vm.names.clone(),
                 startable: vm.state == State::Off && vm.actions.contains(&Action::Start),
+                state: match vm.state {
+                    State::Running => VmState::Running,
+                    State::Off => VmState::Off,
+                    State::Paused => VmState::Paused,
+                    State::Starting => VmState::Starting,
+                    State::Stopping => VmState::Stopping,
+                },
             })
             .collect();
         async move { Ok(candidates) }.boxed()
@@ -238,6 +247,11 @@ impl Signal {
 }
 
 impl Adapters {
+    /// Wait for an adapter to change the inventory.
+    pub async fn inventory_changed(&self) {
+        self.inventory_changed.notified().await;
+    }
+
     /// The adapter keeping the VM `uuid`, if the VM lists `action`.
     fn owner(&self, uuid: &str, action: Action) -> Option<(String, AdapterProxy<'static>)> {
         self.registry.lock().unwrap().owner(uuid, action)
@@ -268,6 +282,7 @@ impl Adapters {
                             warn!(?uid, ?pid, error = %format!("{e:#}"), "adapter");
                         }
                         adapters.registry.lock().unwrap().gone(id);
+                        adapters.inventory_changed.notify_one();
                     });
                 }
                 Err(e) => {
@@ -333,6 +348,7 @@ impl Adapters {
         for signal in early {
             self.apply(id, &name, signal);
         }
+        self.inventory_changed.notify_one();
         loop {
             match messages.next().await {
                 None => {
@@ -373,6 +389,7 @@ impl Adapters {
                 self.registry.lock().unwrap().removed(id, &uuid);
             }
         }
+        self.inventory_changed.notify_one();
     }
 }
 
@@ -605,6 +622,10 @@ mod tests {
         assert_eq!(off[0].names, ["desk-1"]);
         assert!(off[0].attach.is_none());
         assert!(off[0].startable);
+        assert_eq!(off[0].state, VmState::Off);
+        tokio::time::timeout(LIST_TIME, adapters.inventory_changed())
+            .await
+            .unwrap();
         // Its reset is not the adapter's.
         assert!(adapters.reset_control(&UUID.to_ascii_lowercase()).is_none());
 
@@ -615,6 +636,10 @@ mod tests {
             Some(Attach::P2p { qmp }) if qmp == Path::new("/run/test/desk-1.qmp")
         ));
         assert!(!running[0].startable);
+        assert_eq!(running[0].state, VmState::Running);
+        tokio::time::timeout(LIST_TIME, adapters.inventory_changed())
+            .await
+            .unwrap();
 
         // Gone, its VMs go with it.
         runner.abort();

@@ -179,6 +179,11 @@ impl Vms {
         &self.config
     }
 
+    /// Wait for an external VM adapter to change its inventory.
+    pub async fn inventory_changed(&self) {
+        self.providers.adapters.inventory_changed().await;
+    }
+
     /// Every VM the providers see (see `Providers::inventory`).
     pub async fn inventory(&self) -> Vec<crate::vms::providers::Listed> {
         self.providers.inventory().await
