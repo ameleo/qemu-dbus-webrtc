@@ -4,7 +4,7 @@
 # the CI's container has the network. The tarball's top directory is %{name}-%{version}.
 
 Name:           qemu-dbus-webrtc
-Version:        0.5.0
+Version:        0.6.0
 Release:        1%{?dist}
 Summary:        WebRTC console for QEMU virtual machines
 License:        MPL-2.0
@@ -156,6 +156,13 @@ install -D -m 0644 packaging/selinux/qemu-dbus-webrtc.if %{buildroot}%{_datadir}
 %{_datadir}/selinux/devel/include/distributed/qemu-dbus-webrtc.if
 
 %changelog
+* Sat Dec 12 2026 Mickaël Bourneuf <mickael.bourneuf@ameleo.fr> - 0.6.0-1
+- VM managers through adapters; qdw-adapter-libvirt in its own subpackage
+- Client cameras as emulated UVC webcams, without the guest agent
+- Pointer on every screen through QEMU's tablet (QEMU patch 0005)
+- Service under its own account, confined by SELinux; the selinux subpackage
+- Stricter password sign-ins, with throttling and a session lifetime
+
 * Tue Dec 08 2026 Mickaël Bourneuf <mickael.bourneuf@ameleo.fr> - 0.5.0-1
 - USB redirection to the VM's usb-redir slots (security keys first)
 - Client drive redirection removed
