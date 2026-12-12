@@ -56,7 +56,7 @@ especially welcome. To give feedback or contribute, see [CONTRIBUTING.md](CONTRI
 - **Resolution** follows the client window.
 - **One user at a time:** a new client takes over the session.
 - **Reset** of a guest that no longer answers, from the toolbar, after confirmation, for allowed
-  users. It goes through libvirt or QEMU's QMP socket.
+  users. It goes through the VM's adapter, or QEMU's QMP socket.
 - **Browsers:** Chrome and Firefox, with packet loss recovery (NACK/RTX). Clients are told when
   they cannot decode the stream (Firefox does not support VP9 4:4:4).
 - **Input:** keyboard by scancode, so the guest applies its own layout. The client draws the
@@ -113,14 +113,17 @@ The client protocol is defined in Protocol Buffers
 |---|---|---|
 | Host GPU encoding | Intel Arc A380 (VA-API) | Intel integrated GPUs, AMD GPUs |
 | CPU encoding | VP9 with libvpx | |
-| VM manager | libvirt (through libvirt-dbus), plain QEMU (static list) | Proxmox VE |
+| VM manager | libvirt (its adapter), plain QEMU (static list) | Other VM managers, through an adapter of their own |
 | QEMU | 11.1 | Older versions |
 | Host OS | Enterprise Linux 10 | Other distributions |
 | Guest | Windows 11, Fedora 44 (GNOME, KDE Plasma) | Other guests |
 | Browser | Chrome, Firefox, Edge | Safari |
 
-Proxmox VE support exists in the code (QMP sockets and VM configurations), but has never run
-against a real Proxmox VE host. A tested Proxmox VE guide will come with the first such report.
+Other VM managers (Proxmox VE, OpenStack, an orchestrator of your own) plug in through an
+adapter: a small process that lists their VMs and starts them, in any language with a D-Bus
+library. The contract is in [docs/design/vm-adapters.md](docs/design/vm-adapters.md), with a
+Rust crate ([crates/adapter](crates/adapter)) and libvirt's adapter as the reference
+([adapters/libvirt](adapters/libvirt)).
 
 ## Quick start
 
@@ -128,7 +131,7 @@ against a real Proxmox VE host. A tested Proxmox VE guide will come with the fir
 
 | | Packages |
 |---|---|
-| Runtime | libva with the GPU's VA driver (Intel `iHD`, or Mesa for AMD), libvpx, libopus; libvirt-dbus for libvirt VMs |
+| Runtime | libva with the GPU's VA driver (Intel `iHD`, or Mesa for AMD), libvpx, libopus; libvirt-dbus for libvirt's adapter |
 | Build | The same libraries' development files, and libclang for the generated bindings |
 
 **QEMU:** a stock QEMU works; no patch is required. The patches in
@@ -219,17 +222,22 @@ USB redirection, add `usb-redir` slots: see [docs/guests.md](docs/guests.md#usb-
    vms = ["*"]
    ```
 
-5. Start the server:
+5. Start the server, then libvirt's adapter, which tells it of the domains, both as root (the
+   packaged service runs each under an account of its own, see
+   [docs/deployment.md](docs/deployment.md)):
 
    ```
+   mkdir -p /run/qemu-dbus-webrtc
    target/release/qemu-dbus-webrtc --config config.toml
+   target/release/qdw-adapter-libvirt
    ```
 
 6. Open `https://<host>:8090/vm/<name>/`, where `<name>` is the libvirt domain's name. The VM's
-   UUID works too (`virsh domuuid <name>` prints it).
+   UUID works too (`virsh domuuid <name>` prints it). A domain that is off starts.
 
-One server handles all the VMs of its host. It finds them through libvirt (domains with
-`<graphics type='dbus'/>`), Proxmox VE, or a static list (`[[vm]]`).
+One server handles all the VMs of its host. It finds them through the VM managers' adapters
+(libvirt's domains with `<graphics type='dbus'/>`, or another manager's VMs), or a static list
+(`[[vm]]`).
 
 ## Security
 
@@ -259,8 +267,11 @@ server process still does not get the host.
 
 - a dedicated, unprivileged `qemu-dbus-webrtc` account, not root and not in the `libvirt`
   group, whose membership is equivalent to root (it can define a VM that mounts the host's `/`);
-- for libvirt, a D-Bus policy (`qemu-dbus-webrtc-libvirt.conf`) that lets it list the domains,
-  read their definition and properties, start and reset them, and nothing else;
+- no access to the VM manager: its adapter, a process apart under an account of its own, lists
+  and starts the VMs, and only tells the server where their display is. libvirt's adapter makes
+  its few libvirt-dbus calls under a D-Bus policy that allows them and nothing else, in an
+  SELinux domain of its own; only the members of `qemu-dbus-webrtc-adapters` reach the server's
+  adapter socket;
 - a libvirt patch ([packaging/libvirt](packaging/libvirt)) that lets that account, by name, onto
   each VM's private display bus: stock libvirt admits the QEMU user and root only, so without it
   the service must run as root;
@@ -271,7 +282,7 @@ server process still does not get the host.
   group only;
 - SELinux enforcing, with the service confined to a domain of its own (`qemu_dbus_webrtc_t`):
   it reads its configuration and certificate, writes only its state directory, and reaches the
-  GPU, the network, the system bus and the VMs' display buses, nothing else. The
+  GPU, the network, the adapters' socket and the VMs' display buses, nothing else. The
   `qemu-dbus-webrtc-selinux` package also adds the rules Enterprise Linux's targeted policy
   lacks for libvirt's D-Bus display ([packaging/selinux](packaging/selinux)), so that VMs keep
   sVirt's isolation from each other and from the host.
@@ -298,10 +309,11 @@ server process still does not get the host.
 | [docs/deployment.md](docs/deployment.md) | The RPM and systemd service, certificates, TPM sealing, certbot renewal |
 | [docs/security-standards.md](docs/security-standards.md) | How the project stands against ANSSI and NIST recommendations, gaps included |
 | [docs/guests.md](docs/guests.md) | Guests that suspend themselves, a GPU in the guest, hosts without GL |
+| [docs/design/vm-adapters.md](docs/design/vm-adapters.md) | How a VM manager plugs in: the adapter contract |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | How the server works, with sequence diagrams |
 | [packaging/qemu](packaging/qemu) | The optional QEMU patches |
 | [packaging/libvirt](packaging/libvirt) | The libvirt patch for running the service under its own account |
-| [packaging/selinux](packaging/selinux) | The SELinux module: the service's domain, libvirt's D-Bus display |
+| [packaging/selinux](packaging/selinux) | The SELinux module: the service's and libvirt adapter's domains, libvirt's D-Bus display |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | How to give feedback and contribute |
 
 ## Goals
@@ -309,8 +321,9 @@ server process still does not get the host.
 - Hardware video encoding on the host (VA-API first: Intel and AMD GPUs, integrated ones
   included), so that one inexpensive GPU serves several consoles, with a CPU fallback.
 - Standard WebRTC in any modern browser: no plugin, no client installation required.
-- Independence from the VM manager: the server attaches to running VMs (QMP and D-Bus) and does
-  not manage their lifecycle, so it works with Proxmox VE, libvirt or plain QEMU.
+- Independence from the VM manager: the server attaches to running VMs (QMP and D-Bus), and each
+  VM manager plugs in through a small adapter that lists its VMs and starts them, so it works
+  with libvirt, plain QEMU, or any other manager.
 
 ## Design
 

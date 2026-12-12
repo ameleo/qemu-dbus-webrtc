@@ -1,17 +1,13 @@
 # VM adapters
 
-Status: **proposal**, not implemented.
+This document defines how a VM manager (libvirt, Proxmox VE, OpenStack, an orchestrator of
+your own…) plugs into qemu-dbus-webrtc. The server runs on its own; any virtualization stack
+hooks in through one small contract, without a change to the server.
 
-This document defines how a VM manager (libvirt, Proxmox VE, an in-house orchestrator, …)
-plugs into qemu-dbus-webrtc. The goal is a server that runs on its own and lets any
-virtualization stack hook in through one small contract, without changes to the server.
-
-## Today
-
-The server finds VMs through the `Provider` trait (`server/src/vms/providers.rs`), with three
-built-in implementations: libvirt (through libvirt-dbus), Proxmox VE (QMP sockets in
-`/var/run/qemu-server`) and static VMs (`[[vm]]` in the configuration). Adding a VM manager
-means patching the server, in Rust.
+Implemented: the server's side (`server/src/vms/adapters.rs`), the Rust crate
+([crates/adapter](../../crates/adapter)) and libvirt's adapter
+([adapters/libvirt](../../adapters/libvirt)), the reference implementation. Besides adapters,
+the server only knows the VMs given by hand (`[[vm]]` in its configuration).
 
 ## Overview
 
@@ -23,7 +19,7 @@ means patching the server, in Rust.
 └──────┬───────┘                            └────────┬─────────┘
        │ hypervisor API                              │ QMP / VM bus
        ▼                                             ▼
-   libvirt, PVE, …                                 QEMU
+   libvirt, …                                      QEMU
 ```
 
 - The **adapter** is a long-lived process written by the integrator. It knows the VM
@@ -31,7 +27,7 @@ means patching the server, in Rust.
   is. It never touches the display itself.
 - The **server** accepts adapters, attaches to the display of a running VM (QMP `getfd` +
   `add_client` with protocol `@dbus-display`, or the VM's D-Bus bus), checks the VM's
-  identity, and serves it over WebRTC, as it does today.
+  identity, and serves it over WebRTC.
 
 ## Requirement on the VM
 
@@ -43,16 +39,23 @@ adapter can do it after the fact. Guest-side requirements are in [guests.md](../
 
 - D-Bus peer to peer (no bus daemon) over a Unix stream socket the server listens on:
   `/run/qemu-dbus-webrtc/adapters.socket` by default.
-- Authentication: D-Bus `EXTERNAL` (the peer's Unix credentials). The socket is mode 0660,
-  group `qemu-dbus-webrtc-adapters`; the server also checks the peer's UID against an
-  optional allowlist in its configuration.
+- Who may connect: the socket's directory decides. The packaged one, `/run/qemu-dbus-webrtc`,
+  is set-group-ID (mode 2750) of the group `qemu-dbus-webrtc-adapters`, so the socket (0660)
+  belongs to that group: its members may connect, nobody else. D-Bus authentication is
+  `EXTERNAL` (the peer's Unix credentials); the server logs the peer's UID and PID with each
+  adapter error.
 - The adapter connects; the connection stays open for the adapter's lifetime. Both sides
   export an object on the same connection.
 - Several adapters may be connected at once. If the server restarts, the adapter reconnects
   (the Rust crate does it; see [Rust crate](#rust-crate)).
 
 An adapter is trusted: it decides which QMP socket or bus the server opens. The socket
-permissions above are the trust boundary.
+permissions above are the trust boundary. Under SELinux, a confined adapter also needs the
+policy module's `qemu_dbus_webrtc_stream_connect` interface.
+
+Peer-to-peer D-Bus has no bus names, but messages may still carry a destination: the Rust
+side sends `fr.ameleo.Host` to the server and `fr.ameleo.Adapter` to the adapter (zbus
+requires one). The receiver ignores it; an adapter may send any destination, or none.
 
 ## Interfaces
 
@@ -64,11 +67,11 @@ ignore keys they do not know.
 
 | Member | Signature | Meaning |
 |---|---|---|
-| `Register(name, options)` | `s a{sv}` → `` | Called once by the adapter after it exported its object. `name` is a short identifier (`libvirt`, `proxmox`, `acme-orchestrator`) used in logs and metrics. `options` is reserved, empty today. |
+| `Register(name, options)` | `s a{sv}` → `` | Called once by the adapter after it exported its object, within 10 s of connecting. `name` is a short identifier (`libvirt`, `acme-orchestrator`), 1 to 64 characters without control ones, used in logs. `options` is reserved, empty today. A second call fails. |
 | `Version` | property `u` | Highest contract version the server speaks: `1`. |
 
-After `Register` returns, the server calls `ListVms` and then follows `VmChanged` /
-`VmRemoved`.
+After `Register` returns, the server subscribes to `VmChanged` / `VmRemoved`, then calls
+`ListVms` (10 s at most), so that no change falls between the two.
 
 ### `fr.ameleo.Adapter1` — exported by the adapter at `/fr/ameleo/Adapter`
 
@@ -84,15 +87,18 @@ After `Register` returns, the server calls `ListVms` and then follows `VmChanged
 The server calls only the methods whose action the VM lists in `actions`. The others may
 be left unimplemented (the D-Bus library then answers `UnknownMethod`).
 
-The server waits up to 180 s for `Start`; an adapter whose start may take longer should
-reply when the VM is running and report the display through `VmChanged` as soon as it is
-there.
+The server waits up to 180 s for `Start`, then 15 s for the display to show in the VM's
+dictionary (a `VmChanged`); `Reset` up to 30 s. An adapter whose start may take longer replies
+when the VM runs and reports the display through `VmChanged` as soon as it is there.
+
+The server attaches to a VM whose state is `running` or `paused` and that has a `display`; it
+offers to start one whose state is `off` and whose `actions` list `start`.
 
 ### VM dictionary
 
 | Key | Type | Required | Meaning |
 |---|---|---|---|
-| `uuid` | `s` | yes | SMBIOS UUID, as QEMU's `-uuid`; any case, hyphenated. The server compares it with the `UUID` property of `org.qemu.Display1.VM` before it serves the display. |
+| `uuid` | `s` | yes | SMBIOS UUID, as QEMU's `-uuid`; any case, hyphenated. The server compares it with the `UUID` property of `org.qemu.Display1.VM` before it serves the display. A VM whose `uuid` is not a UUID is left out, with a warning. |
 | `names` | `as` | no | Names a person may type instead of the UUID (`win11-alice`, `101`). |
 | `state` | `s` | yes | `running`, `off`, `paused`, `starting`, `stopping`. Unknown values are treated as `off`. |
 | `actions` | `as` | no | Among `start`, `reset`, `poweroff`. Absent means none. |
@@ -104,11 +110,12 @@ Exactly one of:
 
 | `kind` | Other keys | The server… |
 |---|---|---|
-| `qmp` | `path` (`s`, absolute) | connects to the QMP socket, creates a socket pair, passes one end with `getfd`, then `add_client` `{"protocol": "@dbus-display"}`. QEMU must run `-display dbus,p2p=on`. |
+| `qmp` | `path` (`s`, absolute; a relative one leaves the VM out) | connects to the QMP socket, creates a socket pair, passes one end with `getfd`, then `add_client` `{"protocol": "@dbus-display"}`. QEMU must run `-display dbus,p2p=on`. |
 | `bus` | `address` (`s`, D-Bus address) | connects to that bus, where QEMU owns `org.qemu` (libvirt's per-VM bus). |
 
-The adapter hands over a location, never a file descriptor: no fd passing is needed on its
-side, which keeps it implementable with any D-Bus binding.
+A `display` of another `kind` is ignored: the VM is listed, not reachable. The adapter hands
+over a location, never a file descriptor: no fd passing is needed on its side, which keeps it
+implementable with any D-Bus binding.
 
 ## Errors
 
@@ -122,7 +129,8 @@ and shown to administrators, never to viewers.
 | `fr.ameleo.Adapter.Error.Busy` | Another action on this VM is in progress. |
 | `fr.ameleo.Adapter.Error.Failed` | The VM manager refused or failed. |
 
-Any other error is treated as `Failed`. If the adapter disconnects, its VMs disappear from
+Any other error is treated as `Failed`. A failure of `ListVms` closes the connection: the
+adapter connects again later. If the adapter disconnects, its VMs disappear from
 the inventory; sessions already attached keep running, since the display connection does not
 go through the adapter.
 
@@ -134,25 +142,19 @@ naming both.
 `qdw-adapter` (MPL-2.0) hides D-Bus, reconnection and registration:
 
 ```rust
-use qdw_adapter::{Action, Adapter, Display, Error, Events, State, Vm};
-
 pub trait Adapter: Send + Sync + 'static {
     /// Short identifier, sent with `Register`.
     fn name(&self) -> &str;
     /// Every VM this adapter manages.
-    async fn list(&self) -> Result<Vec<Vm>, Error>;
+    fn list(&self) -> impl Future<Output = Result<Vec<Vm>, Error>> + Send;
     /// Start an off VM; return once it runs and its display is reachable.
-    async fn start(&self, uuid: &str) -> Result<(), Error>;
-    async fn reset(&self, uuid: &str) -> Result<(), Error> {
-        Err(Error::Unsupported)
-    }
-    async fn power_off(&self, uuid: &str) -> Result<(), Error> {
-        Err(Error::Unsupported)
-    }
-    /// Optional: push changes as they happen. Without it the crate polls `list`.
-    async fn watch(&self, events: Events) {
-        let _ = events;
-    }
+    fn start(&self, uuid: &str) -> impl Future<Output = Result<(), Error>> + Send;
+    /// Default: `Error::Unsupported`.
+    fn reset(&self, uuid: &str) -> impl Future<Output = Result<(), Error>> + Send;
+    /// Default: `Error::Unsupported`.
+    fn power_off(&self, uuid: &str) -> impl Future<Output = Result<(), Error>> + Send;
+    /// Push changes as they happen, through `events`. Default: returns at once.
+    fn watch(&self, events: Events) -> impl Future<Output = ()> + Send;
 }
 
 pub struct Vm {
@@ -168,14 +170,21 @@ pub enum Display {
     Bus(String),
 }
 
-// `Events::changed(Vm)` and `Events::removed(uuid)` emit the signals.
+// `Events::changed(&Vm)` and `Events::removed(uuid)` emit the signals; changes while the
+// server is away are dropped, as it lists the VMs anew when it comes back.
 
-/// Connect to the server (default socket or `QDW_ADAPTER_SOCKET`), register, serve,
-/// reconnect when the server restarts.
-pub async fn run(adapter: impl Adapter) -> anyhow::Result<()>;
+/// Connect to the server (`QDW_ADAPTER_SOCKET`, or the default socket), register, serve;
+/// connect again when the server goes away, waiting 1 s, then up to 30 s while it keeps
+/// closing at once. Never returns.
+pub async fn run<A: Adapter>(adapter: A) -> Infallible;
 ```
 
-Without `watch`, the crate calls `list` every 5 s and emits the differences.
+The `async fn` form implements these methods. When `watch` returns, the crate calls `list`
+every 5 s and emits the differences.
+
+The crate is tested against a server of its own over a real socket (registration, listing,
+start, signal, named errors, reconnection), and the server against the crate (an adapter's VM
+off, started, attachable, gone with its adapter).
 
 ## Other languages
 
@@ -188,7 +197,7 @@ conn, err := dbus.Dial("unix:path=/run/qemu-dbus-webrtc/adapters.socket")
 if err != nil { log.Fatal(err) }
 if err := conn.Auth(nil); err != nil { log.Fatal(err) } // peer to peer: no Hello
 
-a := &adapter{pve: client}
+a := &adapter{manager: client}
 conn.Export(a, "/fr/ameleo/Adapter", "fr.ameleo.Adapter1")
 
 host := conn.Object("", "/fr/ameleo/Host/Adapters")
@@ -204,19 +213,37 @@ func (a *adapter) Start(uuid string) *dbus.Error { … }
 conn.Emit("/fr/ameleo/Adapter", "fr.ameleo.Adapter1.VmChanged", vm)
 ```
 
-## Reference adapters
+## Writing an adapter
 
-The built-in providers become adapters built on `qdw-adapter`, shipped as separate
-binaries and systemd units. They are the reference implementations and the test bed of the
-contract.
+An adapter for another VM manager (Proxmox VE through its REST API, OpenStack, an orchestrator
+of your own) follows libvirt's:
 
-| Adapter | Lists and follows VMs through | Starts through | Display |
-|---|---|---|---|
-| `qdw-adapter-libvirt` | libvirt-dbus (domain list, lifecycle signals) | `Domain.Create` | `bus`: the domain's D-Bus display address |
-| `qdw-adapter-proxmox` | Proxmox VE REST API (`/nodes/{node}/qemu`) | `POST …/status/start` | `qmp`: `/var/run/qemu-server/<vmid>.qmp` |
+- list the VMs whose QEMU runs with the D-Bus display, with the SMBIOS UUID QEMU was given;
+- give a running VM's display: its QMP socket (`qmp`), or the bus its manager runs for it
+  (`bus`);
+- start a VM, and reset it if the manager can, through the manager's own API rather than by
+  running its command-line tools;
+- tell of changes as the manager reports them (`VmChanged`, `VmRemoved`), or let the crate poll;
+- run as an account of its own, a member of `qemu-dbus-webrtc-adapters`, with no more rights on
+  the manager than these calls need.
 
-Static VMs (`[[vm]]`) stay in the server's configuration: they need no VM manager, so
-no adapter.
+Static VMs (`[[vm]]`) stay in the server's configuration: they need no VM manager, so no
+adapter.
+
+## libvirt's adapter
+
+`qdw-adapter-libvirt` (package `qemu-dbus-webrtc-adapter-libvirt`), the reference
+implementation:
+
+| | |
+|---|---|
+| VMs | The domains with `<graphics type='dbus'>`, through libvirt-dbus |
+| State | `GetState`: running and blocked are `running`; paused and suspended by the guest, `paused`; being shut down, `stopping`; the rest, `off` |
+| Display | `bus`: the address in the running domain's live definition (a `p2p='yes'` display has none) |
+| Actions | `start` (`Domain.Create`) for a domain that is off, unless `--no-start`; `reset` (`Domain.Reset`) and `poweroff` (`Domain.Destroy`) for one that runs |
+| Changes | libvirt's `DomainEvent` signal, and a full listing every 60 s |
+| Account | `qdw-adapter-libvirt`, not in the group `libvirt`; a D-Bus policy allows its libvirt-dbus calls only |
+| SELinux | `qdw_adapter_libvirt_t`: libvirt-dbus and the server's socket. Without a domain of its own, a service of `/usr/bin` runs as `unconfined_service_t`, which may not send libvirt-dbus a message |
 
 ## Not chosen
 
@@ -236,9 +263,7 @@ location, never a connection, so such a helper would change nothing on their sid
 read the same `display` dictionary. Not planned today; the server already runs under its own
 account in a dedicated SELinux domain.
 
-## Open questions
+## Open question
 
-- Whether `ListVms` should carry per-VM data for the inventory beyond names (owner, tags) or
+- Whether `ListVms` should carry per-VM data for the inventory beyond names (owner, tags), or
   leave that to the broker.
-- Migration path: keep the built-in providers for one release next to the adapters, or switch
-  at once.

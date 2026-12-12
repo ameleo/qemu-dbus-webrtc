@@ -6,10 +6,8 @@
 
 pub mod adapters;
 pub mod copied;
-pub mod libvirt;
 pub mod power;
 pub mod providers;
-pub mod proxmox;
 pub mod vm;
 
 use std::collections::HashMap;

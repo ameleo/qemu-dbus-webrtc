@@ -1,26 +1,23 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! Where the server finds the host's VMs: a provider knows how a VM manager runs them, and how
-//! to attach to their display. Each one lists the VMs it sees (their way in while they run,
-//! and their UUID and names when it knows them without attaching), and may start one that is
-//! off; the server takes the VM a client asks for by its UUID or name. A new VM manager is a
-//! new provider: libvirt is in `libvirt.rs`, Proxmox VE in `proxmox.rs`; or, without a change
-//! to the server, an adapter (`adapters.rs`).
+//! Where the server finds the host's VMs: the VM managers' adapters (`adapters.rs`), and the VMs
+//! given by hand. Each provider lists the VMs it sees (their way in while they run, and their
+//! UUID and names when it knows them without attaching), and may start one that is off; the
+//! server takes the VM a client asks for by its UUID or name. A VM manager is an adapter, not a
+//! change to the server.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
 use qdw_qemu::display::{self, Attach, VmProxy};
 use tracing::{debug, warn};
 
 use crate::vms::adapters::Adapters;
-use crate::vms::libvirt::Libvirt;
-use crate::vms::proxmox::Proxmox;
 
 /// The most UUIDs read from VMs kept: past it, they are read again.
 const MAX_PROBED: usize = 256;
@@ -82,8 +79,6 @@ pub enum Source {
     Qmp(PathBuf),
     /// The D-Bus bus on which QEMU owns `org.qemu`.
     Dbus(String),
-    /// A libvirt domain, by its name.
-    Domain { dir: PathBuf, domain: String },
 }
 
 #[derive(Default)]
@@ -103,51 +98,22 @@ impl Statics {
     fn running(&self) -> Vec<Candidate> {
         self.0
             .iter()
-            .filter_map(|source| {
+            .map(|source| {
                 let attach = match source {
                     Source::Qmp(qmp) => Attach::P2p { qmp: qmp.clone() },
                     Source::Dbus(address) => Attach::Bus {
                         address: address.clone(),
                     },
-                    // A domain that does not run now has no bus.
-                    Source::Domain { dir, domain } => Attach::Bus {
-                        address: libvirt_bus(dir, domain).ok()?,
-                    },
                 };
-                let names = match source {
-                    Source::Domain { domain, .. } => vec![domain.clone()],
-                    _ => Vec::new(),
-                };
-                Some(Candidate {
+                Candidate {
                     attach: Some(attach),
                     uuid: None,
-                    names,
+                    names: Vec::new(),
                     startable: false,
-                })
+                }
             })
             .collect()
     }
-}
-
-/// The D-Bus address of a libvirt domain's display: its socket in `dir`, whatever id the
-/// domain has now.
-pub fn libvirt_bus(dir: &Path, domain: &str) -> Result<String> {
-    let suffix = format!("-{domain}-dbus.sock");
-    let entries = std::fs::read_dir(dir)
-        .with_context(|| format!("looking for {domain} in {}", dir.display()))?;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        let Some(id) = name.strip_suffix(&suffix) else {
-            continue;
-        };
-        if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) {
-            return Ok(format!("unix:path={}", entry.path().display()));
-        }
-    }
-    bail!(
-        "no D-Bus display for the libvirt domain {domain}: is it running, with <graphics type='dbus'>?"
-    )
 }
 
 /// What a VM says of itself.
@@ -162,8 +128,6 @@ struct Probed {
 pub struct Providers {
     /// The VM managers connected to the server's socket: asked first.
     pub adapters: Adapters,
-    pub libvirt: Option<Libvirt>,
-    pub proxmox: Option<Proxmox>,
     pub statics: Statics,
     /// The UUIDs and names read from the VMs on a bus, by bus address: a bus is a VM's for as
     /// long as it runs, and the next start of the VM has another.
@@ -171,26 +135,16 @@ pub struct Providers {
 }
 
 impl Providers {
-    pub fn new(libvirt: Option<Libvirt>, proxmox: Option<Proxmox>, statics: Vec<Source>) -> Self {
+    pub fn new(statics: Vec<Source>) -> Self {
         Self {
             adapters: Adapters::default(),
-            libvirt,
-            proxmox,
             statics: Statics(statics),
             probed: Mutex::default(),
         }
     }
 
     fn all(&self) -> Vec<&dyn Provider> {
-        let mut all: Vec<&dyn Provider> = vec![&self.adapters];
-        if let Some(libvirt) = &self.libvirt {
-            all.push(libvirt);
-        }
-        if let Some(proxmox) = &self.proxmox {
-            all.push(proxmox);
-        }
-        all.push(&self.statics);
-        all
+        vec![&self.adapters, &self.statics]
     }
 
     /// The names of the providers asked.
@@ -375,27 +329,5 @@ impl Providers {
         if let Attach::Bus { address } = attach {
             self.probed.lock().unwrap().remove(address);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_domain_by_its_name() {
-        let dir = std::env::temp_dir().join(format!("qdw-libvirt-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        for name in [
-            "6-win-dbus-dbus.sock",
-            "6-win-dbus-dbus.pid",
-            "7-other-win-dbus-dbus.sock",
-        ] {
-            std::fs::write(dir.join(name), "").unwrap();
-        }
-        let address = libvirt_bus(&dir, "win-dbus").unwrap();
-        assert!(address.ends_with("/6-win-dbus-dbus.sock"), "{address}");
-        assert!(libvirt_bus(&dir, "missing").is_err());
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -10,8 +10,9 @@ Each release provides an RPM for Enterprise Linux 10 (Rocky, Alma, RHEL) on the
 | `qemu` | VM QMP sockets and display buses |
 | `render` | The GPU |
 
-It is not in the group `libvirt`, which is root on the host: a D-Bus policy lets it make the few
-libvirt-dbus calls it needs (see [Security](../README.md#security)).
+It is not in the group `libvirt`, which is root on the host, and makes no call to the VM
+manager: the VM manager's adapter, a service of its own, lists and starts the VMs (see
+[VM managers](configuration.md#vm-managers)).
 
 The configuration file is `/etc/qemu-dbus-webrtc/config.toml`. The RPM installs it from
 [config.example.toml](../config.example.toml), whose password hashes are placeholders. The
@@ -35,6 +36,19 @@ service refuses to start until each one is a real hash or removed.
    systemctl enable --now qemu-dbus-webrtc
    ```
 
+4. For libvirt's VMs, install and start its adapter:
+
+   ```
+   dnf install ./qemu-dbus-webrtc-adapter-libvirt-<version>-1.el10.x86_64.rpm
+   systemctl enable --now qdw-adapter-libvirt
+   ```
+
+   It runs as its own `qdw-adapter-libvirt` user, a member of `qemu-dbus-webrtc-adapters` (which
+   reaches the server's socket in `/run/qemu-dbus-webrtc`). It is not in the group `libvirt`
+   either: a D-Bus policy ([qdw-adapter-libvirt-dbus.conf](../packaging/adapters/qdw-adapter-libvirt-dbus.conf))
+   lets it list the domains, read their definition, state and properties, start, reset and
+   power them off, and nothing else. An adapter of another VM manager joins the same group.
+
 For libvirt VMs, libvirt must let the service's account onto each VM's private display bus,
 which stock libvirt keeps to the QEMU user and root. Rebuild libvirt with the patch in
 [packaging/libvirt](../packaging/libvirt), then add to `/etc/libvirt/qemu.conf`:
@@ -47,7 +61,7 @@ restart `virtqemud`, and shut down then start the VMs already running. Without t
 the service as root instead (a drop-in with `User=root` and `Group=root`), which gives up the
 protection of its own account.
 
-For VMs reached through their QMP socket (Proxmox VE,
+For VMs reached through their QMP socket (an adapter's `qmp` display, or
 `[[vm]] qmp`), the socket must be writable by the service user, as `connect()` requires write
 access.
 
@@ -69,6 +83,18 @@ types:
 | `/etc/qemu-dbus-webrtc` | `qemu_dbus_webrtc_conf_t` | Reads |
 | `/etc/qemu-dbus-webrtc/tls` | `qemu_dbus_webrtc_cert_t` | Reads (systemd too, for a credential) |
 | `/var/lib/qemu-dbus-webrtc` | `qemu_dbus_webrtc_var_lib_t` | Reads and writes |
+| `/run/qemu-dbus-webrtc` | `qemu_dbus_webrtc_runtime_t` | Creates the adapters' socket in it |
+
+libvirt's adapter runs in a domain of its own too, `qdw_adapter_libvirt_t`
+(`/usr/bin/qdw-adapter-libvirt`, `qdw_adapter_libvirt_exec_t`): it may talk to libvirt-dbus and
+connect to the server's socket, nothing else. An adapter run by systemd from `/usr/bin` without
+a domain of its own runs as `unconfined_service_t`, which may connect to the socket but may not
+send libvirt-dbus a message. A confined adapter of another VM manager gets the socket from the
+module's interface:
+
+```
+qemu_dbus_webrtc_stream_connect(my_adapter_t)
+```
 
 It may listen on the HTTP ports (`http_port_t`: 443, 8443...) and any port from 1024 to 32767,
 and connect to the same. A port outside them, for `[listen]` or a broker, needs its type:

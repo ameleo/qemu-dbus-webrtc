@@ -117,9 +117,8 @@ manage_dirs_pattern(qemu_dbus_webrtc_t, qemu_dbus_webrtc_var_lib_t, qemu_dbus_we
 manage_files_pattern(qemu_dbus_webrtc_t, qemu_dbus_webrtc_var_lib_t, qemu_dbus_webrtc_var_lib_t)
 files_search_var_lib(qemu_dbus_webrtc_t)
 
-# A client of the system bus (libvirt-dbus), logging to the journal, and writing sign-ins and
-# sessions to the audit trail (CAP_AUDIT_WRITE, the unit's only capability).
-dbus_system_bus_client(qemu_dbus_webrtc_t)
+# Logging to the journal, and writing sign-ins and sessions to the audit trail
+# (CAP_AUDIT_WRITE, the unit's only capability).
 logging_send_syslog_msg(qemu_dbus_webrtc_t)
 logging_send_audit_msgs(qemu_dbus_webrtc_t)
 
@@ -168,13 +167,9 @@ allow qemu_dbus_webrtc_t self:unix_stream_socket create_stream_socket_perms;
 # without one (tpm = "none").
 dev_rw_tpm(qemu_dbus_webrtc_t)
 
-# --- The service with the VMs and libvirt-dbus ---------------------------------------------
+# --- The service with the VMs ----------------------------------------------------------------
 # The other side of these exchanges is enforced while the service's domain is measured, so
 # they are written out ahead.
-
-# Its calls to libvirt-dbus on the system bus, and their replies.
-allow qemu_dbus_webrtc_t virt_dbus_t:dbus send_msg;
-allow virt_dbus_t qemu_dbus_webrtc_t:dbus send_msg;
 
 # Its messages on each VM's bus (display, input, audio, clipboard, usbredir), both ways.
 allow qemu_dbus_webrtc_t svirt_t:dbus send_msg;

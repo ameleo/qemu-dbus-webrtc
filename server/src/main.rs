@@ -2,8 +2,8 @@
 
 //! qemu-dbus-webrtc: a WebRTC console for QEMU virtual machines.
 //!
-//! One server serves every VM of its host: it finds them through their VM manager (libvirt,
-//! Proxmox VE, or by hand), attaches to one when a client asks for it, encodes its screens with
+//! One server serves every VM of its host: it finds them through their VM manager's adapter (or
+//! given by hand), attaches to one when a client asks for it, encodes its screens with
 //! the host GPU, and serves them over WebRTC.
 
 mod config;

@@ -12,7 +12,6 @@ URL:            https://github.com/ameleo/qemu-dbus-webrtc
 Source0:        %{name}-%{version}.tar.gz
 # The account, also in the tarball: a source of its own, which %%pre takes in when built.
 Source1:        qemu-dbus-webrtc.sysusers
-Source2:        qemu-dbus-webrtc-libvirt.conf
 Source3:        qemu-dbus-webrtc.tmpfiles
 Source4:        qdw-adapter-libvirt.sysusers
 
@@ -34,8 +33,8 @@ BuildRequires:  bzip2
 
 # The VA driver of the GPU encodes the video: Intel's (iHD, from RPM Fusion) or Mesa's.
 Recommends:     (intel-media-driver or mesa-va-drivers)
-# libvirt's VMs are found through libvirt-dbus.
-Recommends:     libvirt-dbus
+# The VMs are found through their manager's adapter: libvirt's is a subpackage.
+Recommends:     %{name}-adapter-libvirt
 # Under SELinux's targeted policy, libvirt's D-Bus display and the service need its module.
 Requires:       (%{name}-selinux = %{version}-%{release} if selinux-policy-targeted)
 %{?sysusers_requires_compat}
@@ -89,7 +88,6 @@ install -D -m 0644 packaging/adapters/qdw-adapter-libvirt.service %{buildroot}%{
 install -D -m 0644 %{SOURCE4} %{buildroot}%{_sysusersdir}/qdw-adapter-libvirt.conf
 install -D -m 0644 packaging/adapters/qdw-adapter-libvirt-dbus.conf %{buildroot}%{_datadir}/dbus-1/system.d/qdw-adapter-libvirt.conf
 install -D -m 0644 %{SOURCE3} %{buildroot}%{_tmpfilesdir}/qemu-dbus-webrtc.conf
-install -D -m 0644 %{SOURCE2} %{buildroot}%{_datadir}/dbus-1/system.d/qemu-dbus-webrtc-libvirt.conf
 install -D -m 0640 config.example.toml %{buildroot}%{_sysconfdir}/qemu-dbus-webrtc/config.toml
 install -d -m 0750 %{buildroot}%{_sysconfdir}/qemu-dbus-webrtc/tls
 install -D -m 0644 qemu-dbus-webrtc.pp.bz2 %{buildroot}%{_datadir}/selinux/packages/targeted/qemu-dbus-webrtc.pp.bz2
@@ -138,7 +136,6 @@ install -D -m 0644 qemu-dbus-webrtc.pp.bz2 %{buildroot}%{_datadir}/selinux/packa
 %{_unitdir}/qemu-dbus-webrtc.service
 %{_sysusersdir}/qemu-dbus-webrtc.conf
 %{_tmpfilesdir}/qemu-dbus-webrtc.conf
-%{_datadir}/dbus-1/system.d/qemu-dbus-webrtc-libvirt.conf
 %dir %attr(0755,root,root) %{_sysconfdir}/qemu-dbus-webrtc
 # Read by the service's account, as the certificate and key in tls/ (named in [listen]).
 %config(noreplace) %attr(0640,root,qemu-dbus-webrtc) %{_sysconfdir}/qemu-dbus-webrtc/config.toml

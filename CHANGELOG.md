@@ -7,6 +7,17 @@ What each release brings. The packages are on the
 
 ### Changed
 
+- **VM managers through adapters:** the server no longer finds libvirt's or Proxmox VE's VMs
+  itself. Each VM manager plugs in through an adapter, a process of its own that connects to
+  the server's socket (`[adapters]`, `/run/qemu-dbus-webrtc/adapters.socket`), announces the
+  VMs and their changes, starts them and may reset them, over D-Bus peer to peer
+  ([docs/design/vm-adapters.md](docs/design/vm-adapters.md), the `qdw-adapter` crate for Rust).
+  libvirt's adapter is `qdw-adapter-libvirt` (package `qemu-dbus-webrtc-adapter-libvirt`), under
+  its own account and SELinux domain; it starts a domain that is off unless run with
+  `--no-start`. `[libvirt]`, `[proxmox]`, `[[vm]] domain` and `--domain` are refused: on an
+  upgrade, remove them, and install and enable the adapter. The service no longer calls
+  libvirt-dbus, and its D-Bus policy (`qemu-dbus-webrtc-libvirt.conf`) is gone.
+
 - **Cameras without the guest agent:** each client camera is a USB webcam (UVC 1.5) that the
   server emulates in one of the VM's `usb-redir` slots, so the guest uses its own UVC driver.
   It offers the client's H.264 as it comes and, when the host's GPU decodes H.264, NV12, with
@@ -14,8 +25,7 @@ What each release brings. The packages are on the
   to come back with it. A VM needs a slot per camera, and a `<redirfilter>` must let in the video
   class (`0x0e`). `CameraAdded` now says whether a slot took the camera.
 
-- **Service:** out of the group `libvirt`, which is root on the host; a D-Bus policy
-  (`qemu-dbus-webrtc-libvirt.conf`) lets it make only the libvirt-dbus calls it needs. The unit
+- **Service:** out of the group `libvirt`, which is root on the host. The unit
   no longer passes `--tls`, which a host behind a broker refuses: `[listen]` names the
   certificate and key, which the service's group reads. On an upgrade, make them readable:
   `chgrp qemu-dbus-webrtc /etc/qemu-dbus-webrtc/tls/*.pem && chmod 0640 /etc/qemu-dbus-webrtc/tls/*.pem`,
@@ -25,7 +35,7 @@ What each release brings. The packages are on the
 - **SELinux:** a `qemu-dbus-webrtc-selinux` package, installed with the service under the
   targeted policy, with a policy module for libvirt's D-Bus display (which the distribution's
   policy does not cover: each VM's `dbus-daemon`, the GPU render node) and for the service on
-  the VMs' buses and libvirt-dbus. The service runs confined, in a domain of its own
+  the VMs' buses. The service runs confined, in a domain of its own
   (`qemu_dbus_webrtc_t`), with types for its configuration, certificate and state. Tested
   enforcing with a Windows and a Linux guest, in broker and direct mode, with a key sealed to
   the TPM; not with a TPM-held broker key (`[broker] tpm`), whose rule is untested.
