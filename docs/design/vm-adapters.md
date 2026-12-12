@@ -134,8 +134,12 @@ adapter connects again later. If the adapter disconnects, its VMs disappear from
 the inventory; sessions already attached keep running, since the display connection does not
 go through the adapter.
 
-If two adapters announce the same UUID, the first one keeps it; the server logs a warning
-naming both.
+If two adapters announce the same UUID, the first to announce it keeps it; the server logs a
+warning naming both. When that adapter removes the VM or disconnects, the VM passes to the
+earliest registered adapter that still announces it.
+
+The server applies an adapter's signals in the order it sent them, including those that
+arrive while its `ListVms` call is pending: they are applied after the list.
 
 ## Rust crate
 
