@@ -3,7 +3,45 @@
 What each release brings. The packages are on the
 [releases page](https://github.com/ameleo/qemu-dbus-webrtc/releases).
 
-## Unreleased
+## 0.6.0 — 2026-12-12
+
+VM managers through adapters, cameras and a pointer on every screen without the guest agent, the
+service confined by SELinux under its own account.
+
+### Added
+
+- **Cameras without the guest agent:** each client camera is a USB webcam (UVC 1.5) that the
+  server emulates in one of the VM's `usb-redir` slots, so the guest uses its own UVC driver.
+  It offers the client's H.264 as it comes and, when the host's GPU decodes H.264, NV12, with
+  the client's controls. A camera whose client went away stays in the guest for 30 seconds, for the same user
+  to come back with it. A VM needs a slot per camera, and a `<redirfilter>` must let in the video
+  class (`0x0e`). `CameraAdded` now says whether a slot took the camera.
+- **Pointer on every screen without the guest agent:** QEMU patch 0005
+  ([packaging/qemu](packaging/qemu)) adds `org.qemu.Display1.Mouse.SetAbsPositionIn`, which
+  places QEMU's tablet anywhere on the guest's desktop. The server finds it by introspection
+  (`pointer places_anywhere=true`) and places the pointer in the screen layout it learns from
+  where the guest draws its pointer; without the patch, the pointer reaches the first screen
+  only, as before. Give the VM a USB tablet and no virtio one; a Windows guest needs a mouse
+  filter on the tablet (`HID\VID_0627&PID_0001`) to reach its screens other than the primary
+  ([docs/guests.md](docs/guests.md)).
+- **SELinux:** a `qemu-dbus-webrtc-selinux` package, installed with the service under the
+  targeted policy, with a policy module for libvirt's D-Bus display (which the distribution's
+  policy does not cover: each VM's `dbus-daemon`, the GPU render node) and for the service on
+  the VMs' buses. The service runs confined, in a domain of its own
+  (`qemu_dbus_webrtc_t`), with types for its configuration, certificate and state. Tested
+  enforcing with a Windows and a Linux guest, in broker and direct mode, with a key sealed to
+  the TPM; not with a TPM-held broker key (`[broker] tpm`), whose rule is untested.
+- **Security standards:** [docs/security-standards.md](docs/security-standards.md) maps the
+  project against ANSSI's TLS, authentication, GNU/Linux, administration and post-quantum
+  recommendations and NIST SP 800-63B, with the gaps.
+- **libvirt patch:** stock libvirt lets only the QEMU user and root onto a VM's private display
+  bus, so the service under its own account cannot reach libvirt VMs. The patch in
+  [packaging/libvirt](packaging/libvirt) adds `dbus_allowed_users` to `qemu.conf`. On an
+  upgrade with libvirt VMs, install a patched libvirt and set
+  `dbus_allowed_users = [ "qemu-dbus-webrtc" ]`, or run the service as root (see
+  [deployment](docs/deployment.md)).
+- **QEMU patch 0006:** an output the guest does not drive is disabled over D-Bus instead of
+  shown as a 640x480 screen, which put the pointer off in Windows' installer.
 
 ### Changed
 
@@ -17,48 +55,35 @@ What each release brings. The packages are on the
   `--no-start`. `[libvirt]`, `[proxmox]`, `[[vm]] domain` and `--domain` are refused: on an
   upgrade, remove them, and install and enable the adapter. The service no longer calls
   libvirt-dbus, and its D-Bus policy (`qemu-dbus-webrtc-libvirt.conf`) is gone.
-
-- **Cameras without the guest agent:** each client camera is a USB webcam (UVC 1.5) that the
-  server emulates in one of the VM's `usb-redir` slots, so the guest uses its own UVC driver.
-  It offers the client's H.264 as it comes and, when the host's GPU decodes H.264, NV12, with
-  the client's controls. A camera whose client went away stays in the guest for 30 seconds, for the same user
-  to come back with it. A VM needs a slot per camera, and a `<redirfilter>` must let in the video
-  class (`0x0e`). `CameraAdded` now says whether a slot took the camera.
-
 - **Service:** out of the group `libvirt`, which is root on the host. The unit
   no longer passes `--tls`, which a host behind a broker refuses: `[listen]` names the
   certificate and key, which the service's group reads. On an upgrade, make them readable:
   `chgrp qemu-dbus-webrtc /etc/qemu-dbus-webrtc/tls/*.pem && chmod 0640 /etc/qemu-dbus-webrtc/tls/*.pem`,
   and name them in `[listen]` if the configuration relied on `--tls`. A TPM-sealed key now goes
   through `[listen] key` (see [deployment](docs/deployment.md#certificate)).
-
-- **SELinux:** a `qemu-dbus-webrtc-selinux` package, installed with the service under the
-  targeted policy, with a policy module for libvirt's D-Bus display (which the distribution's
-  policy does not cover: each VM's `dbus-daemon`, the GPU render node) and for the service on
-  the VMs' buses. The service runs confined, in a domain of its own
-  (`qemu_dbus_webrtc_t`), with types for its configuration, certificate and state. Tested
-  enforcing with a Windows and a Linux guest, in broker and direct mode, with a key sealed to
-  the TPM; not with a TPM-held broker key (`[broker] tpm`), whose rule is untested.
-- **Security standards:** [docs/security-standards.md](docs/security-standards.md) maps the
-  project against ANSSI's TLS, authentication, GNU/Linux, administration and post-quantum
-  recommendations and NIST SP 800-63B, with the gaps.
 - **Sign-ins:** `hash-password` takes passwords of 15 characters or more and refuses common,
   leaked or predictable ones. After 5 consecutive failed sign-ins a user name waits (30 seconds,
   doubling up to an hour); at 100 it is disabled until the server restarts. A signed-in session
   lasts `[auth] session_hours` (12 by default), then the page asks for the password again
   (`Ended` reason `EXPIRED`). Existing hashes keep working.
-- **libvirt patch:** stock libvirt lets only the QEMU user and root onto a VM's private display
-  bus, so the service under its own account cannot reach libvirt VMs. The patch in
-  [packaging/libvirt](packaging/libvirt) adds `dbus_allowed_users` to `qemu.conf`. On an
-  upgrade with libvirt VMs, install a patched libvirt and set
-  `dbus_allowed_users = [ "qemu-dbus-webrtc" ]`, or run the service as root (see
-  [deployment](docs/deployment.md)).
-- **QEMU patch 0006:** an output the guest does not drive is disabled over D-Bus instead of
-  shown as a 640x480 screen, which put the pointer off in Windows' installer.
+- **The pointer no longer goes through the guest agent**, only through QEMU's tablet, with
+  `qdw-agent-protocol` 0.7.0, which drops `fr.ameleo.Agent.Mouse1`. The wheel moves in whole
+  notches, also with an agent connected: fine (touchpad) scrolling is gone.
 
 ### Removed
 
 - The guest agent's camera interface (`fr.ameleo.Agent.Camera1`), with qdw-agent-protocol 0.5.0.
+- The guest agent's mouse interface (`fr.ameleo.Agent.Mouse1`), with qdw-agent-protocol 0.7.0.
+
+### Fixed
+
+- **Guest agent reconnection:** the server also reads the agent port's state every 5 seconds
+  while waiting for it to open or close, so a missed QEMU signal no longer leaves the agent
+  disconnected, and the port's signals are followed while that read is pending.
+- **Web client camera:** zoom, pan, tilt, exposure and white balance reach the guest, in the
+  protocol's units, within the browser's ranges; a negative value set by the guest no longer
+  reaches the camera as a huge number.
+- **Pointer with an agent lacking `Mouse1`:** moves, clicks and the wheel were dropped silently.
 
 ## 0.5.0 — 2026-12-08
 
