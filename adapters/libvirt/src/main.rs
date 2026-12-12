@@ -62,6 +62,8 @@ struct Libvirt {
     system: zbus::Connection,
     /// Offer to start the domains that are off.
     start: bool,
+    /// The last VM read of each domain, by its object path: what a failed read keeps.
+    read: std::sync::Mutex<HashMap<String, Vm>>,
 }
 
 impl Libvirt {
@@ -126,16 +128,15 @@ impl Libvirt {
             .list_domains(0)
             .await
             .context("listing the domains")?;
-        let mut vms = Vec::new();
+        let mut reads = Vec::new();
         for path in paths {
-            // A domain that fails to answer (undefined meanwhile) is left out, not the others.
-            match self.vm(path).await {
-                Ok(Some(vm)) => vms.push(vm),
-                Ok(None) => {}
-                Err(e) => debug!(error = %format!("{e:#}"), "domain left out"),
+            let read = self.vm(path.clone()).await;
+            if let Err(e) = &read {
+                debug!(path = %path, error = %format!("{e:#}"), "domain not read");
             }
+            reads.push((path.to_string(), read.ok()));
         }
-        Ok(vms)
+        Ok(merge(&mut self.read.lock().unwrap(), reads))
     }
 
     /// Follow libvirt's domain events until they stop, telling the server of each change.
@@ -237,6 +238,27 @@ impl Adapter for Libvirt {
     }
 }
 
+/// The VMs, from the domains listed and what was read of each (`None`: the read failed),
+/// with `known`, the last VM read of each domain by path. A domain listed but not read keeps
+/// its last VM: it is not gone, only a domain no longer listed is.
+fn merge(known: &mut HashMap<String, Vm>, reads: Vec<(String, Option<Option<Vm>>)>) -> Vec<Vm> {
+    let listed: std::collections::HashSet<String> = reads.iter().map(|(p, _)| p.clone()).collect();
+    known.retain(|path, _| listed.contains(path));
+    for (path, read) in reads {
+        match read {
+            Some(Some(vm)) => {
+                known.insert(path, vm);
+            }
+            // Read: no D-Bus display.
+            Some(None) => {
+                known.remove(&path);
+            }
+            None => {}
+        }
+    }
+    known.values().cloned().collect()
+}
+
 /// The D-Bus `<graphics>` element of a domain definition, up to its first `>`.
 fn dbus_graphics(xml: &str) -> Option<&str> {
     let mut rest = xml;
@@ -289,7 +311,11 @@ async fn main() -> Result<()> {
         }
     }
     let system = zbus::Connection::system().await.context("the system bus")?;
-    let libvirt = Libvirt { system, start };
+    let libvirt = Libvirt {
+        system,
+        start,
+        read: Default::default(),
+    };
     tokio::select! {
         _ = qdw_adapter::run(libvirt) => unreachable!(),
         result = tokio::signal::ctrl_c() => result?,
@@ -300,6 +326,63 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A domain that fails to answer is kept as last read; one no longer listed is gone.
+    #[test]
+    fn a_failed_read_is_not_a_removal() {
+        let vm = |uuid: &str, state| Vm {
+            uuid: uuid.into(),
+            names: vec![uuid.into()],
+            state,
+            actions: Vec::new(),
+            display: None,
+        };
+        let uuids = |mut vms: Vec<Vm>| {
+            vms.sort_by(|a, b| a.uuid.cmp(&b.uuid));
+            vms.into_iter()
+                .map(|vm| (vm.uuid, vm.state))
+                .collect::<Vec<_>>()
+        };
+        let mut known = HashMap::new();
+        let first = merge(
+            &mut known,
+            vec![
+                ("/a".into(), Some(Some(vm("a", State::Running)))),
+                ("/b".into(), Some(Some(vm("b", State::Off)))),
+                ("/c".into(), None),
+            ],
+        );
+        assert_eq!(
+            uuids(first),
+            [("a".into(), State::Running), ("b".into(), State::Off)]
+        );
+        // a fails to answer: kept as it was; b changed; c read at last.
+        let second = merge(
+            &mut known,
+            vec![
+                ("/a".into(), None),
+                ("/b".into(), Some(Some(vm("b", State::Running)))),
+                ("/c".into(), Some(Some(vm("c", State::Off)))),
+            ],
+        );
+        assert_eq!(
+            uuids(second),
+            [
+                ("a".into(), State::Running),
+                ("b".into(), State::Running),
+                ("c".into(), State::Off)
+            ]
+        );
+        // a no longer listed: gone; c lost its D-Bus display: gone.
+        let third = merge(
+            &mut known,
+            vec![
+                ("/b".into(), Some(Some(vm("b", State::Running)))),
+                ("/c".into(), Some(None)),
+            ],
+        );
+        assert_eq!(uuids(third), [("b".into(), State::Running)]);
+    }
 
     #[test]
     fn the_display_of_a_definition() {

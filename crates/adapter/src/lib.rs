@@ -46,7 +46,7 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -232,15 +232,23 @@ pub async fn run_at<A: Adapter>(adapter: A, socket: &Path) -> Infallible {
     let adapter = Arc::new(adapter);
     let (signals, mut pending) = mpsc::unbounded_channel();
     let events = Events { signals };
+    let baseline = Arc::new(Mutex::new(Baseline::default()));
     // Stopped with this future: a dropped `run_at` leaves nothing behind, the connection
     // included.
-    let _follow = AbortOnDrop(tokio::spawn(follow(adapter.clone(), events.clone())));
+    let _follow = AbortOnDrop(tokio::spawn(follow(
+        adapter.clone(),
+        events.clone(),
+        baseline.clone(),
+    )));
     let mut wait = FIRST_RETRY;
     loop {
         // What changed while not connected: the server lists the VMs anew.
         while pending.try_recv().is_ok() {}
         let connected = tokio::time::Instant::now();
-        match serve(&adapter, socket, &mut pending).await {
+        let served = serve(&adapter, &baseline, socket, &mut pending).await;
+        // Not connected: nothing to compare the polls with until the server lists again.
+        baseline.lock().unwrap().known = None;
+        match served {
             Ok(()) => {
                 info!(socket = %socket.display(), "the server closed the connection");
                 // A server that closes at once (it refused the VMs) is not hammered: only a
@@ -269,6 +277,7 @@ impl Drop for AbortOnDrop {
 /// One connection to the server: register, then serve until it closes.
 async fn serve<A: Adapter>(
     adapter: &Arc<A>,
+    baseline: &Arc<Mutex<Baseline>>,
     socket: &Path,
     pending: &mut mpsc::UnboundedReceiver<Signal>,
 ) -> zbus::Result<()> {
@@ -281,6 +290,7 @@ async fn serve<A: Adapter>(
             ADAPTER_PATH,
             Served {
                 adapter: adapter.clone(),
+                baseline: baseline.clone(),
             },
         )
         .build()
@@ -323,13 +333,13 @@ where
 }
 
 /// The adapter's changes: its own [`Adapter::watch`], then polling when that returns.
-async fn follow<A: Adapter>(adapter: Arc<A>, events: Events) {
+async fn follow<A: Adapter>(adapter: Arc<A>, events: Events, baseline: Arc<Mutex<Baseline>>) {
     adapter.watch(events.clone()).await;
-    let mut known: Option<HashMap<String, Vm>> = None;
     let mut interval = tokio::time::interval(POLL_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         interval.tick().await;
+        let since = baseline.lock().unwrap().generation;
         let vms = match adapter.list().await {
             Ok(vms) => vms,
             Err(e) => {
@@ -337,39 +347,68 @@ async fn follow<A: Adapter>(adapter: Arc<A>, events: Events) {
                 continue;
             }
         };
-        let now: HashMap<String, Vm> = vms.into_iter().map(|vm| (vm.uuid.clone(), vm)).collect();
-        // The first list is what the server reads on its own when it connects.
-        if let Some(before) = &known {
-            for (uuid, vm) in &now {
-                if before.get(uuid) != Some(vm) {
-                    events.changed(vm).await;
-                }
-            }
-            for uuid in before.keys() {
-                if !now.contains_key(uuid) {
-                    events.removed(uuid).await;
-                }
-            }
+        let signals = baseline.lock().unwrap().polled(since, vms);
+        for signal in signals {
+            let _ = events.signals.send(signal);
         }
-        known = Some(now);
+    }
+}
+
+/// What the server knows of the VMs, for the polls to tell it the differences.
+#[derive(Default)]
+struct Baseline {
+    /// Counts the server's lists.
+    generation: u64,
+    /// The VMs as the server last heard of them, by UUID; `None` until it lists them.
+    known: Option<HashMap<String, Vm>>,
+}
+
+impl Baseline {
+    /// The server listed `vms`.
+    fn listed(&mut self, vms: &[Vm]) {
+        self.generation += 1;
+        self.known = Some(vms.iter().map(|vm| (vm.uuid.clone(), vm.clone())).collect());
+    }
+
+    /// A poll, begun at the generation `since`, found `vms`: the signals that tell the server.
+    /// None when the server has not listed yet, or listed while the poll ran: its list may be
+    /// newer than the poll's.
+    fn polled(&mut self, since: u64, vms: Vec<Vm>) -> Vec<Signal> {
+        if self.generation != since {
+            return Vec::new();
+        }
+        let Some(before) = &mut self.known else {
+            return Vec::new();
+        };
+        let now: HashMap<String, Vm> = vms.into_iter().map(|vm| (vm.uuid.clone(), vm)).collect();
+        let mut signals: Vec<Signal> = before
+            .keys()
+            .filter(|uuid| !now.contains_key(*uuid))
+            .map(|uuid| Signal::Removed(uuid.clone()))
+            .collect();
+        signals.extend(
+            now.values()
+                .filter(|vm| before.get(&vm.uuid) != Some(vm))
+                .map(|vm| Signal::Changed(VmDict::from(vm))),
+        );
+        *before = now;
+        signals
     }
 }
 
 /// `fr.ameleo.Adapter1`, at [`ADAPTER_PATH`]: the adapter, as the server calls it.
 struct Served<A> {
     adapter: Arc<A>,
+    baseline: Arc<Mutex<Baseline>>,
 }
 
 #[zbus::interface(name = "fr.ameleo.Adapter1")]
 impl<A: Adapter> Served<A> {
     async fn list_vms(&self) -> Result<Vec<VmDict>, Error> {
-        Ok(self
-            .adapter
-            .list()
-            .await?
-            .iter()
-            .map(VmDict::from)
-            .collect())
+        let vms = self.adapter.list().await?;
+        // What the server now knows: the polls compare with it.
+        self.baseline.lock().unwrap().listed(&vms);
+        Ok(vms.iter().map(VmDict::from).collect())
     }
 
     async fn start(&self, uuid: String) -> Result<(), Error> {

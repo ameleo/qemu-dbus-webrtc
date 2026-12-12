@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use std::collections::HashMap;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tokio::sync::mpsc;
@@ -61,7 +60,8 @@ fn vm(state: State) -> Vm {
 /// Lists one VM, off until started; tells of the start through `watch`.
 struct Fake {
     started: AtomicUsize,
-    events: Mutex<Option<Events>>,
+    /// Set by `watch`; a start waits for it, so that its change is told.
+    events: tokio::sync::watch::Sender<Option<Events>>,
 }
 
 impl Adapter for Fake {
@@ -82,15 +82,20 @@ impl Adapter for Fake {
             return Err(Error::NotFound(uuid.into()));
         }
         self.started.fetch_add(1, Ordering::SeqCst);
-        let events = self.events.lock().unwrap().clone();
-        if let Some(events) = events {
-            events.changed(&vm(State::Running)).await;
-        }
+        let events = self
+            .events
+            .subscribe()
+            .wait_for(Option::is_some)
+            .await
+            .unwrap()
+            .clone()
+            .unwrap();
+        events.changed(&vm(State::Running)).await;
         Ok(())
     }
 
     async fn watch(&self, events: Events) {
-        *self.events.lock().unwrap() = Some(events);
+        self.events.send_replace(Some(events));
         std::future::pending::<()>().await;
     }
 }
@@ -101,7 +106,7 @@ async fn an_adapter_registers_lists_starts_and_tells() {
     let listener = tokio::net::UnixListener::bind(&path).unwrap();
     let fake = Fake {
         started: AtomicUsize::new(0),
-        events: Mutex::default(),
+        events: tokio::sync::watch::Sender::new(None),
     };
     let runner = tokio::spawn({
         let path = path.clone();
@@ -230,5 +235,47 @@ fn unknown_values_and_keys_are_ignored_and_bad_ones_refused() {
             ..VmDict::default()
         })
         .is_err()
+    );
+}
+
+/// The polls tell the differences from what the server listed, and nothing while it lists.
+#[test]
+fn the_polls_compare_with_the_servers_list() {
+    let told = |signals: Vec<Signal>| -> Vec<String> {
+        signals
+            .into_iter()
+            .map(|signal| match signal {
+                Signal::Changed(dict) => format!("changed {}", dict.state.unwrap()),
+                Signal::Removed(uuid) => format!("removed {uuid}"),
+            })
+            .collect()
+    };
+    let mut baseline = Baseline::default();
+    // Not listed yet: nothing to tell.
+    assert!(told(baseline.polled(0, vec![vm(State::Off)])).is_empty());
+
+    // The server listed the VM off; it runs before the first poll: told.
+    baseline.listed(&[vm(State::Off)]);
+    let since = baseline.generation;
+    assert_eq!(
+        told(baseline.polled(since, vec![vm(State::Running)])),
+        ["changed running"]
+    );
+    assert!(told(baseline.polled(since, vec![vm(State::Running)])).is_empty());
+
+    // The server listed while a poll ran: the poll is not compared.
+    let since = baseline.generation;
+    baseline.listed(&[vm(State::Off)]);
+    assert!(told(baseline.polled(since, vec![vm(State::Running)])).is_empty());
+
+    // Gone: told; back: told.
+    let since = baseline.generation;
+    assert_eq!(
+        told(baseline.polled(since, Vec::new())),
+        [format!("removed {}", vm(State::Off).uuid)]
+    );
+    assert_eq!(
+        told(baseline.polled(since, vec![vm(State::Off)])),
+        ["changed off"]
     );
 }

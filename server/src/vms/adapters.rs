@@ -14,7 +14,9 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use futures_util::future::BoxFuture;
 use futures_util::{FutureExt, StreamExt};
-use qdw_adapter::wire::{AdapterProxy, HOST_PATH, VERSION, VmDict};
+use qdw_adapter::wire::{
+    ADAPTER_INTERFACE, ADAPTER_PATH, AdapterProxy, HOST_PATH, VERSION, VmDict,
+};
 use qdw_adapter::{Action, Display, State, Vm};
 use qdw_qemu::display::Attach;
 use tracing::{debug, info, warn};
@@ -29,19 +31,136 @@ const LIST_TIME: Duration = Duration::from_secs(10);
 /// How long an adapter may take to reset a VM.
 const RESET_TIME: Duration = Duration::from_secs(30);
 
-/// The adapters connected, in the order they registered: the first to announce a UUID keeps it.
+/// The adapters connected, and which one keeps each VM.
 #[derive(Clone, Default)]
 pub struct Adapters {
-    connected: Arc<Mutex<Vec<Connected>>>,
+    registry: Arc<Mutex<Registry<AdapterProxy<'static>>>>,
 }
 
-struct Connected {
+/// What the adapters announced. A VM two of them announce is kept by the first to announce
+/// it; when that one drops it, or goes, the VM passes to the earliest registered adapter
+/// that still announces it. `P` is what reaches an adapter (a proxy; nothing in the tests).
+struct Registry<P> {
+    /// In the order they registered.
+    entries: Vec<Entry<P>>,
+    /// Who keeps each VM: its UUID (lower case), the entry's id.
+    claims: HashMap<String, u64>,
+}
+
+impl<P> Default for Registry<P> {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            claims: HashMap::new(),
+        }
+    }
+}
+
+struct Entry<P> {
     /// Tells this connection from the others, a later one by the same name included.
     id: u64,
     name: String,
-    proxy: AdapterProxy<'static>,
+    handle: P,
     /// Its VMs, by UUID (lower case).
     vms: HashMap<String, Vm>,
+}
+
+impl<P: Clone> Registry<P> {
+    /// A new adapter and its VMs. Returns, for each VM another adapter keeps, that one's name.
+    fn add(
+        &mut self,
+        id: u64,
+        name: &str,
+        handle: P,
+        vms: HashMap<String, Vm>,
+    ) -> Vec<(String, String)> {
+        let mut uuids: Vec<String> = vms.keys().cloned().collect();
+        uuids.sort();
+        self.entries.push(Entry {
+            id,
+            name: name.to_owned(),
+            handle,
+            vms,
+        });
+        uuids
+            .into_iter()
+            .filter_map(|uuid| {
+                let keeper = self.claim(id, &uuid)?;
+                Some((uuid, keeper))
+            })
+            .collect()
+    }
+
+    /// The adapter `id` announces `vm`. Returns the name of another adapter keeping it.
+    fn changed(&mut self, id: u64, uuid: String, vm: Vm) -> Option<String> {
+        let entry = self.entries.iter_mut().find(|e| e.id == id)?;
+        entry.vms.insert(uuid.clone(), vm);
+        self.claim(id, &uuid)
+    }
+
+    /// The adapter `id` no longer announces the VM `uuid`.
+    fn removed(&mut self, id: u64, uuid: &str) {
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) {
+            entry.vms.remove(uuid);
+        }
+        if self.claims.get(uuid) == Some(&id) {
+            self.pass(uuid);
+        }
+    }
+
+    /// The adapter `id` went, with its VMs.
+    fn gone(&mut self, id: u64) {
+        let Some(at) = self.entries.iter().position(|e| e.id == id) else {
+            return;
+        };
+        let entry = self.entries.remove(at);
+        for uuid in entry.vms.keys() {
+            if self.claims.get(uuid) == Some(&id) {
+                self.pass(uuid);
+            }
+        }
+    }
+
+    /// `uuid` is the adapter `id`'s if no one keeps it; otherwise, the keeper's name if not `id`.
+    fn claim(&mut self, id: u64, uuid: &str) -> Option<String> {
+        let keeper = *self.claims.entry(uuid.to_owned()).or_insert(id);
+        (keeper != id)
+            .then(|| self.entries.iter().find(|e| e.id == keeper))
+            .flatten()
+            .map(|e| e.name.clone())
+    }
+
+    /// The VM `uuid` passes to the earliest adapter that announces it, if any.
+    fn pass(&mut self, uuid: &str) {
+        match self.entries.iter().find(|e| e.vms.contains_key(uuid)) {
+            Some(next) => {
+                self.claims.insert(uuid.to_owned(), next.id);
+            }
+            None => {
+                self.claims.remove(uuid);
+            }
+        }
+    }
+
+    /// Each VM kept, with its keeper.
+    fn kept(&self) -> impl Iterator<Item = (&String, &Vm)> {
+        self.claims.iter().filter_map(|(uuid, id)| {
+            let entry = self.entries.iter().find(|e| e.id == *id)?;
+            Some((uuid, entry.vms.get(uuid)?))
+        })
+    }
+
+    /// The adapter keeping the VM `uuid`, its name and handle, if the VM lists `action`.
+    fn owner(&self, uuid: &str, action: Action) -> Option<(String, P)> {
+        let id = self.claims.get(uuid)?;
+        let entry = self.entries.iter().find(|e| e.id == *id)?;
+        entry
+            .vms
+            .get(uuid)?
+            .actions
+            .contains(&action)
+            .then(|| (entry.name.clone(), entry.handle.clone()))
+    }
 }
 
 impl Provider for Adapters {
@@ -51,11 +170,10 @@ impl Provider for Adapters {
 
     fn candidates(&self) -> BoxFuture<'_, Result<Vec<Candidate>>> {
         let candidates = self
-            .connected
+            .registry
             .lock()
             .unwrap()
-            .iter()
-            .flat_map(|adapter| adapter.vms.iter())
+            .kept()
             .map(|(uuid, vm)| Candidate {
                 attach: attach(vm),
                 uuid: Some(uuid.clone()),
@@ -92,22 +210,45 @@ fn attach(vm: &Vm) -> Option<Attach> {
     })
 }
 
+/// A signal an adapter emitted.
+enum Signal {
+    Changed(VmDict),
+    Removed(String),
+}
+
+impl Signal {
+    /// `message`, if it is one of the adapter's signals, well formed.
+    fn of(message: &zbus::Message) -> Option<Self> {
+        if message.message_type() != zbus::message::Type::Signal {
+            return None;
+        }
+        let header = message.header();
+        if header.path()?.as_str() != ADAPTER_PATH
+            || header.interface()?.as_str() != ADAPTER_INTERFACE
+        {
+            return None;
+        }
+        let body = message.body();
+        match header.member()?.as_str() {
+            "VmChanged" => body.deserialize().ok().map(Self::Changed),
+            "VmRemoved" => body.deserialize().ok().map(Self::Removed),
+            _ => None,
+        }
+    }
+}
+
 impl Adapters {
-    /// The adapter that announced the VM `uuid` first, if the VM lists `action`.
+    /// The adapter keeping the VM `uuid`, if the VM lists `action`.
     fn owner(&self, uuid: &str, action: Action) -> Option<(String, AdapterProxy<'static>)> {
-        let connected = self.connected.lock().unwrap();
-        let adapter = connected.iter().find(|a| a.vms.contains_key(uuid))?;
-        adapter.vms[uuid]
-            .actions
-            .contains(&action)
-            .then(|| (adapter.name.clone(), adapter.proxy.clone()))
+        self.registry.lock().unwrap().owner(uuid, action)
     }
 
-    /// What resets the VM `uuid`: its adapter, if it lists the reset.
+    /// What resets the VM `uuid`: its adapter, if it lists the reset. The adapter is looked
+    /// for again at each reset: it may have reconnected since.
     pub fn reset_control(&self, uuid: &str) -> Option<Reset> {
-        self.owner(uuid, Action::Reset).map(|(name, proxy)| Reset {
-            name,
-            proxy,
+        self.owner(uuid, Action::Reset)?;
+        Some(Reset {
+            adapters: self.clone(),
             uuid: uuid.to_owned(),
         })
     }
@@ -126,7 +267,7 @@ impl Adapters {
                         if let Err(e) = adapters.serve(id, stream).await {
                             warn!(?uid, ?pid, error = %format!("{e:#}"), "adapter");
                         }
-                        adapters.connected.lock().unwrap().retain(|a| a.id != id);
+                        adapters.registry.lock().unwrap().gone(id);
                     });
                 }
                 Err(e) => {
@@ -137,7 +278,8 @@ impl Adapters {
         }
     }
 
-    /// One adapter: its registration, its VMs, then its changes until it goes.
+    /// One adapter: its registration, its VMs, then its changes until it goes. Its signals
+    /// are read off the one stream of its messages, so they apply in the order it sent them.
     async fn serve(&self, id: u64, stream: tokio::net::UnixStream) -> Result<()> {
         let (registered, name) = tokio::sync::oneshot::channel();
         let connection = zbus::connection::Builder::unix_stream(stream.into_std()?)
@@ -154,6 +296,7 @@ impl Adapters {
             .build()
             .await
             .context("D-Bus handshake with an adapter")?;
+        // Read from the start: no signal is missed.
         let mut messages = zbus::MessageStream::from(&connection);
         let name = tokio::time::timeout(REGISTER_TIME, name)
             .await
@@ -163,87 +306,84 @@ impl Adapters {
             .build()
             .await
             .context("the adapter's object")?;
-        // Followed before listed: no change is missed in between.
-        let mut changed = proxy.receive_vm_changed().await?;
-        let mut removed = proxy.receive_vm_removed().await?;
-        let listed = tokio::time::timeout(LIST_TIME, proxy.list_vms())
-            .await
-            .context("the adapter did not list its VMs in time")?
-            .context("the adapter's VMs")?;
-        let mut vms = HashMap::new();
-        for dict in listed {
-            if let Some((uuid, vm)) = read(&name, dict) {
-                vms.insert(uuid, vm);
+        // The signals sent while it lists are kept, and applied after the list, in order.
+        let mut early = Vec::new();
+        let listed = {
+            let listing = tokio::time::timeout(LIST_TIME, proxy.list_vms());
+            tokio::pin!(listing);
+            loop {
+                tokio::select! {
+                    listed = &mut listing => break listed
+                        .context("the adapter did not list its VMs in time")?
+                        .context("the adapter's VMs")?,
+                    message = messages.next() => match message {
+                        None => bail!("the adapter went while listing its VMs"),
+                        Some(Ok(message)) => early.extend(Signal::of(&message)),
+                        Some(Err(_)) => {}
+                    },
+                }
             }
-        }
+        };
+        let vms: HashMap<String, Vm> = listed.into_iter().filter_map(|d| read(&name, d)).collect();
         info!(adapter = name, vms = vms.len(), "adapter registered");
-        self.claimed(&name, vms.keys());
-        self.connected.lock().unwrap().push(Connected {
-            id,
-            name: name.clone(),
-            proxy: proxy.clone(),
-            vms,
-        });
+        let kept = self.registry.lock().unwrap().add(id, &name, proxy, vms);
+        for (uuid, keeper) in kept {
+            two(&uuid, &name, &keeper);
+        }
+        for signal in early {
+            self.apply(id, &name, signal);
+        }
         loop {
-            tokio::select! {
-                Some(signal) = changed.next() => {
-                    let Ok(args) = signal.args() else { continue };
-                    if let Some((uuid, vm)) = read(&name, args.vm) {
-                        debug!(adapter = name, uuid, state = vm.state.as_str(), "VM changed");
-                        self.claimed(&name, [&uuid]);
-                        self.with(id, |vms| {
-                            vms.insert(uuid, vm);
-                        });
+            match messages.next().await {
+                None => {
+                    info!(adapter = name, "adapter gone");
+                    return Ok(());
+                }
+                Some(Ok(message)) => {
+                    if let Some(signal) = Signal::of(&message) {
+                        self.apply(id, &name, signal);
                     }
                 }
-                Some(signal) = removed.next() => {
-                    let Ok(args) = signal.args() else { continue };
-                    let uuid = args.uuid.to_ascii_lowercase();
-                    debug!(adapter = name, uuid, "VM removed");
-                    self.with(id, |vms| {
-                        vms.remove(&uuid);
-                    });
-                }
-                message = messages.next() => {
-                    if message.is_none() {
-                        info!(adapter = name, "adapter gone");
-                        return Ok(());
-                    }
-                }
+                Some(Err(_)) => {}
             }
         }
     }
 
-    /// Change the VMs of the adapter `id`.
-    fn with(&self, id: u64, change: impl FnOnce(&mut HashMap<String, Vm>)) {
-        if let Some(adapter) = self
-            .connected
-            .lock()
-            .unwrap()
-            .iter_mut()
-            .find(|a| a.id == id)
-        {
-            change(&mut adapter.vms);
-        }
-    }
-
-    /// Warn of the UUIDs `name` announces that another adapter announced first.
-    fn claimed<'a>(&self, name: &str, uuids: impl IntoIterator<Item = &'a String>) {
-        let connected = self.connected.lock().unwrap();
-        for uuid in uuids {
-            if let Some(first) = connected
-                .iter()
-                .find(|a| a.name != name && a.vms.contains_key(uuid))
-            {
-                warn!(
-                    uuid,
+    /// The signal `signal` of the adapter `id`, named `name`.
+    fn apply(&self, id: u64, name: &str, signal: Signal) {
+        match signal {
+            Signal::Changed(dict) => {
+                let Some((uuid, vm)) = read(name, dict) else {
+                    return;
+                };
+                debug!(
                     adapter = name,
-                    first = first.name,
-                    "two adapters announce this VM: the first one keeps it"
+                    uuid,
+                    state = vm.state.as_str(),
+                    "VM changed"
                 );
+                let keeper = self.registry.lock().unwrap().changed(id, uuid.clone(), vm);
+                if let Some(keeper) = keeper {
+                    two(&uuid, name, &keeper);
+                }
+            }
+            Signal::Removed(uuid) => {
+                let uuid = uuid.to_ascii_lowercase();
+                debug!(adapter = name, uuid, "VM removed");
+                self.registry.lock().unwrap().removed(id, &uuid);
             }
         }
     }
+}
+
+/// Warn that `name` announces the VM `uuid`, which `keeper` keeps.
+fn two(uuid: &str, name: &str, keeper: &str) {
+    warn!(
+        uuid,
+        adapter = name,
+        first = keeper,
+        "two adapters announce this VM: the first one keeps it"
+    );
 }
 
 /// A VM an adapter announced, by its UUID; `None`, and a warning, when it is not well formed.
@@ -292,19 +432,22 @@ impl Host {
     }
 }
 
-/// A VM's reset, through its adapter.
+/// A VM's reset, through the adapter keeping it when asked.
 pub struct Reset {
-    name: String,
-    proxy: AdapterProxy<'static>,
+    adapters: Adapters,
     uuid: String,
 }
 
 impl Reset {
     pub async fn run(&self) -> Result<()> {
-        tokio::time::timeout(RESET_TIME, self.proxy.reset(&self.uuid))
+        let (name, proxy) = self
+            .adapters
+            .owner(&self.uuid, Action::Reset)
+            .context("no adapter resets this VM now")?;
+        tokio::time::timeout(RESET_TIME, proxy.reset(&self.uuid))
             .await
-            .with_context(|| format!("the adapter {} did not reset the VM in time", self.name))?
-            .with_context(|| format!("the adapter {} did not reset the VM", self.name))
+            .with_context(|| format!("the adapter {name} did not reset the VM in time"))?
+            .with_context(|| format!("the adapter {name} did not reset the VM"))
     }
 }
 
@@ -334,26 +477,61 @@ pub fn listen(path: &Path) -> Result<tokio::net::UnixListener> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use qdw_adapter::{Adapter, Error};
+    use qdw_adapter::{Adapter, Error, Events};
+    use std::sync::atomic::AtomicUsize;
 
     const UUID: &str = "C6A5B3C4-2F6E-4A8E-9D1B-0D3C1F0E7A42";
+    const OTHER: &str = "0b8f1e2a-6d3c-4f5e-8a9b-1c2d3e4f5a6b";
+
+    fn vm(uuid: &str, state: State, actions: &[Action]) -> Vm {
+        Vm {
+            uuid: uuid.into(),
+            names: vec!["desk-1".into()],
+            state,
+            actions: actions.to_vec(),
+            display: (state == State::Running).then(|| Display::Qmp("/run/test/desk-1.qmp".into())),
+        }
+    }
+
+    /// The `Events` a fake's `watch` was given, waited for: a change told before is lost.
+    struct Watched(tokio::sync::watch::Sender<Option<Events>>);
+
+    impl Watched {
+        fn new() -> Self {
+            Self(tokio::sync::watch::Sender::new(None))
+        }
+
+        async fn events(&self) -> Events {
+            let events = self
+                .0
+                .subscribe()
+                .wait_for(Option::is_some)
+                .await
+                .unwrap()
+                .clone();
+            events.unwrap()
+        }
+
+        async fn watch(&self, events: Events) {
+            self.0.send_replace(Some(events));
+            std::future::pending::<()>().await;
+        }
+    }
 
     /// One VM, off until started.
     struct Fake {
         started: Mutex<bool>,
-        events: Mutex<Option<qdw_adapter::Events>>,
+        watched: Watched,
     }
 
     impl Fake {
         fn vm(&self) -> Vm {
             let running = *self.started.lock().unwrap();
-            Vm {
-                uuid: UUID.into(),
-                names: vec!["desk-1".into()],
-                state: if running { State::Running } else { State::Off },
-                actions: vec![Action::Start],
-                display: running.then(|| Display::Qmp("/run/test/desk-1.qmp".into())),
-            }
+            vm(
+                UUID,
+                if running { State::Running } else { State::Off },
+                &[Action::Start],
+            )
         }
     }
 
@@ -368,17 +546,28 @@ mod tests {
 
         async fn start(&self, _: &str) -> Result<(), Error> {
             *self.started.lock().unwrap() = true;
-            let events = self.events.lock().unwrap().clone();
-            if let Some(events) = events {
-                events.changed(&self.vm()).await;
-            }
+            self.watched.events().await.changed(&self.vm()).await;
             Ok(())
         }
 
-        async fn watch(&self, events: qdw_adapter::Events) {
-            *self.events.lock().unwrap() = Some(events);
-            std::future::pending::<()>().await;
+        async fn watch(&self, events: Events) {
+            self.watched.watch(events).await;
         }
+    }
+
+    /// A socket in a directory of its own, for the test `name`.
+    fn socket(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("qdw-adapters-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("adapters.socket")
+    }
+
+    fn serve(adapter: impl Adapter, path: &Path) -> tokio::task::JoinHandle<()> {
+        let path = path.to_owned();
+        tokio::spawn(async move {
+            qdw_adapter::run_at(adapter, &path).await;
+        })
     }
 
     async fn until(adapters: &Adapters, what: impl Fn(&[Candidate]) -> bool) -> Vec<Candidate> {
@@ -394,22 +583,18 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn an_adapter_s_vms_are_candidates_and_start() {
-        let dir = std::env::temp_dir().join(format!("qdw-adapters-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("adapters.socket");
+        let path = socket("start");
         // A socket left over is replaced.
         drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
         let adapters = Adapters::default();
         tokio::spawn(adapters.clone().accept(listen(&path).unwrap()));
-        let fake = Fake {
-            started: Mutex::new(false),
-            events: Mutex::default(),
-        };
-        let runner = tokio::spawn({
-            let path = path.clone();
-            async move { qdw_adapter::run_at(fake, &path).await }
-        });
+        let runner = serve(
+            Fake {
+                started: Mutex::new(false),
+                watched: Watched::new(),
+            },
+            &path,
+        );
 
         let off = until(&adapters, |c| !c.is_empty()).await;
         assert_eq!(off.len(), 1);
@@ -435,6 +620,193 @@ mod tests {
         runner.abort();
         until(&adapters, |c| c.is_empty()).await;
         assert!(adapters.start(&UUID.to_ascii_lowercase()).await.is_err());
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// Tells, while the server lists, that `OTHER` changed and went (or went and changed).
+    struct Order {
+        removed_last: bool,
+        watched: Watched,
+    }
+
+    impl Adapter for Order {
+        fn name(&self) -> &str {
+            "order"
+        }
+
+        async fn list(&self) -> Result<Vec<Vm>, Error> {
+            let events = self.watched.events().await;
+            let other = vm(OTHER, State::Running, &[]);
+            if self.removed_last {
+                events.changed(&other).await;
+                events.removed(OTHER).await;
+            } else {
+                events.removed(OTHER).await;
+                events.changed(&other).await;
+            }
+            // The signals leave before the answer, most often: they wait for the list.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            Ok(vec![vm(UUID, State::Off, &[])])
+        }
+
+        async fn start(&self, _: &str) -> Result<(), Error> {
+            Ok(())
+        }
+
+        async fn watch(&self, events: Events) {
+            self.watched.watch(events).await;
+        }
+    }
+
+    /// The signals apply in the order the adapter sent them, those sent while it listed too.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_signals_apply_in_their_order() {
+        for removed_last in [true, false] {
+            let path = socket(&format!("order-{removed_last}"));
+            let adapters = Adapters::default();
+            let accepting = tokio::spawn(adapters.clone().accept(listen(&path).unwrap()));
+            let runner = serve(
+                Order {
+                    removed_last,
+                    watched: Watched::new(),
+                },
+                &path,
+            );
+            until(&adapters, |c| !c.is_empty()).await;
+            // Settled: the signals of the list were all applied.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let uuids: Vec<String> = adapters
+                .candidates()
+                .await
+                .unwrap()
+                .into_iter()
+                .filter_map(|c| c.uuid)
+                .collect();
+            assert_eq!(
+                uuids.contains(&OTHER.to_owned()),
+                !removed_last,
+                "removed last: {removed_last}, {uuids:?}"
+            );
+            runner.abort();
+            accepting.abort();
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
+    }
+
+    /// One running VM the adapter resets.
+    struct Resets(Arc<AtomicUsize>);
+
+    impl Adapter for Resets {
+        fn name(&self) -> &str {
+            "resets"
+        }
+
+        async fn list(&self) -> Result<Vec<Vm>, Error> {
+            Ok(vec![vm(UUID, State::Running, &[Action::Reset])])
+        }
+
+        async fn start(&self, _: &str) -> Result<(), Error> {
+            Ok(())
+        }
+
+        async fn reset(&self, _: &str) -> Result<(), Error> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    /// A reset taken while attached reaches the adapter after it connected again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reset_follows_the_adapter_that_came_back() {
+        let path = socket("reset");
+        let adapters = Adapters::default();
+        tokio::spawn(adapters.clone().accept(listen(&path).unwrap()));
+        let resets = Arc::new(AtomicUsize::new(0));
+        let runner = serve(Resets(resets.clone()), &path);
+        until(&adapters, |c| !c.is_empty()).await;
+        let reset = adapters.reset_control(&UUID.to_ascii_lowercase()).unwrap();
+        reset.run().await.unwrap();
+        assert_eq!(resets.load(Ordering::SeqCst), 1);
+
+        runner.abort();
+        until(&adapters, |c| c.is_empty()).await;
+        assert!(reset.run().await.is_err());
+
+        let runner = serve(Resets(resets.clone()), &path);
+        until(&adapters, |c| !c.is_empty()).await;
+        reset.run().await.unwrap();
+        assert_eq!(resets.load(Ordering::SeqCst), 2);
+        runner.abort();
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    fn kept(registry: &Registry<()>) -> Vec<(String, State)> {
+        let mut kept: Vec<(String, State)> = registry
+            .kept()
+            .map(|(uuid, vm)| (uuid.clone(), vm.state))
+            .collect();
+        kept.sort_by(|a, b| a.0.cmp(&b.0));
+        kept
+    }
+
+    fn keeper(registry: &Registry<()>, uuid: &str) -> Option<String> {
+        registry.owner(uuid, Action::Start).map(|(name, ())| name)
+    }
+
+    /// A VM two adapters announce is the first announcer's, whatever the registration order;
+    /// when that one drops it or goes, it passes to the other.
+    #[test]
+    fn the_first_to_announce_a_vm_keeps_it() {
+        let u = "u";
+        let off = vm(u, State::Off, &[Action::Start]);
+        let running = vm(u, State::Running, &[Action::Start]);
+        let mut registry = Registry::<()>::default();
+        // A registers without the VM; B announces it running; A announces it off.
+        assert!(registry.add(1, "a", (), HashMap::new()).is_empty());
+        assert!(
+            registry
+                .add(2, "b", (), HashMap::from([(u.into(), running.clone())]))
+                .is_empty()
+        );
+        assert_eq!(
+            registry.changed(1, u.into(), off.clone()).as_deref(),
+            Some("b")
+        );
+        assert_eq!(kept(&registry), [(u.into(), State::Running)]);
+        assert_eq!(keeper(&registry, u).as_deref(), Some("b"));
+        // B announces it again: still B's, no warning.
+        assert_eq!(registry.changed(2, u.into(), running.clone()), None);
+
+        // B drops it: A's.
+        registry.removed(2, u);
+        assert_eq!(kept(&registry), [(u.into(), State::Off)]);
+        assert_eq!(keeper(&registry, u).as_deref(), Some("a"));
+        // B announces it again: A keeps it.
+        assert_eq!(
+            registry.changed(2, u.into(), running.clone()).as_deref(),
+            Some("a")
+        );
+        assert_eq!(keeper(&registry, u).as_deref(), Some("a"));
+
+        // A goes: B's. B goes: no one's.
+        registry.gone(1);
+        assert_eq!(kept(&registry), [(u.into(), State::Running)]);
+        assert_eq!(keeper(&registry, u).as_deref(), Some("b"));
+        registry.gone(2);
+        assert!(kept(&registry).is_empty());
+        assert_eq!(keeper(&registry, u), None);
+        assert!(registry.claims.is_empty());
+
+        // A removal by one that does not keep it changes nothing.
+        registry.add(3, "c", (), HashMap::from([(u.into(), off.clone())]));
+        registry.add(4, "d", (), HashMap::from([(u.into(), running.clone())]));
+        registry.removed(4, u);
+        assert_eq!(keeper(&registry, u).as_deref(), Some("c"));
+        // An action the VM does not list: no owner for it.
+        assert!(registry.owner(u, Action::Reset).is_none());
+        // A change from an adapter gone is dropped.
+        registry.gone(3);
+        assert_eq!(registry.changed(3, u.into(), off), None);
+        assert_eq!(kept(&registry), []);
     }
 }
