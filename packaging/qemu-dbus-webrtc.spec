@@ -91,7 +91,6 @@ install -D -m 0644 %{SOURCE3} %{buildroot}%{_tmpfilesdir}/qemu-dbus-webrtc.conf
 install -D -m 0640 config.example.toml %{buildroot}%{_sysconfdir}/qemu-dbus-webrtc/config.toml
 install -d -m 0750 %{buildroot}%{_sysconfdir}/qemu-dbus-webrtc/tls
 install -D -m 0644 qemu-dbus-webrtc.pp.bz2 %{buildroot}%{_datadir}/selinux/packages/targeted/qemu-dbus-webrtc.pp.bz2
-%{_datadir}/selinux/devel/include/distributed/qemu-dbus-webrtc.if
 # The interface, for the policies of other confined adapters (docs/deployment.md).
 install -D -m 0644 packaging/selinux/qemu-dbus-webrtc.if %{buildroot}%{_datadir}/selinux/devel/include/distributed/qemu-dbus-webrtc.if
 
@@ -125,7 +124,6 @@ install -D -m 0644 packaging/selinux/qemu-dbus-webrtc.if %{buildroot}%{_datadir}
 
 %post selinux
 %selinux_modules_install -s targeted %{_datadir}/selinux/packages/targeted/qemu-dbus-webrtc.pp.bz2
-%{_datadir}/selinux/devel/include/distributed/qemu-dbus-webrtc.if
 
 %postun selinux
 %selinux_modules_uninstall -s targeted qemu-dbus-webrtc
