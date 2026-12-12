@@ -1,1 +1,20 @@
 ## <summary>WebRTC console for QEMU virtual machines.</summary>
+
+########################################
+## <summary>
+##	Connect to the socket VM adapters connect to.
+## </summary>
+## <param name="domain">
+##	<summary>
+##	Domain of the adapter.
+##	</summary>
+## </param>
+#
+interface(`qemu_dbus_webrtc_stream_connect',`
+	gen_require(`
+		type qemu_dbus_webrtc_t, qemu_dbus_webrtc_runtime_t;
+	')
+
+	files_search_pids($1)
+	stream_connect_pattern($1, qemu_dbus_webrtc_runtime_t, qemu_dbus_webrtc_runtime_t, qemu_dbus_webrtc_t)
+')

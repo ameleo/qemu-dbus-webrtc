@@ -4,8 +4,9 @@ qemu-dbus-webrtc runs on the host, next to QEMU. It attaches to running VMs thro
 QEMU's D-Bus display (`-display dbus`). It encodes the guest display on the host GPU and streams
 it to clients over WebRTC.
 
-The server does not manage the VM lifecycle. The VM manager (Proxmox VE, libvirt or plain QEMU)
-starts and stops VMs.
+The server does not manage the VM lifecycle. The VM manager (libvirt, plain QEMU or any other)
+starts and stops VMs; its adapter tells the server which VMs it has, and starts one when a
+client asks for it.
 
 ```mermaid
 flowchart LR
@@ -49,7 +50,7 @@ The server's modules:
 
 | Module | Role |
 |---|---|
-| `vms` | VM managers (libvirt, Proxmox VE, static list), attaching to a VM, the display loop |
+| `vms` | VM managers' adapters, the static list, attaching to a VM, the display loop |
 | `session` | HTTPS server and signaling, each viewer's peer connection, input, screen layout, sound |
 | `guest` | Features that go through the guest agent: clipboard, printers, consent; and USB devices and cameras, through QEMU |
 | `network` | STUN, TURN credentials, the shared UDP port |
@@ -62,21 +63,42 @@ The native client lives in a separate repository and implements the same protoco
 
 ### Discovery
 
-One server handles all the VMs of its host. Providers find them, one per VM manager:
+One server handles all the VMs of its host. It finds them in two places:
 
 | Provider | Finds |
 |---|---|
-| libvirt, through libvirt-dbus | All domains with a D-Bus display, running or not, by UUID and name. The display bus of a running domain comes from its live definition. A stopped domain can be started when `[libvirt] start` allows it. |
-| Proxmox VE | QMP sockets and VM configurations |
+| Adapters | The VMs each VM manager's adapter announces on the server's socket, by UUID and name, with their state, where their display is while they run, and what the adapter can do (start, reset, power off). The adapter tells of each change. See [docs/design/vm-adapters.md](docs/design/vm-adapters.md). |
 | Static list | `[[vm]]` entries in the configuration |
+
+```mermaid
+sequenceDiagram
+    participant A as Adapter
+    participant S as Server
+    participant M as VM manager
+    A->>S: connect, Register(name)
+    S->>A: ListVms()
+    A-->>S: VMs (uuid, names, state, actions, display)
+    M-->>A: a VM changed
+    A->>S: VmChanged(vm)
+    Note over S: a client asks for a VM that is off
+    S->>A: Start(uuid)
+    A->>M: start it
+    A-->>S: started
+    A->>S: VmChanged(vm, display)
+    S->>S: attach to the display
+```
+
+libvirt's adapter ([adapters/libvirt](adapters/libvirt)) lists the domains with a D-Bus display
+through libvirt-dbus, gives the bus of a running one's display from its live definition, and
+follows libvirt's domain events.
 
 The server looks a VM up only after the client has authenticated and announced the codecs it
 decodes. The list of VMs is never disclosed to anyone else.
 
 ### Attachment
 
-The server attaches to QEMU's D-Bus display, either on libvirt's bus or peer-to-peer through
-QMP. It receives:
+The server attaches to QEMU's D-Bus display, either on a bus the adapter names (libvirt's) or
+peer-to-peer through the QMP socket it names. It receives:
 
 - scanouts, as DMA-BUFs (`ScanoutDMABUF2`) or shared memory;
 - the cursor;
@@ -605,10 +627,10 @@ menu. A gentler action would also depend on the guest following a request: the A
 
 The server asks the VM's manager:
 
-- libvirt, when libvirt-dbus knows the domain;
+- its adapter, when the adapter can reset it;
 - otherwise QEMU's QMP socket (`system_reset`), when the server attaches through it.
 
-A VM on a D-Bus bus that libvirt does not manage cannot be reset.
+A VM on a D-Bus bus whose adapter cannot reset it cannot be reset.
 
 The offer lists the actions the user may ask for (`power_actions`). The client asks for one
 (`Power`). The server accepts it only if listed, and answers once the manager acted or failed

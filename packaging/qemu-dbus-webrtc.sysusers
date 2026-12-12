@@ -1,2 +1,4 @@
 #Type Name             ID GECOS                                    Home
 u     qemu-dbus-webrtc -  "WebRTC console for QEMU virtual machines" /
+# The VM adapters' accounts join it to connect to the server's socket (/run/qemu-dbus-webrtc).
+g     qemu-dbus-webrtc-adapters -

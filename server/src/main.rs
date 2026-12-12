@@ -2,8 +2,8 @@
 
 //! qemu-dbus-webrtc: a WebRTC console for QEMU virtual machines.
 //!
-//! One server serves every VM of its host: it finds them through their VM manager (libvirt,
-//! Proxmox VE, or by hand), attaches to one when a client asks for it, encodes its screens with
+//! One server serves every VM of its host: it finds them through their VM manager's adapter (or
+//! given by hand), attaches to one when a client asks for it, encodes its screens with
 //! the host GPU, and serves them over WebRTC.
 
 mod config;
@@ -98,6 +98,16 @@ async fn serve() -> Result<()> {
     };
     if let Some(address) = config.metrics {
         metrics::serve(address).await?;
+    }
+    if let Some((socket, named)) = &config.adapters {
+        match vms::adapters::listen(socket) {
+            Ok(listener) => {
+                info!(socket = %socket.display(), "VM adapters connect here");
+                tokio::spawn(config.providers.adapters.clone().accept(listener));
+            }
+            Err(e) if *named => return Err(e.context("[adapters] socket")),
+            Err(e) => info!(error = %format!("{e:#}"), "no VM adapters"),
+        }
     }
     let vms = vms::Vms::new(config.providers, config.vm);
     info!(providers = ?vms.providers(), "finding the VMs");

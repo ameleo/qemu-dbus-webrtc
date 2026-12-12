@@ -1,0 +1,4 @@
+# The socket VM adapters connect to (docs/design/vm-adapters.md). Set-group-ID: the socket the
+# service creates in it belongs to the group qemu-dbus-webrtc-adapters, whose members may reach
+# it; nobody else may.
+d /run/qemu-dbus-webrtc 2750 qemu-dbus-webrtc qemu-dbus-webrtc-adapters -

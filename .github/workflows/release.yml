@@ -35,7 +35,8 @@ jobs:
           mkdir -p "$top/SOURCES"
           git archive --format=tar.gz --prefix="qemu-dbus-webrtc-$VERSION/" HEAD \
             -o "$top/SOURCES/qemu-dbus-webrtc-$VERSION.tar.gz"
-          cp packaging/qemu-dbus-webrtc.sysusers packaging/qemu-dbus-webrtc-libvirt.conf "$top/SOURCES/"
+          cp packaging/qemu-dbus-webrtc.sysusers \
+            packaging/qemu-dbus-webrtc.tmpfiles packaging/adapters/qdw-adapter-libvirt.sysusers "$top/SOURCES/"
           rpmbuild --define "_topdir $top" --define "commit $(git rev-parse --short=10 HEAD)" \
             -bb packaging/qemu-dbus-webrtc.spec
           cp "$top"/RPMS/x86_64/*.rpm .

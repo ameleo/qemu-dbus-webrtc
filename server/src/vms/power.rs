@@ -1,31 +1,27 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! The power actions a user may ask of their VM, through what manages it: libvirt, when
-//! libvirt-dbus knows the domain; QEMU's QMP socket otherwise, when the server attaches through
-//! it. Neither for a VM on a D-Bus bus that libvirt does not manage. Only a reset: a guest that
-//! answers restarts or shuts down from its own menu.
+//! The power actions a user may ask of their VM, through what manages it: its adapter, when the
+//! adapter resets it; QEMU's QMP socket otherwise, when the server attaches through it. None for
+//! a VM on a D-Bus bus that no adapter resets. Only a reset: a guest that answers restarts or
+//! shuts down from its own menu.
 
 use std::path::PathBuf;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use qdw_protocol::v1::PowerAction;
 use qdw_qemu::display::Attach;
 use qdw_qemu::qmp::Qmp;
 
-use crate::vms::libvirt;
 use crate::vms::providers::Providers;
 
-/// How long a power action may take: libvirt and QEMU answer once the VM was reset.
+/// How long a power action may take: QEMU answers once the VM was reset.
 const POWER_TIME: Duration = Duration::from_secs(30);
 
 /// What asks a VM's power actions.
 pub enum Control {
-    /// libvirt, for the domain of this UUID.
-    Libvirt {
-        system: zbus::Connection,
-        uuid: String,
-    },
+    /// The VM's adapter.
+    Adapter(crate::vms::adapters::Reset),
     /// QEMU's QMP socket.
     Qmp(PathBuf),
 }
@@ -33,13 +29,8 @@ pub enum Control {
 impl Control {
     /// What asks the power actions of the VM `uuid`, which the server attaches to by `attach`.
     pub async fn of(providers: &Providers, uuid: &str, attach: &Attach) -> Option<Self> {
-        if let Some(libvirt) = &providers.libvirt
-            && let Some(system) = libvirt.knows(uuid).await
-        {
-            return Some(Self::Libvirt {
-                system,
-                uuid: uuid.to_owned(),
-            });
+        if let Some(reset) = providers.adapters.reset_control(uuid) {
+            return Some(Self::Adapter(reset));
         }
         match attach {
             Attach::P2p { qmp } => Some(Self::Qmp(qmp.clone())),
@@ -58,11 +49,7 @@ impl Control {
             bail!("{} cannot be asked of this VM", action.as_str_name());
         }
         match self {
-            Self::Libvirt { system, uuid } => {
-                tokio::time::timeout(POWER_TIME, libvirt::reset(system, uuid))
-                    .await
-                    .context("libvirt did not answer in time")?
-            }
+            Self::Adapter(reset) => reset.run().await,
             Self::Qmp(qmp) => {
                 let qmp = qmp.clone();
                 // QMP is a short blocking exchange; keep it off the async threads.
