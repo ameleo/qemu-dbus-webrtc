@@ -15,8 +15,9 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Tools
-        # git first: the source tarball is made from the repository.
-        run: dnf install -y git rpm-build dnf-plugins-core
+        # git first: the source tarball is made from the repository. selinux-policy-devel
+        # before the spec is read: its macros (%selinux_requires_min) are in the preamble.
+        run: dnf install -y git rpm-build dnf-plugins-core selinux-policy-devel
       - uses: actions/checkout@v7
       - name: The tag is the spec's version
         run: |
@@ -39,7 +40,8 @@ jobs:
             packaging/qemu-dbus-webrtc.tmpfiles packaging/adapters/qdw-adapter-libvirt.sysusers "$top/SOURCES/"
           rpmbuild --define "_topdir $top" --define "commit $(git rev-parse --short=10 HEAD)" \
             -bb packaging/qemu-dbus-webrtc.spec
-          cp "$top"/RPMS/x86_64/*.rpm .
+          # The selinux subpackage is noarch.
+          cp "$top"/RPMS/x86_64/*.rpm "$top"/RPMS/noarch/*.rpm .
       - uses: actions/upload-artifact@v7
         with:
           name: rpm
