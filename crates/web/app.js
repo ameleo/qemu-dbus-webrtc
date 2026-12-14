@@ -847,7 +847,8 @@ const input = {
   keys: new Set(),        // scancodes held down
   heldCtrl: null,         // a ControlLeft press held back: {timeStamp, timer}, see WINDOWS_CLIENT
   buttons: new Set(),     // buttons held down
-  syncLocks: true,        // send the lock keys with the next event
+  syncLocks: true,        // wait for a keyboard event after focus returns
+  nextLockCheck: 0,
   move: null,             // the latest pointer position, [screen, x, y], sent once per frame
   motion: [0, 0],         // relative moves not sent yet, in guest pixels, sent once per frame
   motionDue: false,       // a frame will send them
@@ -857,9 +858,21 @@ const input = {
     if (viewOnly() || this.channel?.readyState !== "open" || events.length === 0) return;
     this.channel.send(new Uint8Array(pb.message((o) => events.forEach((e) => pb.bytes(o, 1, e)))));
   },
-  // The lock keys first, when the focus came back.
+  // A guest login or desktop switch can reset NumLock without a browser blur.
+  // Check again before keypad input, allowing time for guest LED updates.
   withLocks(e, events) {
-    if (this.syncLocks && e.getModifierState) { this.syncLocks = false; events.unshift(ev.locks(e)); }
+    if (viewOnly() || this.channel?.readyState !== "open" || !e.getModifierState) return events;
+    const now = performance.now();
+    if (["NumLock", "CapsLock", "ScrollLock"].includes(e.code)) {
+      // The physical key is already forwarded. Don't also toggle it via LockKeys.
+      this.syncLocks = true;
+      this.nextLockCheck = now + 500;
+    } else if (!e.repeat && now >= this.nextLockCheck &&
+               (this.syncLocks || e.code.startsWith("Numpad"))) {
+      events.unshift(ev.locks(e));
+      this.syncLocks = false;
+      this.nextLockCheck = now + 500;
+    }
     return events;
   },
   // Hold a ControlLeft press back (WINDOWS_CLIENT); it is sent at the latest after ALTGR_WAIT_MS.
@@ -968,14 +981,13 @@ function listen(v) {
           const [dx, dy] = input.motion.map(Math.trunc);
           input.motion[0] -= dx;
           input.motion[1] -= dy;
-          if (dx || dy) input.send(input.withLocks(e, [ev.motion(dx, dy)]));
+          if (dx || dy) input.send([ev.motion(dx, dy)]);
         });
       }
       return;
     }
     const at = locate(e, v);
     if (!at) return;
-    if (input.syncLocks) input.send(input.withLocks(e, []));
     if (!input.move) {
       v.win.requestAnimationFrame(() => { const [screen, x, y] = input.move; input.move = null; input.send([ev.move(screen, x, y)]); });
     }
@@ -995,7 +1007,7 @@ function listen(v) {
       if (!pointer.locked()) { video.requestPointerLock(); return; }
       if (!button) return;
       input.buttons.add(button);
-      input.send(input.withLocks(e, [ev.button(button, true)]));
+      input.send([ev.button(button, true)]);
       return;
     }
     const p = guestPixel(e, v);
@@ -1003,7 +1015,7 @@ function listen(v) {
     e.preventDefault();
     video.setPointerCapture(e.pointerId);
     input.buttons.add(button);
-    input.send(input.withLocks(e, [ev.move(v.screen, p[0], p[1]), ev.button(button, true)]));
+    input.send([ev.move(v.screen, p[0], p[1]), ev.button(button, true)]);
   });
   video.addEventListener("pointerup", (e) => {
     const button = BUTTONS[e.button];
