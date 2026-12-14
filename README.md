@@ -23,7 +23,9 @@ or a native client.
   agent is optional: a guest without it runs none of the project's code.
 
 > **Status: early development, not yet recommended for production.** It runs day to day on the
-> author's hosts. Do not expose it directly to the internet yet: see [Security](#security).
+> author's hosts. Direct access, where the host serves its own page and accounts, is for trials
+> and live testing only; a deployment needs a connection broker in front of the hosts: see
+> [Security](#security).
 
 | Windows 11 | Fedora 44, KDE Plasma |
 |---|---|
@@ -149,6 +151,10 @@ Rust crate ([crates/adapter](crates/adapter)) and libvirt's adapter as the refer
 ([adapters/libvirt](adapters/libvirt)).
 
 ## Quick start
+
+This quick start uses direct access: the host serves its own page and accounts. It is for
+trials and testing only; a deployment puts the hosts behind a connection broker
+([docs/configuration.md](docs/configuration.md#connection-broker)).
 
 ### Requirements
 
@@ -314,8 +320,9 @@ server process still does not get the host.
 
 - membership in `qemu` still gives full control of every VM through its QMP socket and display
   bus: anyone who takes over the server process takes over the host's VMs, though not root;
-- without a broker, the host's HTTPS page and signaling answer before authentication: for
-  access from the internet, prefer the broker mode, which opens no port on the host, or a VPN;
+- direct access, without a broker, is for trials and testing only: the host then opens a port,
+  and its HTTPS page and signaling answer before authentication. A deployment needs a
+  connection broker, which signs users in and opens no port on the hosts;
 - the media (DTLS-SRTP) key exchange is not post-quantum yet;
 - `/metrics` (`[metrics] listen`, off by default) is plain HTTP without authentication. It
   exposes the UUIDs of the VMs in use, which the server otherwise never shows before
