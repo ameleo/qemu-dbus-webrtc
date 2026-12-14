@@ -944,8 +944,12 @@ impl ViewerUsb {
         out
     }
 
-    /// What a printer's device asks of the client: the messages for it.
-    pub fn ipp_event(&mut self, event: IppEvent) -> Vec<IppMessage> {
+    /// What a printer's device asks of the client: the messages for it, each with what it holds
+    /// of the printer's budget until the client's connection takes it.
+    pub fn ipp_event(
+        &mut self,
+        event: IppEvent,
+    ) -> Vec<(IppMessage, Option<OwnedSemaphorePermit>)> {
         use ippusb::Event;
         let IppEvent {
             printer,
@@ -963,39 +967,55 @@ impl ViewerUsb {
         let Some(event) = event else {
             let mut out = self.ipp_printer_ended(printer);
             out.push(ipp_added(printer, "the printer left the VM"));
-            return out;
+            return out.into_iter().map(|m| (m, None)).collect();
         };
-        vec![ipp(match event {
+        let (message, held) = match event {
             Event::Request {
                 exchange,
                 operation,
                 document,
+                held,
             } => {
                 self.routes.insert(exchange, printer);
-                ipp_message::Message::Request(IppRequest {
+                let request = IppRequest {
                     exchange,
                     printer_id: printer,
                     operation,
                     document,
-                })
+                };
+                (ipp_message::Message::Request(request), held.into_permit())
             }
-            Event::Data { exchange, data } => {
-                ipp_message::Message::RequestData(IppRequestData { exchange, data })
-            }
-            Event::End { exchange } => ipp_message::Message::RequestEnd(IppRequestEnd { exchange }),
+            Event::Data {
+                exchange,
+                data,
+                held,
+            } => (
+                ipp_message::Message::RequestData(IppRequestData { exchange, data }),
+                held.into_permit(),
+            ),
+            Event::End { exchange } => (
+                ipp_message::Message::RequestEnd(IppRequestEnd { exchange }),
+                None,
+            ),
             Event::Abort { exchange } => {
                 self.routes.remove(&exchange);
-                ipp_message::Message::Abort(IppAbort { exchange })
+                (ipp_message::Message::Abort(IppAbort { exchange }), None)
             }
-            Event::Fetch { exchange, uri } => {
+            Event::Fetch {
+                exchange,
+                uri,
+                held,
+            } => {
                 self.routes.insert(exchange, printer);
-                ipp_message::Message::Fetch(IppFetch {
+                let fetch = IppFetch {
                     exchange,
                     printer_id: printer,
                     uri,
-                })
+                };
+                (ipp_message::Message::Fetch(fetch), held.into_permit())
             }
-        })]
+        };
+        vec![(ipp(message), held)]
     }
 
     /// The session ends: every device leaves the guest.

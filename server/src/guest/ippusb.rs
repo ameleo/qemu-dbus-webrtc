@@ -17,18 +17,18 @@
 //! document goes within [`IPP_WINDOW`] unacknowledged bytes, and the guest's bulk OUT transfers
 //! complete as they are read, so that the guest waits for a slow printer.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use qdw_protocol::{IPP_WINDOW, MAX_CHUNK, MAX_IPP_MESSAGE};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tracing::{debug, info, warn};
 
-use super::ipp::{self, Names, Uri};
+use super::ipp::{self, Files, Names, Uri};
 use super::usbredir::{
     OUR_CAPS, Packet, encode, hello, packet, status, string_descriptor, take_packets,
 };
@@ -41,11 +41,17 @@ const MAX_PACKET: usize = 16 << 20;
 const MAX_PENDING: usize = 32 << 20;
 /// Bulk IN requests kept waiting per endpoint, at most.
 const MAX_REQUESTS: usize = 64;
-/// The bytes of an interface read ahead of its HTTP parsing, below which the next transfer is
-/// read.
+/// The bytes of an interface read ahead of its HTTP parsing while it waits (for the client,
+/// the guest, the budget), below which the next transfer is read. It reads on while it needs
+/// bytes: what it keeps then is bounded by MAX_HEAD and MAX_LINE.
 const READ_AHEAD: usize = 64 * 1024;
-/// The largest HTTP head taken.
+/// The largest HTTP head taken, and trailer section.
 const MAX_HEAD: usize = 64 * 1024;
+/// The largest chunk-size line taken, extensions included.
+const MAX_LINE: usize = 4 * 1024;
+/// The bytes of responses an interface keeps for the guest above which it takes no next
+/// request: until the guest reads them, or resets the interface.
+const MAX_OUTPUT: usize = 1024 * 1024;
 const BULK_MAX_PACKET: u16 = 512;
 /// A request's IPP operation, at most once rewritten: its IppRequest stays within the client's
 /// MAX_IPP_MESSAGE, with room for the message around it.
@@ -55,8 +61,13 @@ const MAX_OPERATION: usize = MAX_IPP_MESSAGE - 64 * 1024;
 const DATA_PIECE: usize = MAX_CHUNK - 64;
 /// client-error-request-entity-too-large (RFC 8011, B.1.4.9).
 const TOO_LARGE: u16 = 0x0408;
-/// The printer's files the guest may fetch, at most: its icons and strings take a few.
-const MAX_FILES: usize = 64;
+/// The bytes of a printer's requests waiting for the client's connection, at most: a request
+/// holds of it until the connection takes it, and the guest is read no further meanwhile, as
+/// for the USB devices (usb.rs). Its largest request (MAX_OPERATION) fits.
+const BUDGET: usize = MAX_IPP_MESSAGE;
+/// The budget a request needs to start: room for a fetch, whose URL is an IPP value (at most
+/// 65535 bytes).
+const START: usize = 128 * 1024;
 
 const STRING_MANUFACTURER: u8 = 1;
 const STRING_PRODUCT: u8 = 2;
@@ -109,6 +120,23 @@ impl Identity {
     }
 }
 
+/// Bytes of the printer's budget an event holds until the client's connection takes it.
+#[derive(Debug, Default)]
+pub struct Held(Option<OwnedSemaphorePermit>);
+
+impl Held {
+    pub fn into_permit(self) -> Option<OwnedSemaphorePermit> {
+        self.0
+    }
+}
+
+/// Events are equal whatever they hold.
+impl PartialEq for Held {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 /// What the device asks of the client.
 #[derive(Debug, PartialEq)]
 pub enum Event {
@@ -116,10 +144,12 @@ pub enum Event {
         exchange: u32,
         operation: Vec<u8>,
         document: bool,
+        held: Held,
     },
     Data {
         exchange: u32,
         data: Vec<u8>,
+        held: Held,
     },
     End {
         exchange: u32,
@@ -131,6 +161,7 @@ pub enum Event {
     Fetch {
         exchange: u32,
         uri: String,
+        held: Held,
     },
 }
 
@@ -274,7 +305,7 @@ fn device_connect() -> Vec<u8> {
 // --- HTTP over the bulk pipes ---------------------------------------------------------------
 
 /// How a request's body comes.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 enum Framing {
     /// `Content-Length`: this many bytes to come.
     Length(usize),
@@ -284,8 +315,8 @@ enum Framing {
     Chunk(usize),
     /// Chunked: the CRLF after a chunk's data.
     ChunkEnd,
-    /// Chunked: the trailers after the last chunk, up to an empty line.
-    Trailers,
+    /// Chunked: the trailers after the last chunk, up to an empty line: their bytes so far.
+    Trailers(usize),
 }
 
 /// What becomes of a request's body.
@@ -317,23 +348,38 @@ struct Request {
     /// Document bytes sent, and acknowledged.
     data_sent: u64,
     data_acked: u64,
-    /// The HTTP response for the guest, once known.
+    /// The HTTP response for the guest, once known, until it goes to the guest.
     response: Option<Vec<u8>>,
+    /// The response went to the guest: the rest of the body, if any, is dropped.
+    answered: bool,
 }
 
 impl Request {
-    fn local(host: String, response: Vec<u8>) -> Self {
+    fn new(host: String, stage: Stage, exchange: Option<u32>) -> Self {
         Self {
             host,
-            stage: Stage::Discard,
-            exchange: None,
+            stage,
+            exchange,
             fetch: false,
             operation: Vec::new(),
             sent: false,
             data_sent: 0,
             data_acked: 0,
-            response: Some(response),
+            response: None,
+            answered: false,
         }
+    }
+
+    /// A request answered here, `status`.
+    fn local(host: String, status: u32) -> Self {
+        let mut request = Self::new(host, Stage::Discard, None);
+        request.response = Some(http_response(&request.host, status, None));
+        request
+    }
+
+    /// Whether the client's answer is awaited.
+    fn awaited(&self) -> bool {
+        self.sent && !self.answered && self.response.is_none()
     }
 
     /// Answer the guest `status` in IPP itself, and drop the rest of the body.
@@ -359,6 +405,26 @@ enum Phase {
     Body(Framing, Request),
     /// The body is read whole; the response awaited.
     Waiting(Request),
+    /// The request's framing could not be read: the guest was answered 400, and what it writes
+    /// is dropped until it resets the interface (a USB link does not close).
+    Broken,
+}
+
+/// Why parsing stopped.
+#[derive(Debug, PartialEq)]
+enum Stop {
+    /// It needs more of the guest's bytes.
+    Input,
+    /// It waits for something else: the client, the guest reading the output, the budget.
+    Held,
+}
+
+/// How reading a body stopped.
+enum BodyStop {
+    More(Framing, Stop),
+    End,
+    /// The framing is wrong.
+    Broken,
 }
 
 const IPP_TYPE: &str = "application/ipp";
@@ -370,6 +436,7 @@ fn http_response(host: &str, status: u32, body: Option<(&str, &[u8])>) -> Vec<u8
         400 => "Bad Request",
         401 => "Unauthorized",
         404 => "Not Found",
+        501 => "Not Implemented",
         503 => "Service Unavailable",
         505 => "HTTP Version Not Supported",
         _ => "",
@@ -378,8 +445,14 @@ fn http_response(host: &str, status: u32, body: Option<(&str, &[u8])>) -> Vec<u8
         Some((kind, body)) => (format!("Content-Type: {kind}\r\n"), body),
         None => (String::new(), &[][..]),
     };
+    // After a 400, the rest of what the guest sends is dropped: the connection is done with.
+    let close = if status == 400 {
+        "Connection: close\r\n"
+    } else {
+        ""
+    };
     let mut out = format!(
-        "HTTP/1.1 {status} {reason}\r\nServer: {host}\r\n{kind}Content-Length: {}\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nServer: {host}\r\n{close}{kind}Content-Length: {}\r\n\r\n",
         body.len()
     )
     .into_bytes();
@@ -403,6 +476,72 @@ fn origin_form(target: &str) -> String {
     }
 }
 
+/// How a request's head frames its body (RFC 9112, 6.3).
+#[derive(Debug, PartialEq)]
+enum Framed {
+    Body(Framing),
+    /// A transfer coding other than chunked before chunked: 501 (RFC 9112, 6.1), the body
+    /// chunked still.
+    NotImplemented,
+    /// The length cannot be known: 400, and the connection is done with (RFC 9112, 6.3, 3 to 5).
+    Invalid,
+}
+
+/// The framing the `Content-Length` and `Transfer-Encoding` field values give, all their
+/// lines.
+fn framing(lengths: &[&str], codings: &[&str]) -> Framed {
+    if !codings.is_empty() {
+        // Both: handled as an error, and the connection closed (6.1, 6.3 item 3).
+        if !lengths.is_empty() {
+            return Framed::Invalid;
+        }
+        let codings: Vec<String> = codings
+            .iter()
+            .flat_map(|line| line.split(','))
+            .map(|coding| coding.trim().to_ascii_lowercase())
+            .filter(|coding| !coding.is_empty())
+            .collect();
+        return match codings.split_last() {
+            Some((last, [])) if last == "chunked" => Framed::Body(Framing::ChunkSize),
+            Some((last, others)) if last == "chunked" && !others.contains(last) => {
+                Framed::NotImplemented
+            }
+            // Chunked not the final coding, or twice (6.1): the length is not known.
+            _ => Framed::Invalid,
+        };
+    }
+    // A list of the same valid value stands for it (6.3 item 5).
+    let mut length = None;
+    for value in lengths.iter().flat_map(|line| line.split(',')) {
+        let value = value.trim_matches([' ', '\t']);
+        if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+            return Framed::Invalid;
+        }
+        let Ok(value) = value.parse::<usize>() else {
+            return Framed::Invalid;
+        };
+        if length.is_some_and(|length| length != value) {
+            return Framed::Invalid;
+        }
+        length = Some(value);
+    }
+    Framed::Body(Framing::Length(length.unwrap_or(0)))
+}
+
+/// A chunk-size line's size: `1*HEXDIG [ chunk-ext ]` (RFC 9112, 7.1, 7.1.1).
+fn chunk_size(line: &[u8]) -> Option<usize> {
+    let digits = line.iter().take_while(|b| b.is_ascii_hexdigit()).count();
+    let rest = line[digits..].trim_ascii_start();
+    if digits == 0 || !(rest.is_empty() || rest.starts_with(b";")) {
+        return None;
+    }
+    usize::from_str_radix(std::str::from_utf8(&line[..digits]).ok()?, 16).ok()
+}
+
+fn find(input: &[u8], what: &[u8]) -> Option<usize> {
+    input.windows(what.len()).position(|w| w == what)
+}
+
 /// One IPP USB interface: an HTTP/1.1 connection over its bulk pipes.
 struct Pipe {
     /// Bulk OUT transfers not read yet: id, endpoint, data.
@@ -419,10 +558,28 @@ struct Pipe {
 /// What a pipe's parsing does besides its own state.
 struct Cx<'a> {
     real: &'a Uri,
-    /// The printer's files the guest may fetch: path at the guest's host, real URL.
-    files: &'a HashMap<String, String>,
+    /// The printer's files the guest may fetch.
+    files: &'a Files,
     exchanges: &'a AtomicU32,
     events: &'a mut Vec<Event>,
+    /// The printer's bytes waiting for the client's connection take this budget.
+    budget: &'a Arc<Semaphore>,
+    /// Bytes of the budget the parsing waits for, if it does.
+    wanted: &'a mut usize,
+}
+
+impl Cx<'_> {
+    /// `n` bytes of the budget, if it has them; otherwise they are wanted.
+    fn hold(&mut self, n: usize) -> Option<Held> {
+        let n = n.min(BUDGET);
+        match self.budget.clone().try_acquire_many_owned(n as u32) {
+            Ok(held) => Some(Held(Some(held))),
+            Err(_) => {
+                *self.wanted = (*self.wanted).max(n);
+                None
+            }
+        }
+    }
 }
 
 impl Pipe {
@@ -453,7 +610,7 @@ impl Pipe {
     /// The exchange of the request in progress the client still answers, if any.
     fn in_progress(&self) -> Option<u32> {
         match &self.phase {
-            Phase::Body(_, r) | Phase::Waiting(r) if r.sent && r.response.is_none() => r.exchange,
+            Phase::Body(_, r) | Phase::Waiting(r) if r.awaited() => r.exchange,
             _ => None,
         }
     }
@@ -466,15 +623,15 @@ impl Pipe {
     }
 
     /// Read the transfers and parse what they bring, as far as the requests allow: the bulk
-    /// OUT transfers completed, for the guest.
-    fn pump(&mut self, cx: &mut Cx, completed: &mut Vec<(u64, usize)>) -> Result<()> {
+    /// OUT transfers completed, for the guest. A transfer is read whenever the parsing needs
+    /// more bytes, and ahead of it up to READ_AHEAD bytes when it waits for something else.
+    fn pump(&mut self, cx: &mut Cx, completed: &mut Vec<(u64, usize)>) {
         loop {
-            self.parse(cx)?;
-            if self.input.len() >= READ_AHEAD {
-                return Ok(());
+            if self.parse(cx) == Stop::Held && self.input.len() >= READ_AHEAD {
+                return;
             }
             let Some((id, data)) = self.pending.pop_front() else {
-                return Ok(());
+                return;
             };
             self.pending_bytes -= data.len();
             completed.push((id, data.len()));
@@ -482,44 +639,93 @@ impl Pipe {
         }
     }
 
+    /// Give the guest the request's response, if known.
+    fn respond(&mut self, request: &mut Request) {
+        if let Some(response) = request.response.take() {
+            self.output.extend(response);
+            request.answered = true;
+        }
+    }
+
+    /// The framing is lost: 400 (RFC 9112, 6.3), and the guest's bytes dropped until it resets
+    /// the interface. The client no longer answers the request.
+    fn broken(&mut self, host: &str, request: Option<&Request>, cx: &mut Cx) {
+        warn!("an HTTP request's framing is wrong: the rest is dropped until the guest resets");
+        if let Some(exchange) = request.filter(|r| r.awaited()).and_then(|r| r.exchange) {
+            cx.events.push(Event::Abort { exchange });
+        }
+        self.output.extend(http_response(host, 400, None));
+        self.phase = Phase::Broken;
+    }
+
     /// Parse the input as far as it goes.
-    fn parse(&mut self, cx: &mut Cx) -> Result<()> {
+    fn parse(&mut self, cx: &mut Cx) -> Stop {
         loop {
             match std::mem::replace(&mut self.phase, Phase::Head) {
+                Phase::Broken => {
+                    self.input.clear();
+                    self.phase = Phase::Broken;
+                    return Stop::Input;
+                }
                 Phase::Head => {
-                    let Some(end) = self.input.windows(4).position(|w| w == b"\r\n\r\n") else {
-                        if self.input.len() > MAX_HEAD {
-                            bail!("an HTTP head over {MAX_HEAD} bytes");
-                        }
-                        return Ok(());
+                    // No next request while the guest has not read enough of the responses,
+                    // nor while the budget could not take the next exchange's start.
+                    if self.output.len() > MAX_OUTPUT {
+                        return Stop::Held;
+                    }
+                    if cx.budget.available_permits() < START {
+                        *cx.wanted = (*cx.wanted).max(START);
+                        return Stop::Held;
+                    }
+                    let end = find(&self.input, b"\r\n\r\n");
+                    if end.map_or(self.input.len(), |end| end + 4) > MAX_HEAD {
+                        warn!("an HTTP head over {MAX_HEAD} bytes");
+                        self.broken("localhost", None, cx);
+                        continue;
+                    }
+                    let Some(end) = end else {
+                        return Stop::Input;
                     };
                     let text = String::from_utf8_lossy(&self.input[..end]).into_owned();
                     self.input.drain(..end + 4);
-                    self.phase = self.head(&text, cx);
+                    self.head(&text, cx);
                 }
-                Phase::Body(framing, mut request) => match self.body(framing, &mut request, cx)? {
-                    Some(framing) => {
-                        self.phase = Phase::Body(framing, request);
-                        return Ok(());
+                Phase::Body(framing, mut request) => {
+                    // A response before the body's end goes as it comes.
+                    self.respond(&mut request);
+                    match self.body(framing, &mut request, cx) {
+                        BodyStop::More(framing, stop) => {
+                            self.phase = Phase::Body(framing, request);
+                            return stop;
+                        }
+                        BodyStop::End => {
+                            if finish(&mut request, cx) {
+                                self.phase = Phase::Waiting(request);
+                            } else {
+                                // The budget did not take it: ended, again later.
+                                self.phase = Phase::Body(Framing::Length(0), request);
+                                return Stop::Held;
+                            }
+                        }
+                        BodyStop::Broken => {
+                            let host = request.host.clone();
+                            self.broken(&host, Some(&request), cx);
+                        }
                     }
-                    None => {
-                        finish(&mut request, cx);
+                }
+                Phase::Waiting(mut request) => {
+                    self.respond(&mut request);
+                    if !request.answered {
                         self.phase = Phase::Waiting(request);
+                        return Stop::Held;
                     }
-                },
-                Phase::Waiting(mut request) => match request.response.take() {
-                    Some(response) => self.output.extend(response),
-                    None => {
-                        self.phase = Phase::Waiting(request);
-                        return Ok(());
-                    }
-                },
+                }
             }
         }
     }
 
     /// A request's head: the phase it starts.
-    fn head(&mut self, text: &str, cx: &mut Cx) -> Phase {
+    fn head(&mut self, text: &str, cx: &mut Cx) {
         let mut lines = text.split("\r\n");
         let line = lines.next().unwrap_or_default();
         let mut parts = line.split(' ');
@@ -528,8 +734,8 @@ impl Pipe {
             parts.next().unwrap_or_default(),
             parts.next().unwrap_or_default(),
         );
-        let (mut host, mut length, mut chunked, mut continues) =
-            (String::new(), 0usize, false, false);
+        let (mut host, mut lengths, mut codings, mut continues) =
+            (String::new(), Vec::new(), Vec::new(), false);
         for header in lines {
             let Some((key, value)) = header.split_once(':') else {
                 continue;
@@ -537,8 +743,8 @@ impl Pipe {
             let value = value.trim();
             match key.trim().to_ascii_lowercase().as_str() {
                 "host" => host = value.to_owned(),
-                "content-length" => length = value.parse().unwrap_or(0),
-                "transfer-encoding" => chunked = value.to_ascii_lowercase().contains("chunked"),
+                "content-length" => lengths.push(value),
+                "transfer-encoding" => codings.push(value),
                 "expect" => continues = value.eq_ignore_ascii_case("100-continue"),
                 _ => {}
             }
@@ -546,18 +752,30 @@ impl Pipe {
         if host.is_empty() {
             host = "localhost".into();
         }
-        debug!(request = line, host, length, chunked, "HTTP request");
-        let framing = if chunked {
-            Framing::ChunkSize
-        } else {
-            Framing::Length(length)
+        let framed = framing(&lengths, &codings);
+        debug!(request = line, host, ?framed, "HTTP request");
+        let http11 = version == "HTTP/1.1";
+        let framing = match framed {
+            // HTTP/1.0 with a transfer coding: its framing is faulty (RFC 9112, 6.1).
+            _ if !http11 && !codings.is_empty() => {
+                self.output.extend(http_response(&host, 505, None));
+                self.phase = Phase::Broken;
+                return;
+            }
+            Framed::Invalid => {
+                self.broken(&host, None, cx);
+                return;
+            }
+            Framed::NotImplemented => {
+                self.phase = Phase::Body(Framing::ChunkSize, Request::local(host, 501));
+                return;
+            }
+            Framed::Body(framing) if !http11 => {
+                self.phase = Phase::Body(framing, Request::local(host, 505));
+                return;
+            }
+            Framed::Body(framing) => framing,
         };
-        if version != "HTTP/1.1" {
-            return Phase::Body(
-                framing,
-                Request::local(host.clone(), http_response(&host, 505, None)),
-            );
-        }
         if continues {
             self.output.extend(b"HTTP/1.1 100 Continue\r\n\r\n");
         }
@@ -565,67 +783,49 @@ impl Pipe {
         let for_printer = method == "POST"
             && path
                 .strip_prefix(ipp::GUEST_PATH)
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?']));
         if method == "GET"
-            && let Some(url) = cx.files.get(&path)
+            && let Some(url) = cx.files.url(&path)
         {
+            // Within START, which parse saw the budget had.
+            let Some(held) = cx.hold(url.len() + 64) else {
+                self.phase = Phase::Body(framing, Request::local(host, 503));
+                return;
+            };
             let exchange = cx.exchanges.fetch_add(1, Ordering::Relaxed);
             info!(path, exchange, "printer file");
             cx.events.push(Event::Fetch {
                 exchange,
-                uri: url.clone(),
+                uri: url.to_owned(),
+                held,
             });
-            return Phase::Body(
-                framing,
-                Request {
-                    host,
-                    stage: Stage::Discard,
-                    exchange: Some(exchange),
-                    fetch: true,
-                    operation: Vec::new(),
-                    sent: true,
-                    data_sent: 0,
-                    data_acked: 0,
-                    response: None,
-                },
-            );
+            let mut request = Request::new(host, Stage::Discard, Some(exchange));
+            request.fetch = true;
+            request.sent = true;
+            self.phase = Phase::Body(framing, request);
+            return;
         }
         if !for_printer {
             debug!(method, path, "HTTP request: not found");
-            return Phase::Body(
-                framing,
-                Request::local(host.clone(), http_response(&host, 404, None)),
-            );
+            self.phase = Phase::Body(framing, Request::local(host, 404));
+            return;
         }
         let exchange = cx.exchanges.fetch_add(1, Ordering::Relaxed);
-        Phase::Body(
+        self.phase = Phase::Body(
             framing,
-            Request {
-                host,
-                stage: Stage::Operation,
-                exchange: Some(exchange),
-                fetch: false,
-                operation: Vec::new(),
-                sent: false,
-                data_sent: 0,
-                data_acked: 0,
-                response: None,
-            },
-        )
+            Request::new(host, Stage::Operation, Some(exchange)),
+        );
     }
 
-    /// Read the body: the framing left when the input runs out or the request takes no more,
-    /// `None` at its end.
-    fn body(
-        &mut self,
-        mut framing: Framing,
-        request: &mut Request,
-        cx: &mut Cx,
-    ) -> Result<Option<Framing>> {
+    /// Read the body: the framing left and why it stopped, its end, or a framing error.
+    fn body(&mut self, mut framing: Framing, request: &mut Request, cx: &mut Cx) -> BodyStop {
         loop {
             framing = match framing {
-                Framing::Length(0) => return Ok(None),
-                Framing::Length(left) | Framing::Chunk(left) if !self.input.is_empty() => {
+                Framing::Length(0) => return BodyStop::End,
+                Framing::Length(left) | Framing::Chunk(left) => {
+                    if self.input.is_empty() {
+                        return BodyStop::More(framing, Stop::Input);
+                    }
                     let n = left.min(self.input.len());
                     let taken = feed(request, &self.input[..n], cx);
                     self.input.drain(..taken);
@@ -637,43 +837,51 @@ impl Pipe {
                     };
                     if taken < n {
                         // The request takes no more for now.
-                        return Ok(Some(next));
+                        return BodyStop::More(next, Stop::Held);
                     }
                     next
                 }
-                Framing::ChunkEnd if self.input.len() >= 2 => {
-                    self.input.drain(..2);
-                    Framing::ChunkSize
-                }
+                Framing::ChunkEnd => match self.input.get(..2) {
+                    None => return BodyStop::More(Framing::ChunkEnd, Stop::Input),
+                    Some(b"\r\n") => {
+                        self.input.drain(..2);
+                        Framing::ChunkSize
+                    }
+                    Some(_) => return BodyStop::Broken,
+                },
                 Framing::ChunkSize => {
-                    let Some(end) = self.input.windows(2).position(|w| w == b"\r\n") else {
-                        return Ok(Some(Framing::ChunkSize));
+                    let end = find(&self.input, b"\r\n");
+                    if end.unwrap_or(self.input.len()) > MAX_LINE {
+                        return BodyStop::Broken;
+                    }
+                    let Some(end) = end else {
+                        return BodyStop::More(Framing::ChunkSize, Stop::Input);
                     };
-                    let line = String::from_utf8_lossy(&self.input[..end]).into_owned();
+                    let Some(size) = chunk_size(&self.input[..end]) else {
+                        return BodyStop::Broken;
+                    };
                     self.input.drain(..end + 2);
-                    let size = usize::from_str_radix(
-                        line.split(';').next().unwrap_or_default().trim(),
-                        16,
-                    )
-                    .context("an HTTP chunk size")?;
                     if size == 0 {
-                        Framing::Trailers
+                        Framing::Trailers(0)
                     } else {
                         Framing::Chunk(size)
                     }
                 }
-                Framing::Trailers => {
-                    let Some(end) = self.input.windows(2).position(|w| w == b"\r\n") else {
-                        return Ok(Some(Framing::Trailers));
+                Framing::Trailers(seen) => {
+                    let end = find(&self.input, b"\r\n");
+                    if seen + end.unwrap_or(self.input.len()) > MAX_HEAD {
+                        return BodyStop::Broken;
+                    }
+                    let Some(end) = end else {
+                        return BodyStop::More(Framing::Trailers(seen), Stop::Input);
                     };
                     self.input.drain(..end + 2);
                     // The empty line ends them.
                     if end == 0 {
-                        return Ok(None);
+                        return BodyStop::End;
                     }
-                    Framing::Trailers
+                    Framing::Trailers(seen + end + 2)
                 }
-                framing => return Ok(Some(framing)),
             };
         }
     }
@@ -705,23 +913,26 @@ fn feed(request: &mut Request, bytes: &[u8], cx: &mut Cx) -> usize {
                 }
             }
             Stage::Deciding => {
-                send_request(request, true, cx);
+                if !send_request(request, true, cx) {
+                    return taken;
+                }
                 request.stage = Stage::Document;
             }
             Stage::Document => {
                 let room = (u64::from(IPP_WINDOW) + request.data_acked)
                     .saturating_sub(request.data_sent) as usize;
-                let n = rest.len().min(room);
+                let n = rest.len().min(room).min(DATA_PIECE);
                 if n == 0 {
                     return taken;
                 }
-                let exchange = request.exchange.unwrap_or_default();
-                for piece in rest[..n].chunks(DATA_PIECE) {
-                    cx.events.push(Event::Data {
-                        exchange,
-                        data: piece.to_vec(),
-                    });
-                }
+                let Some(held) = cx.hold(n) else {
+                    return taken;
+                };
+                cx.events.push(Event::Data {
+                    exchange: request.exchange.unwrap_or_default(),
+                    data: rest[..n].to_vec(),
+                    held,
+                });
                 request.data_sent += n as u64;
                 taken += n;
             }
@@ -761,29 +972,43 @@ fn operation_read(request: &mut Request, cx: &mut Cx) {
     }
 }
 
-fn send_request(request: &mut Request, document: bool, cx: &mut Cx) {
-    if let Some(exchange) = request.exchange {
-        cx.events.push(Event::Request {
-            exchange,
-            operation: request.operation.clone(),
-            document,
-        });
-        request.sent = true;
-    }
+/// Send the client the request, if the budget takes it.
+fn send_request(request: &mut Request, document: bool, cx: &mut Cx) -> bool {
+    let Some(exchange) = request.exchange else {
+        return true;
+    };
+    let Some(held) = cx.hold(request.operation.len() + 64) else {
+        return false;
+    };
+    cx.events.push(Event::Request {
+        exchange,
+        operation: request.operation.clone(),
+        document,
+        held,
+    });
+    request.sent = true;
+    true
 }
 
-/// The body ended.
-fn finish(request: &mut Request, cx: &mut Cx) {
+/// The body ended: false if the budget could not take what it sends the client.
+fn finish(request: &mut Request, cx: &mut Cx) -> bool {
     match request.stage {
         Stage::Operation => request.answer_ipp(0x0400),
-        Stage::Deciding => send_request(request, false, cx),
+        Stage::Deciding => {
+            if !send_request(request, false, cx) {
+                return false;
+            }
+            request.stage = Stage::Discard;
+        }
         Stage::Document => {
             if let Some(exchange) = request.exchange {
                 cx.events.push(Event::End { exchange });
             }
+            request.stage = Stage::Discard;
         }
         Stage::Discard => {}
     }
+    true
 }
 
 // --- the device -----------------------------------------------------------------------------
@@ -791,9 +1016,13 @@ fn finish(request: &mut Request, cx: &mut Cx) {
 struct Device {
     identity: Identity,
     real: Uri,
-    /// The printer's files its responses named: path at the guest's host, real URL.
-    files: HashMap<String, String>,
+    /// The printer's files its responses named.
+    files: Files,
     exchanges: Arc<AtomicU32>,
+    /// The printer's bytes waiting for the client's connection hold of it (BUDGET).
+    budget: Arc<Semaphore>,
+    /// Bytes of the budget the parsing waits for, if it does.
+    wanted: usize,
     ids64: bool,
     configuration: u8,
     pipes: [Pipe; 2],
@@ -807,8 +1036,10 @@ impl Device {
         Self {
             identity,
             real,
-            files: HashMap::new(),
+            files: Files::default(),
             exchanges,
+            budget: Arc::new(Semaphore::new(BUDGET)),
+            wanted: 0,
             ids64: false,
             configuration: 0,
             pipes: [Pipe::new(), Pipe::new()],
@@ -852,23 +1083,36 @@ impl Device {
         }
     }
 
-    /// Read what pipe `n` can, and answer its waiting transfers.
-    fn pump(&mut self, n: usize) -> Result<Vec<Vec<u8>>> {
+    /// Read what pipe `n` can, and answer its waiting transfers: those IN first, as what they
+    /// take may let the parsing on.
+    fn pump(&mut self, n: usize) -> Vec<Vec<u8>> {
+        let mut out = self.serve(n);
         let mut completed = Vec::new();
         let mut cx = Cx {
             real: &self.real,
             files: &self.files,
             exchanges: &self.exchanges,
             events: &mut self.events,
+            budget: &self.budget,
+            wanted: &mut self.wanted,
         };
-        self.pipes[n].pump(&mut cx, &mut completed)?;
+        self.pipes[n].pump(&mut cx, &mut completed);
         let endpoint = INTERFACES[n].0;
-        let mut out: Vec<Vec<u8>> = completed
-            .into_iter()
-            .map(|(id, length)| self.bulk_written(endpoint, id, length))
-            .collect();
+        out.extend(
+            completed
+                .into_iter()
+                .map(|(id, length)| self.bulk_written(endpoint, id, length)),
+        );
         out.extend(self.serve(n));
-        Ok(out)
+        out
+    }
+
+    /// The budget has the bytes wanted: both pipes go on.
+    fn budget_freed(&mut self) -> Vec<Vec<u8>> {
+        self.wanted = 0;
+        let mut out = self.pump(0);
+        out.extend(self.pump(1));
+        out
     }
 
     fn packet(&mut self, packet: Packet) -> Result<Vec<Vec<u8>>> {
@@ -960,12 +1204,13 @@ impl Device {
                     let data = body[10..].to_vec();
                     pipe.pending_bytes += data.len();
                     pipe.pending.push_back((id, data));
-                    self.pump(n)?
+                    self.pump(n)
                 } else if pipe.waiting.len() >= MAX_REQUESTS {
                     vec![self.bulk(endpoint, id, status::STALL, &[])]
                 } else {
                     pipe.waiting.push_back((id, length));
-                    self.serve(n)
+                    // What it takes may let the next request in (MAX_OUTPUT).
+                    self.pump(n)
                 }
             }
             other => {
@@ -997,7 +1242,7 @@ impl Device {
             Command::Ack { bytes, .. } => {
                 request.data_acked = (request.data_acked + u64::from(bytes)).min(request.data_sent)
             }
-            _ if request.response.is_some() => {}
+            _ if request.response.is_some() || request.answered => {}
             Command::Response {
                 http_status,
                 body,
@@ -1030,18 +1275,11 @@ impl Device {
                 } else if http_status == 200 {
                     let body = match ipp::parse(&body) {
                         Ok(mut message) => {
-                            let files = Names {
+                            Names {
                                 real: &self.real,
                                 host: &request.host,
                             }
-                            .response_to_guest(&mut message);
-                            for file in files {
-                                if self.files.len() < MAX_FILES
-                                    || self.files.contains_key(&file.path)
-                                {
-                                    self.files.insert(file.path, file.url);
-                                }
-                            }
+                            .response_to_guest(&mut message, &mut self.files);
                             info!(
                                 exchange,
                                 status = format!("{:#06x}", message.code),
@@ -1068,7 +1306,7 @@ impl Device {
                 request.unavailable();
             }
         }
-        self.pump(n)
+        Ok(self.pump(n))
     }
 
     /// Answer the waiting bulk IN requests of pipe `n` with the bytes it has to send.
@@ -1236,6 +1474,7 @@ pub async fn run(
     events: impl Fn(Event),
 ) -> Result<()> {
     let mut device = Device::new(identity, real, exchanges);
+    let budget = device.budget.clone();
     stream.write_all(&hello()).await?;
     let mut buffer = Vec::new();
     let mut chunk = vec![0u8; 256 * 1024];
@@ -1255,6 +1494,10 @@ pub async fn run(
                     out
                 }
                 Some(command) = commands.recv() => device.command(command)?,
+                // The bytes the parsing waits for are back: the permits only tell it.
+                Ok(_) = budget.clone().acquire_many_owned(device.wanted as u32), if device.wanted > 0 => {
+                    device.budget_freed()
+                }
                 // The client went while the guest's packets wait: nothing would read them.
                 else => return Ok(()),
             };
@@ -1303,10 +1546,12 @@ mod tests {
     struct Test {
         pipe: Pipe,
         real: Uri,
-        files: HashMap<String, String>,
+        files: Files,
         exchanges: AtomicU32,
         events: Vec<Event>,
         completed: Vec<(u64, usize)>,
+        budget: Arc<Semaphore>,
+        wanted: usize,
     }
 
     impl Test {
@@ -1314,10 +1559,12 @@ mod tests {
             Self {
                 pipe: Pipe::new(),
                 real: Uri::parse("ipps://printer.local:443/ipp/print").unwrap(),
-                files: HashMap::new(),
+                files: Files::default(),
                 exchanges: AtomicU32::new(1),
                 events: Vec::new(),
                 completed: Vec::new(),
+                budget: Arc::new(Semaphore::new(BUDGET)),
+                wanted: 0,
             }
         }
 
@@ -1333,8 +1580,10 @@ mod tests {
                 files: &self.files,
                 exchanges: &self.exchanges,
                 events: &mut self.events,
+                budget: &self.budget,
+                wanted: &mut self.wanted,
             };
-            self.pipe.pump(&mut cx, &mut self.completed).unwrap();
+            self.pipe.pump(&mut cx, &mut self.completed);
         }
 
         fn output(&mut self) -> String {
@@ -1376,6 +1625,7 @@ mod tests {
                 exchange: 1,
                 operation,
                 document: false,
+                ..
             },
         ] = t.events.as_slice()
         else {
@@ -1460,6 +1710,195 @@ mod tests {
         assert!(!t.events.iter().any(|e| matches!(e, Event::End { .. })));
     }
 
+    /// A response while the guest still sends the document goes at once, the guest still
+    /// writing; the rest of the body is dropped, then the next request is read.
+    #[test]
+    fn an_early_response_goes_before_the_body_s_end() {
+        let ipp = request(0x0002, b"");
+        let document = 3 * IPP_WINDOW as usize;
+        let mut head = format!(
+            "POST /ipp/print HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+            ipp.len() + document
+        )
+        .into_bytes();
+        head.extend(&ipp);
+        head.extend([0x5A; 1024]);
+        let mut t = Test::new();
+        t.write(0, &head);
+        assert!(matches!(t.events[0], Event::Request { exchange: 1, .. }));
+        t.answer(1, b"refused".to_vec());
+        assert!(t.output().ends_with("\r\n\r\nrefused"));
+        assert_eq!(t.pipe.in_progress(), None);
+        // The rest of the document, and the next request.
+        let mut rest = vec![0x5A; document - 1024];
+        rest.extend(b"GET /x HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        for (i, piece) in rest.chunks(256 * 1024).enumerate() {
+            t.write(i as u64 + 1, piece);
+        }
+        assert!(t.output().starts_with("HTTP/1.1 404 Not Found\r\n"));
+        assert!(!t.events.iter().any(|e| matches!(e, Event::End { .. })));
+        // The client answering late changes nothing.
+        assert!(t.pipe.request_mut(1).is_none());
+    }
+
+    /// A guest that sends requests without reading the responses is read no further past
+    /// MAX_OUTPUT of them; reading them lets it on.
+    #[test]
+    fn unread_responses_hold_the_guest_back() {
+        let get = b"GET /x HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        let count = 2 * MAX_OUTPUT / 64;
+        let wire: Vec<u8> = get
+            .iter()
+            .copied()
+            .cycle()
+            .take(get.len() * count)
+            .collect();
+        let mut t = Test::new();
+        for (i, piece) in wire.chunks(16 * 1024).enumerate() {
+            t.write(i as u64, piece);
+        }
+        let held = t.pipe.output.len();
+        assert!(held > MAX_OUTPUT && held < MAX_OUTPUT + 1024, "{held}");
+        assert!(t.completed.len() < wire.len().div_ceil(16 * 1024));
+        let mut answered = 0;
+        while answered < count {
+            answered += t.output().matches("404 Not Found").count();
+            t.pump();
+            assert!(t.pipe.output.len() <= MAX_OUTPUT + 1024);
+            if t.pipe.output.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(answered, count);
+        assert_eq!(t.completed.len(), wire.len().div_ceil(16 * 1024));
+    }
+
+    #[test]
+    fn framings() {
+        use Framed::*;
+        assert_eq!(framing(&[], &[]), Body(Framing::Length(0)));
+        assert_eq!(framing(&["12"], &[]), Body(Framing::Length(12)));
+        assert_eq!(framing(&["12, 12", "12"], &[]), Body(Framing::Length(12)));
+        for lengths in [
+            &["12", "13"][..],
+            &["12, 13"],
+            &["-1"],
+            &["+1"],
+            &["1 2"],
+            &[""],
+            &["0x10"],
+        ] {
+            assert_eq!(framing(lengths, &[]), Invalid, "{lengths:?}");
+        }
+        assert_eq!(framing(&["99999999999999999999999"], &[]), Invalid);
+        assert_eq!(framing(&[], &["Chunked"]), Body(Framing::ChunkSize));
+        assert_eq!(framing(&[], &["gzip", "chunked"]), NotImplemented);
+        assert_eq!(framing(&[], &["chunked, gzip"]), Invalid);
+        assert_eq!(framing(&[], &["chunked, chunked"]), Invalid);
+        assert_eq!(framing(&[], &["gzip"]), Invalid);
+        assert_eq!(framing(&["5"], &["chunked"]), Invalid);
+        assert_eq!(chunk_size(b"1a"), Some(26));
+        assert_eq!(chunk_size(b"1A ; name=\"v\""), Some(26));
+        for line in [
+            &b""[..],
+            b"x",
+            b"1 a",
+            b" 1",
+            b"1x",
+            b"fffffffffffffffffffff",
+        ] {
+            assert_eq!(chunk_size(line), None, "{line:?}");
+        }
+    }
+
+    /// A request whose framing cannot be read is answered 400, and what follows is dropped,
+    /// the transfers completed, until the guest resets the interface.
+    #[test]
+    fn a_framing_error_waits_for_a_reset() {
+        let cases: [&[u8]; 4] = [
+            b"POST /ipp/print HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n",
+            b"POST /ipp/print HTTP/1.1\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n",
+            b"POST /ipp/print HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nabcdeXY",
+            b"POST /ipp/print HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n",
+        ];
+        for case in cases {
+            let mut t = Test::new();
+            t.write(0, case);
+            t.write(1, b"GET /x HTTP/1.1\r\n\r\n");
+            let out = t.output();
+            assert!(
+                out.starts_with("HTTP/1.1 400 Bad Request\r\n")
+                    && out.contains("Connection: close"),
+                "{out}"
+            );
+            assert_eq!(out.matches("HTTP/1.1").count(), 1, "{out}");
+            assert_eq!(t.completed.len(), 2);
+            let _ = t.pipe.reset(&mut t.events);
+            t.write(2, b"GET /x HTTP/1.1\r\n\r\n");
+            assert!(t.output().starts_with("HTTP/1.1 404"));
+        }
+    }
+
+    /// A document cut by a framing error: the client's exchange ends.
+    #[test]
+    fn a_framing_error_aborts_the_exchange() {
+        let ipp = request(0x0002, &[0x5A; 64]);
+        let mut wire = b"POST /ipp/print HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        wire.extend(format!("{:x}\r\n", ipp.len()).as_bytes());
+        wire.extend(&ipp);
+        wire.extend(b"!!");
+        let mut t = Test::new();
+        t.write(0, &wire);
+        assert!(matches!(t.events[0], Event::Request { document: true, .. }));
+        assert_eq!(t.events.last(), Some(&Event::Abort { exchange: 1 }));
+        assert!(t.output().starts_with("HTTP/1.1 400"));
+    }
+
+    /// Other transfer codings than chunked are not implemented: 501, the body read through.
+    #[test]
+    fn a_transfer_coding_is_not_implemented() {
+        let mut t = Test::new();
+        t.write(
+            0,
+            b"POST /ipp/print HTTP/1.1\r\nTransfer-Encoding: gzip, chunked\r\n\r\n3\r\nabc\r\n0\r\nX-T: 1\r\n\r\nGET /x HTTP/1.1\r\n\r\n",
+        );
+        let out = t.output();
+        assert!(out.starts_with("HTTP/1.1 501 Not Implemented\r\n"), "{out}");
+        assert!(out.contains("HTTP/1.1 404"), "{out}");
+        assert!(t.events.is_empty());
+    }
+
+    /// Lines are bounded whether they come whole or in pieces; up to the bound, a head comes
+    /// in any number of transfers.
+    #[test]
+    fn lines_are_bounded() {
+        let mut long = b"GET /x HTTP/1.1\r\nX: ".to_vec();
+        long.resize(MAX_HEAD - 8, b'a');
+        long.extend(b"\r\n\r\n");
+        let mut t = Test::new();
+        for (i, piece) in long.chunks(1000).enumerate() {
+            t.write(i as u64, piece);
+        }
+        assert!(t.output().starts_with("HTTP/1.1 404"));
+
+        let mut over = b"GET /x HTTP/1.1\r\nX: ".to_vec();
+        over.resize(MAX_HEAD + 8, b'a');
+        over.extend(b"\r\n\r\n");
+        let mut t = Test::new();
+        t.write(0, &over);
+        assert!(t.output().starts_with("HTTP/1.1 400"));
+
+        let mut chunk =
+            b"POST /ipp/print HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1;".to_vec();
+        chunk.resize(chunk.len() + MAX_LINE, b'a');
+        let mut t = Test::new();
+        for (i, piece) in chunk.chunks(1000).enumerate() {
+            t.write(i as u64, piece);
+        }
+        assert!(t.output().starts_with("HTTP/1.1 400"));
+        assert_eq!(t.completed.len(), chunk.len().div_ceil(1000));
+    }
+
     /// The guest resets the interface while the client answers: the client is told.
     #[test]
     fn a_reset_aborts_the_exchange() {
@@ -1488,7 +1927,7 @@ mod tests {
         let send = |device: &mut Device, wire: &[u8]| {
             device.pipes[0].pending.push_back((0, wire.to_vec()));
             device.pipes[0].pending_bytes += wire.len();
-            device.pump(0).unwrap();
+            device.pump(0);
         };
         let ipp = request(0x000B, b"");
         let mut wire = format!(
@@ -1538,6 +1977,7 @@ mod tests {
             Some(&Event::Fetch {
                 exchange: 2,
                 uri: "https://10.0.0.5/ipp/strings/fr.txt".into(),
+                held: Held::default(),
             })
         );
         device
@@ -1585,11 +2025,13 @@ mod tests {
         for (id, data) in transfers.into_iter().enumerate() {
             device.pipes[0].pending_bytes += data.len();
             device.pipes[0].pending.push_back((id as u64, data));
-            device.pump(0).unwrap();
+            device.pump(0);
         }
         assert!(!device.reads(), "over MAX_PENDING waiting");
         let mut acks = 0;
         while !device.reads() {
+            // The client's connection takes what was sent.
+            device.events.clear();
             device
                 .command(Command::Ack {
                     exchange: 1,
@@ -1600,6 +2042,67 @@ mod tests {
             assert!(acks < 40);
         }
         assert!(device.pipes[0].pending_bytes < MAX_PENDING);
+    }
+
+    /// The requests the client's connection did not take yet hold the budget: past it, the
+    /// guest is read no further, whatever the client acknowledged, even across resets; taken,
+    /// it goes on.
+    #[test]
+    fn a_slow_connection_holds_the_guest_back() {
+        let identity = Identity::new("MFG:HP;MDL:X;", "").unwrap();
+        let real = Uri::parse("ipp://printer.local/ipp/print").unwrap();
+        let mut device = Device::new(identity, real, Arc::new(AtomicU32::new(1)));
+        device.configuration = 1;
+        let sent = |device: &Device| -> usize {
+            device
+                .events
+                .iter()
+                .map(|e| match e {
+                    Event::Data { data, .. } => data.len(),
+                    Event::Request { operation, .. } => operation.len(),
+                    _ => 0,
+                })
+                .sum()
+        };
+        let ipp = request(0x0002, b"");
+        let mut head = format!(
+            "POST /ipp/print HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+            ipp.len() + (8 << 20)
+        )
+        .into_bytes();
+        head.extend(&ipp);
+        // Each round: a document, acknowledged by the client as it comes, then a reset.
+        for round in 0..4 {
+            device.pipes[0].pending_bytes += head.len();
+            device.pipes[0].pending.push_back((0, head.clone()));
+            device.pump(0);
+            for id in 1..=8 {
+                device.pipes[0].pending_bytes += 1 << 20;
+                device.pipes[0].pending.push_back((id, vec![0x5A; 1 << 20]));
+                device.pump(0);
+                let exchange = round + 1;
+                device
+                    .command(Command::Ack {
+                        exchange,
+                        bytes: IPP_WINDOW,
+                    })
+                    .unwrap();
+            }
+            device.reset(Some(0));
+            device.packets.clear();
+        }
+        assert!(sent(&device) <= BUDGET, "{} bytes held", sent(&device));
+        assert!(device.wanted > 0);
+        assert!(device.budget.available_permits() < device.wanted);
+        // The connection takes them: the guest is read on.
+        device.events.clear();
+        let mut wire = head.clone();
+        wire.extend([0x5A; 1024]);
+        device.pipes[0].pending_bytes += wire.len();
+        device.pipes[0].pending.push_back((0, wire));
+        device.budget_freed();
+        assert!(matches!(device.events[0], Event::Request { .. }));
+        assert!(matches!(device.events[1], Event::Data { .. }));
     }
 
     /// Each document piece goes in one data channel message, whatever its exchange.

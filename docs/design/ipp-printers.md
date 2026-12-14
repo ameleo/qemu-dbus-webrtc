@@ -57,7 +57,15 @@ What the server plays, after the USB Print Interface Class IPP Protocol Specific
   number keys; GET_PORT_STATUS answers "selected, no error, paper not empty"; SOFT_RESET.
 - HTTP/1.1 on each interface's bulk endpoints: requests with Content-Length or chunked bodies,
   `Expect: 100-continue`, and 505 to an HTTP/1.0 request (6.1). The `Server` header of each
-  reply is the request's `Host` (6.2).
+  reply is the request's `Host` (6.2). A response goes as soon as it is known, before the end
+  of the request's body if the printer answers early; the rest of the body is then dropped.
+- Framing follows RFC 9112, 6.3: a request with both Content-Length and Transfer-Encoding,
+  an invalid or conflicting Content-Length, chunked missing or not last, a malformed chunk
+  size or a missing CRLF after a chunk is answered 400 with `Connection: close`. A USB link
+  cannot close, so the server then drops what the guest writes on that interface until the
+  guest resets it (SOFT_RESET, SET_INTERFACE or a device reset). Another transfer coding
+  before chunked is answered 501 (6.1), the body read through. Heads and trailer sections are
+  bounded to 64 KiB, chunk-size lines to 4 KiB.
 
 The guest names the printer `ipp://localhost/ipp/print` (6.4), or with whatever host and port
 its `Host` header carries (6.2). The server writes the URIs under the printer's URI in that
@@ -67,9 +75,11 @@ ones in each request (`printer-uri`, `job-uri`).
 The printer's own files are fetched through the USB link: the `http`/`https` URLs of
 `printer-icons` (PWG 5100.13, 5.6.31) and `printer-strings-uri` (5.6.38) on the real URI's
 host become `http://<Host>/<path>` (6.2: self-referencing URLs use the Host value), and a GET
-on such a path becomes an `IppFetch` exchange. Those on another host go (`printer-icons`
-values) or become no-value (`printer-strings-uri`): the guest reaches nothing but the
-printer. Windows fetches the strings file before showing the printer's preferences, and its
+on such a path becomes an `IppFetch` exchange. Each real URL keeps one path for as long as
+the printer stays; two URLs with the same path (another port or scheme) get distinct paths,
+the second under `/qdw/<n>`. At most 64 files are kept: past them, as for those on another
+host, `printer-icons` values go and `printer-strings-uri` becomes no-value: the guest reaches
+nothing but the printer. Windows fetches the strings file before showing the printer's preferences, and its
 Print Support App waited on it while it was answered 404. Other URIs (`printer-more-info`,
 `printer-supply-info-uri`) pass unchanged.
 
@@ -128,6 +138,11 @@ client                                    server
   guest down instead of filling memory: the guest's bulk OUT transfers complete only as they
   are read, and past 32 MiB of them waiting the server stops reading the device's usb-redir
   stream, so that the rest waits in QEMU, as a USB device answers NAK.
+- A printer's requests, fetches and document pieces that the data channel has not taken yet
+  hold at most 4 MiB, whatever the guest does (an exchange it resets leaves its pieces queued):
+  past that, the server reads the guest no further until the channel takes them, as for USB
+  devices. Its responses the guest has not read hold at most 1 MiB and one response per
+  interface: past that, the server takes no next request until the guest reads them.
 - Sizes: an operation over 4 MiB less 64 KiB, once rewritten, is answered
   `client-error-request-entity-too-large` by the server; document pieces are cut so that each
   `IppRequestData` fits in one data channel message.
@@ -190,6 +205,11 @@ Store there; the IPP class driver alone prints).
   without its headers, so without the `WWW-Authenticate` challenge the guest would answer.
   Carrying the challenge (and the guest's `Authorization` back) would need headers in the
   channel's messages; no printer asking for credentials was at hand to test it.
+- Job URIs are reachable only under the printer's URI. A printer that names its jobs
+  elsewhere (`job-uri` outside its own path, e.g. `ipp://printer/jobs/3` for a printer at
+  `ipp://printer/ipp/print`) gives the guest a `job-uri` it cannot reach over the USB link.
+  The guest still reaches the job by `printer-uri` and `job-id`, which clients SHOULD send in
+  job operations (RFC 8011, 4.1.5); `job-uri` is the alternative target.
 - The printer's web pages (`printer-more-info`) keep the printer's network address: the guest
   reaches them only if it is on the printer's network. Its files on another host than the one
   the client reaches it at (a printer naming itself by another name) are not offered.

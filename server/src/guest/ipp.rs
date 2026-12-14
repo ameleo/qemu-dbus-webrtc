@@ -4,6 +4,8 @@
 //! read and written back attribute by attribute, values left as bytes, so that the URIs naming
 //! the printer can be rewritten between the guest's view of it and its real address.
 
+use std::collections::HashMap;
+
 use anyhow::{Context, Result, bail};
 
 pub mod tag {
@@ -201,12 +203,14 @@ pub const SERVICE_UNAVAILABLE: u16 = 0x0502;
 /// The guest's printer path (USB Print Interface Class IPP Protocol 1.0, 6.3).
 pub const GUEST_PATH: &str = "/ipp/print";
 
-/// An `ipp://` or `ipps://` URI: its scheme, authority and path (query included).
+/// An `ipp://` or `ipps://` URI: its scheme, authority, path and query, without fragment.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Uri {
     pub scheme: String,
     pub authority: String,
     pub path: String,
+    /// With its `?`, or empty.
+    pub query: String,
 }
 
 impl Uri {
@@ -218,14 +222,17 @@ impl Uri {
             return None;
         }
         let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-        let (authority, path) = rest.split_at(end);
+        let (authority, rest) = rest.split_at(end);
         if authority.is_empty() {
             return None;
         }
+        let rest = rest.split('#').next().unwrap_or_default();
+        let (path, query) = rest.split_at(rest.find('?').unwrap_or(rest.len()));
         Some(Self {
             scheme,
             authority: authority.to_owned(),
             path: path.to_owned(),
+            query: query.to_owned(),
         })
     }
 
@@ -233,7 +240,7 @@ impl Uri {
     fn under<'a>(&'a self, prefix: &str) -> Option<&'a str> {
         let prefix = prefix.trim_end_matches('/');
         let rest = self.path.strip_prefix(prefix)?;
-        (rest.is_empty() || rest.starts_with(['/', '?'])).then_some(rest)
+        (rest.is_empty() || rest.starts_with('/')).then_some(rest)
     }
 }
 
@@ -246,31 +253,48 @@ pub struct Names<'a> {
 
 impl Names<'_> {
     /// A URI of the guest's request, for the printer: under the guest's printer path, it goes
-    /// under the real URI.
+    /// under the real URI, with the real URI's query unless it has its own.
     fn to_real(&self, value: &[u8]) -> Option<Vec<u8>> {
         let uri = Uri::parse(std::str::from_utf8(value).ok()?)?;
         let rest = uri.under(GUEST_PATH)?;
         let base = self.real.path.trim_end_matches('/');
         let path = match format!("{base}{rest}") {
-            path if path.is_empty() || path.starts_with('?') => format!("/{path}"),
+            path if path.is_empty() => "/".to_owned(),
             path => path,
         };
-        Some(format!("{}://{}{path}", self.real.scheme, self.real.authority).into_bytes())
+        let query = if uri.query.is_empty() {
+            &self.real.query
+        } else {
+            &uri.query
+        };
+        Some(
+            format!(
+                "{}://{}{path}{query}",
+                self.real.scheme, self.real.authority
+            )
+            .into_bytes(),
+        )
     }
 
     /// A URI of the printer's response, for the guest: under the real URI's path, at whatever
     /// address the printer gives (it may name itself by another), it goes under the guest's
-    /// printer path, at the guest's host, in `ipp` (the USB link has no TLS).
+    /// printer path, at the guest's host, in `ipp` (the USB link has no TLS). The real URI's
+    /// query goes ([`Names::to_real`] puts it back); another stays.
     fn to_guest(&self, value: &[u8]) -> Option<Vec<u8>> {
         let uri = Uri::parse(std::str::from_utf8(value).ok()?)?;
         let rest = uri.under(&self.real.path)?;
-        Some(format!("ipp://{}{GUEST_PATH}{rest}", self.host).into_bytes())
+        let query = if uri.query == self.real.query {
+            ""
+        } else {
+            &uri.query
+        };
+        Some(format!("ipp://{}{GUEST_PATH}{rest}{query}", self.host).into_bytes())
     }
 
     /// A URL of the printer's own files, for the guest: an `http` or `https` URL on the real
-    /// URI's host (any port) goes at the guest's host, in `http` (the USB specification, 6.2):
-    /// the guest's value and the file.
-    fn file(&self, value: &[u8]) -> Option<(Vec<u8>, File)> {
+    /// URI's host (any port) goes at the guest's host, in `http` (the USB specification, 6.2),
+    /// at the path `files` gives it: the guest's value, if the file is one the guest may fetch.
+    fn file(&self, value: &[u8], files: &mut Files) -> Option<Vec<u8>> {
         let url = std::str::from_utf8(value).ok()?;
         let (scheme, rest) = url.split_once("://")?;
         if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
@@ -285,13 +309,8 @@ impl Names<'_> {
             path if path.starts_with('/') => path.to_owned(),
             path => format!("/{path}"),
         };
-        Some((
-            format!("http://{}{path}", self.host).into_bytes(),
-            File {
-                path,
-                url: url.to_owned(),
-            },
-        ))
+        let path = files.add(url, &path)?;
+        Some(format!("http://{}{path}", self.host).into_bytes())
     }
 
     /// The guest's request, for the printer.
@@ -302,11 +321,11 @@ impl Names<'_> {
     /// The printer's response, for the guest. The printer's URIs are one at the guest's: of
     /// `printer-uri-supported` and its parallel attributes (RFC 8011, 5.4.2 and 5.4.3, same
     /// cardinality), the first value stays, without TLS. The URLs of the printer's own files
-    /// ([`FILES`]) go at the guest's host, and the files are returned, for the guest to fetch
-    /// over the USB link; those elsewhere go: the guest reaches nothing but the printer.
-    pub fn response_to_guest(&self, message: &mut Message) -> Vec<File> {
+    /// ([`FILES`]) go at the guest's host, the files into `files`, for the guest to fetch over
+    /// the USB link; those elsewhere, or past what `files` takes, go: the guest reaches nothing
+    /// but the printer.
+    pub fn response_to_guest(&self, message: &mut Message, files: &mut Files) {
         rewrite(message, |v| self.to_guest(v));
-        let mut files = Vec::new();
         for group in message.groups.iter_mut().filter(|g| g.tag == tag::PRINTER) {
             for attribute in group
                 .attributes
@@ -318,10 +337,9 @@ impl Names<'_> {
                     if entry.tag != tag::URI {
                         return true;
                     }
-                    match self.file(&entry.value) {
-                        Some((value, file)) => {
+                    match self.file(&entry.value, files) {
+                        Some(value) => {
                             entry.value = value;
-                            files.push(file);
                             true
                         }
                         // "uri | no-value" (PWG 5100.13, 5.6.38): the printer has no strings
@@ -382,7 +400,6 @@ impl Names<'_> {
                 }
             }
         }
-        files
     }
 }
 
@@ -391,11 +408,42 @@ impl Names<'_> {
 /// catalog).
 pub const FILES: [&str; 2] = ["printer-icons", "printer-strings-uri"];
 
-/// A file of the printer: its path at the guest's host, and its real URL.
-#[derive(Clone, Debug, PartialEq)]
-pub struct File {
-    pub path: String,
-    pub url: String,
+/// The printer's files the guest may fetch: each real URL at one path of the guest's host, for
+/// as long as the printer stays, whatever response named it.
+#[derive(Debug, Default)]
+pub struct Files {
+    by_path: HashMap<String, String>,
+    by_url: HashMap<String, String>,
+}
+
+impl Files {
+    /// The files kept, at most: a printer's icons and strings take a few.
+    pub const MAX: usize = 64;
+
+    /// The path of the file at `url`, `path` there if no other file has it: none once
+    /// [`Files::MAX`] files are kept.
+    fn add(&mut self, url: &str, path: &str) -> Option<String> {
+        if let Some(path) = self.by_url.get(url) {
+            return Some(path.clone());
+        }
+        if self.by_url.len() >= Self::MAX {
+            return None;
+        }
+        let mut chosen = path.to_owned();
+        let mut n = 0;
+        while self.by_path.contains_key(&chosen) {
+            n += 1;
+            chosen = format!("/qdw/{n}{path}");
+        }
+        self.by_path.insert(chosen.clone(), url.to_owned());
+        self.by_url.insert(url.to_owned(), chosen.clone());
+        Some(chosen)
+    }
+
+    /// The real URL of the file at `path`, if any.
+    pub fn url(&self, path: &str) -> Option<&str> {
+        self.by_path.get(path).map(String::as_str)
+    }
 }
 
 /// The host of an authority: without user information and port.
@@ -582,7 +630,8 @@ mod tests {
                 attributes: vec![uri("job-uri", &["ipps://192.0.2.7:443/ipp/print/5"])],
             },
         ]);
-        let files = names.response_to_guest(&mut m);
+        let mut files = Files::default();
+        names.response_to_guest(&mut m, &mut files);
         let got: Vec<Vec<String>> = m
             .groups
             .iter()
@@ -605,18 +654,14 @@ mod tests {
             "the first value left carries the name"
         );
         assert_eq!(
-            files,
-            [
-                File {
-                    path: "/icon-128.png".into(),
-                    url: "https://hp9933dc.local:443/icon-128.png".into(),
-                },
-                File {
-                    path: "/ipp/strings/fr.txt?v=2".into(),
-                    url: "http://HP9933DC.local/ipp/strings/fr.txt?v=2#top".into(),
-                },
-            ]
+            files.url("/icon-128.png"),
+            Some("https://hp9933dc.local:443/icon-128.png")
         );
+        assert_eq!(
+            files.url("/ipp/strings/fr.txt?v=2"),
+            Some("http://HP9933DC.local/ipp/strings/fr.txt?v=2#top")
+        );
+        assert_eq!(files.by_url.len(), 2);
         assert_eq!(m.data, b"%PDF");
     }
 
@@ -656,7 +701,7 @@ mod tests {
             "ipps://printer.local/ipp/printer",
             "ipp://printer.local:631/ipp/print",
         ]);
-        names.response_to_guest(&mut m);
+        names.response_to_guest(&mut m, &mut Files::default());
         assert_eq!(
             got(&m),
             [
@@ -677,7 +722,7 @@ mod tests {
             "ipps://printer.local/ipp/printer",
             "ipp://printer.local:631/ipp/other",
         ]);
-        names.response_to_guest(&mut m);
+        names.response_to_guest(&mut m, &mut Files::default());
         assert_eq!(
             got(&m),
             [
@@ -704,7 +749,9 @@ mod tests {
                 uri("printer-more-info", &["https://[2001:db8::7]/"]),
             ],
         }]);
-        assert!(names.response_to_guest(&mut m).is_empty());
+        let mut files = Files::default();
+        names.response_to_guest(&mut m, &mut files);
+        assert!(files.by_url.is_empty());
         let attributes = &m.groups[0].attributes;
         assert_eq!(attributes.len(), 2);
         assert_eq!(attributes[0].name, "printer-strings-uri");
@@ -713,6 +760,102 @@ mod tests {
         assert_eq!(values(&attributes[1]), ["https://[2001:db8::7]/"]);
         assert_eq!(host("user@[2001:db8::7]:443"), "2001:db8::7");
         assert_eq!(host("printer.local:631"), "printer.local");
+    }
+
+    /// Distinct URLs at the same path get distinct paths, the same URL always its own; past
+    /// the most kept, an icon goes and the strings are no-value.
+    #[test]
+    fn each_file_has_its_path() {
+        let real = Uri::parse("ipp://printer.local/ipp/print").unwrap();
+        let names = Names {
+            real: &real,
+            host: "localhost",
+        };
+        let response = || {
+            message(vec![Group {
+                tag: tag::PRINTER,
+                attributes: vec![uri(
+                    "printer-icons",
+                    &[
+                        "http://printer.local/icon.png",
+                        "https://printer.local:8443/icon.png",
+                    ],
+                )],
+            }])
+        };
+        let mut files = Files::default();
+        for _ in 0..2 {
+            let mut m = response();
+            names.response_to_guest(&mut m, &mut files);
+            assert_eq!(
+                values(&m.groups[0].attributes[0]),
+                [
+                    "http://localhost/icon.png",
+                    "http://localhost/qdw/1/icon.png"
+                ]
+            );
+        }
+        assert_eq!(
+            files.url("/qdw/1/icon.png"),
+            Some("https://printer.local:8443/icon.png")
+        );
+
+        for n in files.by_url.len()..Files::MAX {
+            files.add(&format!("http://printer.local/{n}"), "/x");
+        }
+        let mut m = message(vec![Group {
+            tag: tag::PRINTER,
+            attributes: vec![
+                uri(
+                    "printer-icons",
+                    &[
+                        "http://printer.local/icon.png",
+                        "http://printer.local/new.png",
+                    ],
+                ),
+                uri("printer-strings-uri", &["http://printer.local/en.txt"]),
+            ],
+        }]);
+        names.response_to_guest(&mut m, &mut files);
+        let attributes = &m.groups[0].attributes;
+        assert_eq!(values(&attributes[0]), ["http://localhost/icon.png"]);
+        assert_eq!(attributes[1].entries[0].tag, tag::NO_VALUE);
+        assert_eq!(files.by_url.len(), Files::MAX);
+    }
+
+    /// The query of the printer's URI stays its own: the guest's URIs have none.
+    #[test]
+    fn a_printer_with_a_query() {
+        let real = Uri::parse("ipps://printer.local/ipp/print?queue=a#x").unwrap();
+        assert_eq!(
+            (real.path.as_str(), real.query.as_str()),
+            ("/ipp/print", "?queue=a")
+        );
+        let names = Names {
+            real: &real,
+            host: "localhost",
+        };
+        assert_eq!(
+            names.to_real(b"ipp://localhost/ipp/print").unwrap(),
+            b"ipps://printer.local/ipp/print?queue=a"
+        );
+        assert_eq!(
+            names.to_real(b"ipp://localhost/ipp/print/job/3").unwrap(),
+            b"ipps://printer.local/ipp/print/job/3?queue=a"
+        );
+        assert_eq!(
+            names
+                .to_guest(b"ipps://printer.local/ipp/print/job/3?queue=a")
+                .unwrap(),
+            b"ipp://localhost/ipp/print/job/3"
+        );
+        assert_eq!(
+            names
+                .to_guest(b"ipps://printer.local/ipp/print?other")
+                .unwrap(),
+            b"ipp://localhost/ipp/print?other"
+        );
+        assert_eq!(names.to_guest(b"ipps://printer.local/ipp/printer"), None);
     }
 
     #[test]

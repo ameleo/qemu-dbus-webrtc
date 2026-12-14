@@ -3,7 +3,7 @@
 //! One viewer's session: its WebRTC peer connection, and what goes between it and the guest.
 
 use anyhow::Result;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot, watch};
 use tracing::{Instrument, debug, info, warn};
 
 use qdw_protocol::Message;
@@ -474,11 +474,22 @@ fn camera_message(message: CameraIn) -> Vec<u8> {
 }
 
 /// Messages of the "ipp" channel, for the client: in fragments when larger than a data channel
-/// message.
-fn send_ipp(session: &Session, messages: Vec<IppMessage>) {
-    for message in messages {
-        for part in fragment::encode(&message) {
+/// message. What a message holds of its printer's budget is held until its last fragment is
+/// taken, the others before it.
+fn send_ipp(
+    session: &Session,
+    messages: impl IntoIterator<Item = (IppMessage, Option<OwnedSemaphorePermit>)>,
+) {
+    for (message, held) in messages {
+        let mut parts = fragment::encode(&message);
+        let last = parts.pop();
+        for part in parts {
             session.send(Channel::Ipp, part);
+        }
+        match (last, held) {
+            (Some(last), Some(held)) => session.send_held(Channel::Ipp, last, held),
+            (Some(last), None) => session.send(Channel::Ipp, last),
+            (None, _) => {}
         }
     }
 }
@@ -713,7 +724,10 @@ async fn run(
                 // The client's IPP printers, shown in the guest as IPP-over-USB printers in
                 // usb-redir slots; refused to a shadow client.
                 Some(Signal::Message(Channel::Ipp, bytes)) => match ipp_in.push(&bytes) {
-                    Ok(Some(message)) => send_ipp(session, usb.ipp_message(message).await),
+                    Ok(Some(message)) => send_ipp(
+                        session,
+                        usb.ipp_message(message).await.into_iter().map(|m| (m, None)),
+                    ),
                     Ok(None) => {}
                     Err(e) => warn!(error = %e, "IPP message dropped"),
                 },

@@ -114,11 +114,16 @@ impl<M> Default for Reassembler<M> {
 }
 
 impl<M: Fragmented> Reassembler<M> {
-    /// A data channel message: the message it completes, if any.
+    /// A data channel message: the message it completes, if any. A whole message ends the
+    /// fragments before it, if any: their message was not sent whole (fragments go with nothing
+    /// in between, see [`encode`]).
     pub fn push(&mut self, bytes: &[u8]) -> Result<Option<M>, ReassembleError> {
         let (part, last) = match M::decode(bytes)?.into_fragment() {
             Ok(fragment) => fragment,
-            Err(message) => return Ok(Some(message)),
+            Err(message) => {
+                self.pending.clear();
+                return Ok(Some(message));
+            }
         };
         self.pending.extend_from_slice(&part);
         if self.pending.len() > M::MAX {
@@ -190,6 +195,25 @@ mod tests {
             assert_eq!(reassembler.push(part).unwrap(), None);
         }
         assert_eq!(reassembler.push(last).unwrap(), Some(message));
+    }
+
+    /// Fragments cut short by a whole message are dropped: the next message is whole.
+    #[test]
+    fn a_whole_message_drops_the_fragments_before_it() {
+        let parts = encode(&job_data(256 * 1024));
+        let small = job_data(16);
+        let mut reassembler = Reassembler::<PrinterMessage>::default();
+        assert_eq!(reassembler.push(&parts[0]).unwrap(), None);
+        assert_eq!(
+            reassembler.push(&small.encode_to_vec()).unwrap(),
+            Some(small)
+        );
+        let message = job_data(256 * 1024);
+        let mut got = None;
+        for part in encode(&message) {
+            got = reassembler.push(&part).unwrap();
+        }
+        assert_eq!(got, Some(message));
     }
 
     #[test]
