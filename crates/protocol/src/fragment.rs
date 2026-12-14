@@ -200,6 +200,7 @@ mod tests {
                 http_status: 200,
                 body: vec![0x47; 200 * 1024],
                 error: String::new(),
+                content_type: String::new(),
             })),
         };
         let parts = encode(&message);

@@ -8,15 +8,16 @@
 //! 2012): two Print class interfaces whose alternate 0 is protocol 4 (IPP USB), each with one
 //! bulk OUT and one bulk IN endpoint (3.2) and the Device Info class-specific descriptor (4.3);
 //! HTTP/1.1 only, 505 to HTTP/1.0 (6.1); the Host header's value in the Server header and in the
-//! printer's URIs (6.2); the Printer object at /ipp/print (6.3), nothing else, as the Device
-//! Info descriptor says no "Any HTTP" (6.5). GET_DEVICE_ID, GET_PORT_STATUS and SOFT_RESET follow
-//! the USB Device Class Definition for Printing Devices 1.1.
+//! printer's URIs (6.2); the Printer object at /ipp/print (6.3), and the files the printer names
+//! in its attributes (its icons, its strings) at the paths their URLs became (6.2), nothing
+//! else, as the Device Info descriptor says no "Any HTTP" (6.1). GET_DEVICE_ID, GET_PORT_STATUS
+//! and SOFT_RESET follow the USB Device Class Definition for Printing Devices 1.1.
 //!
 //! What the guest writes on an interface is read only as far as the client takes it: a
 //! document goes within [`IPP_WINDOW`] unacknowledged bytes, and the guest's bulk OUT transfers
 //! complete as they are read, so that the guest waits for a slow printer.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -44,6 +45,8 @@ const READ_AHEAD: usize = 64 * 1024;
 /// The largest HTTP head taken.
 const MAX_HEAD: usize = 64 * 1024;
 const BULK_MAX_PACKET: u16 = 512;
+/// The printer's files the guest may fetch, at most: its icons and strings take a few.
+const MAX_FILES: usize = 64;
 
 const STRING_MANUFACTURER: u8 = 1;
 const STRING_PRODUCT: u8 = 2;
@@ -114,6 +117,11 @@ pub enum Event {
     Abort {
         exchange: u32,
     },
+    /// A file of the printer, at its real URL.
+    Fetch {
+        exchange: u32,
+        uri: String,
+    },
 }
 
 /// What the client answers.
@@ -124,6 +132,8 @@ pub enum Command {
         http_status: u32,
         body: Vec<u8>,
         error: String,
+        /// A fetched file's.
+        content_type: String,
     },
     Ack {
         exchange: u32,
@@ -288,6 +298,8 @@ struct Request {
     stage: Stage,
     /// The exchange with the client, if the request goes to the printer.
     exchange: Option<u32>,
+    /// It fetches a file of the printer, not an IPP request.
+    fetch: bool,
     /// The body's IPP operation, as far as read.
     operation: Vec<u8>,
     /// Whether the client was sent the request: then it ends with a response or an abort.
@@ -305,6 +317,7 @@ impl Request {
             host,
             stage: Stage::Discard,
             exchange: None,
+            fetch: false,
             operation: Vec::new(),
             sent: false,
             data_sent: 0,
@@ -316,8 +329,18 @@ impl Request {
     /// Answer the guest `status` in IPP itself, and drop the rest of the body.
     fn answer_ipp(&mut self, status: u16) {
         let body = ipp::status_response(&self.operation, status);
-        self.response = Some(http_response(&self.host, 200, Some(&body)));
+        self.response = Some(http_response(&self.host, 200, Some((IPP_TYPE, &body))));
         self.stage = Stage::Discard;
+    }
+
+    /// The printer did not answer: server-error-service-unavailable, or 503 to a fetch.
+    fn unavailable(&mut self) {
+        if self.fetch {
+            self.response = Some(http_response(&self.host, 503, None));
+            self.stage = Stage::Discard;
+        } else {
+            self.answer_ipp(ipp::SERVICE_UNAVAILABLE);
+        }
     }
 }
 
@@ -328,21 +351,22 @@ enum Phase {
     Waiting(Request),
 }
 
-/// An HTTP response: its status, and an IPP body.
-fn http_response(host: &str, status: u32, ipp: Option<&[u8]>) -> Vec<u8> {
+const IPP_TYPE: &str = "application/ipp";
+
+/// An HTTP response: its status, and a body with its Content-Type.
+fn http_response(host: &str, status: u32, body: Option<(&str, &[u8])>) -> Vec<u8> {
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
         401 => "Unauthorized",
         404 => "Not Found",
+        503 => "Service Unavailable",
         505 => "HTTP Version Not Supported",
         _ => "",
     };
-    let body = ipp.unwrap_or_default();
-    let kind = if ipp.is_some() {
-        "Content-Type: application/ipp\r\n"
-    } else {
-        ""
+    let (kind, body) = match body {
+        Some((kind, body)) => (format!("Content-Type: {kind}\r\n"), body),
+        None => (String::new(), &[][..]),
     };
     let mut out = format!(
         "HTTP/1.1 {status} {reason}\r\nServer: {host}\r\n{kind}Content-Length: {}\r\n\r\n",
@@ -351,6 +375,22 @@ fn http_response(host: &str, status: u32, ipp: Option<&[u8]>) -> Vec<u8> {
     .into_bytes();
     out.extend_from_slice(body);
     out
+}
+
+/// A request target in origin form: an absolute one (RFC 9112, 3.2.2) loses its scheme and
+/// authority.
+fn origin_form(target: &str) -> String {
+    let Some((_, rest)) = target
+        .split_once("://")
+        .filter(|(scheme, _)| !scheme.contains('/'))
+    else {
+        return target.to_owned();
+    };
+    match rest.find(['/', '?']) {
+        Some(at) if rest[at..].starts_with('/') => rest[at..].to_owned(),
+        Some(at) => format!("/{}", &rest[at..]),
+        None => "/".to_owned(),
+    }
 }
 
 /// One IPP USB interface: an HTTP/1.1 connection over its bulk pipes.
@@ -369,6 +409,8 @@ struct Pipe {
 /// What a pipe's parsing does besides its own state.
 struct Cx<'a> {
     real: &'a Uri,
+    /// The printer's files the guest may fetch: path at the guest's host, real URL.
+    files: &'a HashMap<String, String>,
     exchanges: &'a AtomicU32,
     events: &'a mut Vec<Event>,
 }
@@ -509,10 +551,35 @@ impl Pipe {
         if continues {
             self.output.extend(b"HTTP/1.1 100 Continue\r\n\r\n");
         }
+        let path = origin_form(path);
         let for_printer = method == "POST"
             && path
                 .strip_prefix(ipp::GUEST_PATH)
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+        if method == "GET"
+            && let Some(url) = cx.files.get(&path)
+        {
+            let exchange = cx.exchanges.fetch_add(1, Ordering::Relaxed);
+            info!(path, exchange, "printer file");
+            cx.events.push(Event::Fetch {
+                exchange,
+                uri: url.clone(),
+            });
+            return Phase::Body(
+                framing,
+                Request {
+                    host,
+                    stage: Stage::Discard,
+                    exchange: Some(exchange),
+                    fetch: true,
+                    operation: Vec::new(),
+                    sent: true,
+                    data_sent: 0,
+                    data_acked: 0,
+                    response: None,
+                },
+            );
+        }
         if !for_printer {
             debug!(method, path, "HTTP request: not found");
             return Phase::Body(
@@ -527,6 +594,7 @@ impl Pipe {
                 host,
                 stage: Stage::Operation,
                 exchange: Some(exchange),
+                fetch: false,
                 operation: Vec::new(),
                 sent: false,
                 data_sent: 0,
@@ -707,6 +775,8 @@ fn finish(request: &mut Request, cx: &mut Cx) {
 struct Device {
     identity: Identity,
     real: Uri,
+    /// The printer's files its responses named: path at the guest's host, real URL.
+    files: HashMap<String, String>,
     exchanges: Arc<AtomicU32>,
     ids64: bool,
     configuration: u8,
@@ -721,6 +791,7 @@ impl Device {
         Self {
             identity,
             real,
+            files: HashMap::new(),
             exchanges,
             ids64: false,
             configuration: 0,
@@ -765,6 +836,7 @@ impl Device {
         let mut completed = Vec::new();
         let mut cx = Cx {
             real: &self.real,
+            files: &self.files,
             exchanges: &self.exchanges,
             events: &mut self.events,
         };
@@ -912,19 +984,46 @@ impl Device {
                 http_status,
                 body,
                 error,
+                content_type,
                 ..
             } => {
                 if !error.is_empty() {
                     warn!(exchange, error, "the printer did not answer");
-                    request.answer_ipp(ipp::SERVICE_UNAVAILABLE);
+                    request.unavailable();
+                } else if request.fetch {
+                    info!(
+                        exchange,
+                        http_status,
+                        bytes = body.len(),
+                        "printer file fetched"
+                    );
+                    // A header value: no control characters (RFC 9110, 5.5).
+                    let kind = match content_type.as_str() {
+                        "" => "application/octet-stream",
+                        kind if kind.chars().any(char::is_control) => "application/octet-stream",
+                        kind => kind,
+                    };
+                    request.response = Some(http_response(
+                        &request.host,
+                        http_status,
+                        Some((kind, &body)),
+                    ));
+                    request.stage = Stage::Discard;
                 } else if http_status == 200 {
                     let body = match ipp::parse(&body) {
                         Ok(mut message) => {
-                            Names {
+                            let files = Names {
                                 real: &self.real,
                                 host: &request.host,
                             }
                             .response_to_guest(&mut message);
+                            for file in files {
+                                if self.files.len() < MAX_FILES
+                                    || self.files.contains_key(&file.path)
+                                {
+                                    self.files.insert(file.path, file.url);
+                                }
+                            }
                             info!(
                                 exchange,
                                 status = format!("{:#06x}", message.code),
@@ -937,7 +1036,8 @@ impl Device {
                             body
                         }
                     };
-                    request.response = Some(http_response(&request.host, 200, Some(&body)));
+                    request.response =
+                        Some(http_response(&request.host, 200, Some((IPP_TYPE, &body))));
                     request.stage = Stage::Discard;
                 } else {
                     info!(exchange, http_status, "HTTP error of the printer");
@@ -947,7 +1047,7 @@ impl Device {
             }
             Command::Abort { .. } => {
                 info!(exchange, "IPP request aborted by the client");
-                request.answer_ipp(ipp::SERVICE_UNAVAILABLE);
+                request.unavailable();
             }
         }
         self.pump(n)
@@ -1183,6 +1283,7 @@ mod tests {
     struct Test {
         pipe: Pipe,
         real: Uri,
+        files: HashMap<String, String>,
         exchanges: AtomicU32,
         events: Vec<Event>,
         completed: Vec<(u64, usize)>,
@@ -1193,6 +1294,7 @@ mod tests {
             Self {
                 pipe: Pipe::new(),
                 real: Uri::parse("ipps://printer.local:443/ipp/print").unwrap(),
+                files: HashMap::new(),
                 exchanges: AtomicU32::new(1),
                 events: Vec::new(),
                 completed: Vec::new(),
@@ -1208,6 +1310,7 @@ mod tests {
         fn pump(&mut self) {
             let mut cx = Cx {
                 real: &self.real,
+                files: &self.files,
                 exchanges: &self.exchanges,
                 events: &mut self.events,
             };
@@ -1221,7 +1324,11 @@ mod tests {
 
         fn answer(&mut self, exchange: u32, body: Vec<u8>) {
             let request = self.pipe.request_mut(exchange).unwrap();
-            request.response = Some(http_response(&request.host.clone(), 200, Some(&body)));
+            request.response = Some(http_response(
+                &request.host.clone(),
+                200,
+                Some((IPP_TYPE, &body)),
+            ));
             request.stage = Stage::Discard;
             self.pump();
         }
@@ -1347,6 +1454,103 @@ mod tests {
         t.write(0, &wire);
         let _ = t.pipe.reset(&mut t.events);
         assert_eq!(t.events.last(), Some(&Event::Abort { exchange: 1 }));
+    }
+
+    /// A file the printer names in a response: the guest gets its URL at its host, fetches
+    /// it there (in absolute form too), and the client is asked for the real URL. Other paths
+    /// stay unknown.
+    #[test]
+    fn the_printer_s_files_are_fetched() {
+        let identity = Identity::new("MFG:Brother;MDL:DCP;", "").unwrap();
+        let real = Uri::parse("ipps://10.0.0.5:443/ipp/print").unwrap();
+        let mut device = Device::new(identity, real, Arc::new(AtomicU32::new(1)));
+        device.configuration = 1;
+        let send = |device: &mut Device, wire: &[u8]| {
+            device.pipes[0].pending.push_back((0, wire.to_vec()));
+            device.pipes[0].pending_bytes += wire.len();
+            device.pump(0).unwrap();
+        };
+        let ipp = request(0x000B, b"");
+        let mut wire = format!(
+            "POST /ipp/print HTTP/1.1\r\nHost: localhost:60000\r\nContent-Length: {}\r\n\r\n",
+            ipp.len()
+        )
+        .into_bytes();
+        wire.extend(&ipp);
+        send(&mut device, &wire);
+        let response = ipp::encode(&Message {
+            version: (2, 0),
+            code: 0,
+            request_id: 7,
+            groups: vec![Group {
+                tag: tag::PRINTER,
+                attributes: vec![Attribute::new(
+                    tag::URI,
+                    "printer-strings-uri",
+                    b"https://10.0.0.5/ipp/strings/fr.txt",
+                )],
+            }],
+            data: Vec::new(),
+        });
+        device
+            .command(Command::Response {
+                exchange: 1,
+                http_status: 200,
+                body: response,
+                error: String::new(),
+                content_type: String::new(),
+            })
+            .unwrap();
+        let out: Vec<u8> = device.pipes[0].output.drain(..).collect();
+        let answer =
+            ipp::parse(&out[out.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4..]).unwrap();
+        assert_eq!(
+            answer.groups[0].attributes[0].entries[0].value,
+            b"http://localhost:60000/ipp/strings/fr.txt"
+        );
+
+        send(
+            &mut device,
+            b"GET http://localhost:60000/ipp/strings/fr.txt HTTP/1.1\r\nHost: localhost:60000\r\n\r\n",
+        );
+        assert_eq!(
+            device.events.last(),
+            Some(&Event::Fetch {
+                exchange: 2,
+                uri: "https://10.0.0.5/ipp/strings/fr.txt".into(),
+            })
+        );
+        device
+            .command(Command::Response {
+                exchange: 2,
+                http_status: 200,
+                body: b"\"a\" = \"b\";".to_vec(),
+                error: String::new(),
+                content_type: "text/strings\r\nX: y".into(),
+            })
+            .unwrap();
+        let out: Vec<u8> = device.pipes[0].output.drain(..).collect();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "HTTP/1.1 200 OK\r\nServer: localhost:60000\r\nContent-Type: application/octet-stream\r\nContent-Length: 10\r\n\r\n\"a\" = \"b\";"
+        );
+
+        send(
+            &mut device,
+            b"GET /ipp/strings/en.txt HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        let out: Vec<u8> = device.pipes[0].output.drain(..).collect();
+        assert!(out.starts_with(b"HTTP/1.1 404 Not Found\r\n"));
+        assert_eq!(device.events.len(), 2);
+    }
+
+    #[test]
+    fn origin_forms() {
+        assert_eq!(origin_form("/ipp/print"), "/ipp/print");
+        assert_eq!(origin_form("http://localhost:60000/a?b"), "/a?b");
+        assert_eq!(origin_form("http://localhost?b"), "/?b");
+        assert_eq!(origin_form("http://localhost"), "/");
+        assert_eq!(origin_form("/x?y=http://z"), "/x?y=http://z");
     }
 
     #[test]

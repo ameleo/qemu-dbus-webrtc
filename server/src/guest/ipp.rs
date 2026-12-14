@@ -15,6 +15,8 @@ pub mod tag {
     #[cfg(test)]
     pub const KEYWORD: u8 = 0x44;
     pub const URI: u8 = 0x45;
+    /// Out-of-band "no-value" (RFC 8010, 3.5.2).
+    pub const NO_VALUE: u8 = 0x13;
 }
 
 /// One value of an attribute as on the wire: its tag, its name (empty for an additional value
@@ -265,6 +267,33 @@ impl Names<'_> {
         Some(format!("ipp://{}{GUEST_PATH}{rest}", self.host).into_bytes())
     }
 
+    /// A URL of the printer's own files, for the guest: an `http` or `https` URL on the real
+    /// URI's host (any port) goes at the guest's host, in `http` (the USB specification, 6.2):
+    /// the guest's value and the file.
+    fn file(&self, value: &[u8]) -> Option<(Vec<u8>, File)> {
+        let url = std::str::from_utf8(value).ok()?;
+        let (scheme, rest) = url.split_once("://")?;
+        if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+            return None;
+        }
+        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let (authority, path) = rest.split_at(end);
+        if !host(authority).eq_ignore_ascii_case(host(&self.real.authority)) {
+            return None;
+        }
+        let path = match path.split('#').next().unwrap_or_default() {
+            path if path.starts_with('/') => path.to_owned(),
+            path => format!("/{path}"),
+        };
+        Some((
+            format!("http://{}{path}", self.host).into_bytes(),
+            File {
+                path,
+                url: url.to_owned(),
+            },
+        ))
+    }
+
     /// The guest's request, for the printer.
     pub fn request_to_real(&self, message: &mut Message) {
         rewrite(message, |v| self.to_real(v));
@@ -272,12 +301,45 @@ impl Names<'_> {
 
     /// The printer's response, for the guest. The printer's URIs are one at the guest's: of
     /// `printer-uri-supported` and its parallel attributes (RFC 8011, 5.4.2 and 5.4.3, same
-    /// cardinality), the first value stays, without TLS. `printer-strings-uri` goes: the
-    /// guest would fetch that file over the USB link, which carries only IPP requests.
-    pub fn response_to_guest(&self, message: &mut Message) {
+    /// cardinality), the first value stays, without TLS. The URLs of the printer's own files
+    /// ([`FILES`]) go at the guest's host, and the files are returned, for the guest to fetch
+    /// over the USB link; those elsewhere go: the guest reaches nothing but the printer.
+    pub fn response_to_guest(&self, message: &mut Message) -> Vec<File> {
         rewrite(message, |v| self.to_guest(v));
+        let mut files = Vec::new();
         for group in message.groups.iter_mut().filter(|g| g.tag == tag::PRINTER) {
-            group.attributes.retain(|a| a.name != "printer-strings-uri");
+            for attribute in group
+                .attributes
+                .iter_mut()
+                .filter(|a| FILES.contains(&a.name.as_str()))
+            {
+                let strings = attribute.name == "printer-strings-uri";
+                attribute.entries.retain_mut(|entry| {
+                    if entry.tag != tag::URI {
+                        return true;
+                    }
+                    match self.file(&entry.value) {
+                        Some((value, file)) => {
+                            entry.value = value;
+                            files.push(file);
+                            true
+                        }
+                        // "uri | no-value" (PWG 5100.13, 5.6.38): the printer has no strings
+                        // for the guest.
+                        None if strings => {
+                            entry.tag = tag::NO_VALUE;
+                            entry.value.clear();
+                            true
+                        }
+                        None => false,
+                    }
+                });
+                // The first value carries the name.
+                if let Some(first) = attribute.entries.first_mut() {
+                    first.name = attribute.name.as_bytes().to_vec();
+                }
+            }
+            group.attributes.retain(|a| !a.entries.is_empty());
             if !group
                 .attributes
                 .iter()
@@ -300,6 +362,28 @@ impl Names<'_> {
                 }
             }
         }
+        files
+    }
+}
+
+/// The attributes whose URLs name files of the printer, that the guest fetches (PWG 5100.13:
+/// `printer-icons`, 5.6.31, images on the printer; `printer-strings-uri`, 5.6.38, its message
+/// catalog).
+pub const FILES: [&str; 2] = ["printer-icons", "printer-strings-uri"];
+
+/// A file of the printer: its path at the guest's host, and its real URL.
+#[derive(Clone, Debug, PartialEq)]
+pub struct File {
+    pub path: String,
+    pub url: String,
+}
+
+/// The host of an authority: without user information and port.
+fn host(authority: &str) -> &str {
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    match host.strip_prefix('[') {
+        Some(rest) => rest.split_once(']').map_or(host, |(ip, _)| ip),
+        None => host.split(':').next().unwrap_or_default(),
     }
 }
 
@@ -449,10 +533,16 @@ mod tests {
                     ),
                     keywords("uri-security-supported", &["none", "tls"]),
                     keywords("uri-authentication-supported", &["none", "none"]),
-                    uri("printer-icons", &["https://192.0.2.7/icon.png"]),
+                    uri(
+                        "printer-icons",
+                        &[
+                            "https://192.0.2.7/icon.png",
+                            "https://hp9933dc.local:443/icon-128.png",
+                        ],
+                    ),
                     uri(
                         "printer-strings-uri",
-                        &["https://192.0.2.7/ipp/strings/dict/fr.txt"],
+                        &["http://HP9933DC.local/ipp/strings/fr.txt?v=2#top"],
                     ),
                 ],
             },
@@ -461,7 +551,7 @@ mod tests {
                 attributes: vec![uri("job-uri", &["ipps://192.0.2.7:443/ipp/print/5"])],
             },
         ]);
-        names.response_to_guest(&mut m);
+        let files = names.response_to_guest(&mut m);
         let got: Vec<Vec<String>> = m
             .groups
             .iter()
@@ -474,11 +564,56 @@ mod tests {
                 vec!["ipp://localhost/ipp/print"],
                 vec!["none"],
                 vec!["none"],
-                vec!["https://192.0.2.7/icon.png"],
+                vec!["http://localhost/icon-128.png"],
+                vec!["http://localhost/ipp/strings/fr.txt?v=2"],
                 vec!["ipp://localhost/ipp/print/5"],
             ]
         );
+        assert_eq!(
+            m.groups[0].attributes[3].entries[0].name, b"printer-icons",
+            "the first value left carries the name"
+        );
+        assert_eq!(
+            files,
+            [
+                File {
+                    path: "/icon-128.png".into(),
+                    url: "https://hp9933dc.local:443/icon-128.png".into(),
+                },
+                File {
+                    path: "/ipp/strings/fr.txt?v=2".into(),
+                    url: "http://HP9933DC.local/ipp/strings/fr.txt?v=2#top".into(),
+                },
+            ]
+        );
         assert_eq!(m.data, b"%PDF");
+    }
+
+    /// Files elsewhere than on the printer: no icon, and no strings.
+    #[test]
+    fn files_elsewhere_go() {
+        let real = Uri::parse("ipps://[2001:db8::7]:443/ipp/print").unwrap();
+        let names = Names {
+            real: &real,
+            host: "localhost",
+        };
+        let mut m = message(vec![Group {
+            tag: tag::PRINTER,
+            attributes: vec![
+                uri("printer-icons", &["https://cdn.example/icon.png"]),
+                uri("printer-strings-uri", &["https://cdn.example/fr.txt"]),
+                uri("printer-more-info", &["https://[2001:db8::7]/"]),
+            ],
+        }]);
+        assert!(names.response_to_guest(&mut m).is_empty());
+        let attributes = &m.groups[0].attributes;
+        assert_eq!(attributes.len(), 2);
+        assert_eq!(attributes[0].name, "printer-strings-uri");
+        assert_eq!(attributes[0].entries[0].tag, tag::NO_VALUE);
+        assert!(attributes[0].entries[0].value.is_empty());
+        assert_eq!(values(&attributes[1]), ["https://[2001:db8::7]/"]);
+        assert_eq!(host("user@[2001:db8::7]:443"), "2001:db8::7");
+        assert_eq!(host("printer.local:631"), "printer.local");
     }
 
     #[test]

@@ -24,9 +24,9 @@ use std::time::Duration;
 
 use anyhow::Result;
 use qdw_protocol::v1::{
-    IppAbort, IppMessage, IppPrinterAdded, IppPrinterAnnounce, IppRequest, IppRequestData,
-    IppRequestEnd, UsbAttach, UsbAttached, UsbClientMessage, UsbData, UsbDetached, UsbRefused,
-    UsbServerMessage, ipp_message, usb_client_message, usb_server_message,
+    IppAbort, IppFetch, IppMessage, IppPrinterAdded, IppPrinterAnnounce, IppRequest,
+    IppRequestData, IppRequestEnd, UsbAttach, UsbAttached, UsbClientMessage, UsbData, UsbDetached,
+    UsbRefused, UsbServerMessage, ipp_message, usb_client_message, usb_server_message,
 };
 use qdw_protocol::{MAX_CHUNK, Message as _};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -778,6 +778,7 @@ impl ViewerUsb {
                         http_status: r.http_status,
                         body: r.body,
                         error: r.error,
+                        content_type: r.content_type,
                     };
                     (printer, command)
                 })
@@ -970,6 +971,14 @@ impl ViewerUsb {
             Event::Abort { exchange } => {
                 self.routes.remove(&exchange);
                 ipp_message::Message::Abort(IppAbort { exchange })
+            }
+            Event::Fetch { exchange, uri } => {
+                self.routes.insert(exchange, printer);
+                ipp_message::Message::Fetch(IppFetch {
+                    exchange,
+                    printer_id: printer,
+                    uri,
+                })
             }
         })]
     }

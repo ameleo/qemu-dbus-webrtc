@@ -49,8 +49,9 @@ What the server plays, after the USB Print Interface Class IPP Protocol Specific
   over USB), each at alternate 0 with one bulk OUT and one bulk IN endpoint (3.2: at least two
   interfaces, all functionally equal).
 - The Device Info class-specific descriptor (4.3, type 0x21), with the Print capability only:
-  not "Any HTTP/1.1 over USB", so the server only serves `/ipp/print` (6.3) and answers 404
-  to any other path, and there is no `/icon.png` (6.5).
+  not "Any HTTP/1.1 over USB" (6.1), so the server serves `/ipp/print` (6.3) and the files
+  the printer names (below), and answers 404 to any other path; there is no `/icon.png`
+  (6.5).
 - The USB printer class requests (Universal Serial Bus Device Class Definition for Printing
   Devices 1.1): GET_DEVICE_ID answers the printer's IEEE 1284 device id, without its serial
   number keys; GET_PORT_STATUS answers "selected, no error, paper not empty"; SOFT_RESET.
@@ -61,8 +62,16 @@ What the server plays, after the USB Print Interface Class IPP Protocol Specific
 The guest names the printer `ipp://localhost/ipp/print` (6.4), or with whatever host and port
 its `Host` header carries (6.2). The server writes the URIs under the printer's URI in that
 form in each response (`printer-uri-supported`, `job-uri`, `job-printer-uri`…), and the real
-ones in each request (`printer-uri`, `job-uri`). Other URIs (`printer-more-info`,
-`printer-icons`, `printer-supply-info-uri`) pass unchanged.
+ones in each request (`printer-uri`, `job-uri`).
+
+The printer's own files are fetched through the USB link: the `http`/`https` URLs of
+`printer-icons` (PWG 5100.13, 5.6.31) and `printer-strings-uri` (5.6.38) on the real URI's
+host become `http://<Host>/<path>` (6.2: self-referencing URLs use the Host value), and a GET
+on such a path becomes an `IppFetch` exchange. Those on another host go (`printer-icons`
+values) or become no-value (`printer-strings-uri`): the guest reaches nothing but the
+printer. Windows fetches the strings file before showing the printer's preferences, and its
+Print Support App waited on it while it was answered 404. Other URIs (`printer-more-info`,
+`printer-supply-info-uri`) pass unchanged.
 
 ## The `ipp` data channel
 
@@ -109,6 +118,8 @@ client                                    server
 - The response may come before the document's end: an IPP printer may answer before it has
   read the whole request (RFC 8010, section 4). The client then stops sending the document to
   the printer and drops the pieces still coming.
+- A fetch: `IppFetch{exchange, printer_id, uri}`, a GET of the printer's URL; the client
+  answers `IppResponse` with the status, the body and its `content_type`, whatever the status.
 - `IppAbort` ends an exchange without a response: from the server when the guest went away,
   from the client when the printer stopped answering. The server gives the guest an IPP
   `server-error-service-unavailable` response if it was waiting for one.
@@ -130,6 +141,8 @@ client                                    server
   `application/ipp` (RFC 8010, section 4), body = `operation` then the document pieces, sent
   chunked when there is a document (printers must accept chunked requests, same section).
   TLS for `ipps://` URIs. The response's status and body go back in `IppResponse`, untouched.
+  For each `IppFetch`: an HTTP/1.1 GET of `uri`, with the same TLS trust of the printer; the
+  status, body and Content-Type go back in `IppResponse`.
 - The client parses no IPP: the server does the rewriting.
 
 ## Server duties
@@ -170,6 +183,9 @@ Store there; the IPP class driver alone prints).
   through as a USB device instead (usb-redir).
 - Printers that ask for credentials: their 401 reaches the guest as is; whether the guest can
   answer it over USB is not checked.
-- The printer's web pages and icons (`printer-more-info`, `printer-icons`) keep the printer's
-  network address: the guest reaches them only if it is on the printer's network.
+- The printer's web pages (`printer-more-info`) keep the printer's network address: the guest
+  reaches them only if it is on the printer's network. Its files on another host than the one
+  the client reaches it at (a printer naming itself by another name) are not offered.
+- A guest can send IPP requests, any operation, to each printer the client announces: the
+  client announces only those the user chose.
 - Scanning and faxing (eSCL, `/ipp/faxout`) are not relayed.

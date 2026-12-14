@@ -675,6 +675,13 @@ message PrinterPropertiesDone {
 // sends (the USB specification, 6.2 to 6.4); the client gave its real URI. The client sends
 // the bytes it gets as they are, and returns the printer's as they are.
 //
+// Fetches: the printer names files of its own in its attributes (`printer-strings-uri`, the
+// strings of its attributes' values; `printer-icons`), at `http` or `https` URLs on its host.
+// The server gives them to the guest at its own host (the USB specification, 6.2), and when
+// the guest asks for one of them (HTTP GET), it sends IppFetch with the printer's URL; the
+// client answers with IppResponse, the file as the body. The guest reaches nothing else of the
+// printer's web server: the device does not offer "Any HTTP/1.1 over USB" (4.3, 6.1).
+//
 // A message larger than a data channel takes (a response with a printer's attributes: some
 // 200 KB) goes as IppFragment messages: its encoded bytes in pieces of MAX_CHUNK at most, sent
 // one after the other with nothing in between, the last one marked. No message is larger than
@@ -693,6 +700,7 @@ message IppMessage {
     IppRequest request = 6;
     IppRequestData request_data = 7;
     IppRequestEnd request_end = 8;
+    IppFetch fetch = 11;
     // Both ways.
     IppAbort abort = 9;
     IppFragment fragment = 10;
@@ -763,15 +771,28 @@ message IppAck {
   uint32 bytes = 2;
 }
 
+// A file of printer `printer_id`: GET `uri` (an `http` or `https` URL the printer gave, on
+// its host), as the client reaches the printer for IPP (the same trust of its certificate),
+// and answer IppResponse: the HTTP status, the body and its Content-Type. The server chooses
+// the exchange id; IppAbort ends it as an IPP exchange.
+message IppFetch {
+  uint32 exchange = 1;
+  uint32 printer_id = 2;
+  string uri = 3;
+}
+
 // The printer's response: the HTTP status, and the body when it is 200 (an encoded IPP
 // response). Any other status (401 when the printer asks for credentials, 503...) is given to
 // the guest as it is. `error`: the printer could not be reached; the server answers the guest
-// server-error-service-unavailable.
+// server-error-service-unavailable (503 Service Unavailable to a fetch).
+//
+// To an IppFetch: the body with any status, and its Content-Type.
 message IppResponse {
   uint32 exchange = 1;
   uint32 http_status = 2;
   bytes body = 3;
   string error = 4;
+  string content_type = 5;
 }
 
 // The exchange ends without a response, or its response is no longer wanted.
