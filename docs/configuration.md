@@ -45,8 +45,9 @@ same way, and a refused attempt gets the same answer as a wrong password.
 A signed-in session lasts 12 hours (`[auth] session_hours`, from 1 to 720). Then the server
 ends it, and the page forgets the password and asks for it again.
 
-Accounts protect access to the server. The guest still requires its own logon. For many users or
-hosts, use a [connection broker](#connection-broker).
+Accounts protect access to the server. The guest still requires its own logon. Accounts on the
+host (direct access) are meant for trials and testing; the recommended deployment uses a
+[connection broker](#connection-broker).
 
 ## Network
 
