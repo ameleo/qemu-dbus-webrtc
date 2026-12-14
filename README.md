@@ -1,11 +1,26 @@
 # qemu-dbus-webrtc
 
-A WebRTC remote console for QEMU virtual machines. It runs on the host, attaches to running VMs
-through QEMU's `-display dbus` interface, and streams the display, keyboard, mouse and audio to a
-web browser or a native client.
+A remote desktop for QEMU virtual machines, over WebRTC: for virtual desktops (Cloud PCs) as
+much as for administration consoles. It runs on the host, attaches to each VM through QEMU's
+`-display dbus` interface, and streams the display, keyboard, mouse and audio to a web browser
+or a native client.
 
-No guest software is required. An optional guest agent adds clipboard, file transfer and printer
-redirection.
+- **Agentless by design.** The desktop works with nothing installed in the guest: the display,
+  input, audio, USB devices, cameras and printers all go through QEMU's virtual hardware. A
+  guest agent is optional, for what needs the guest OS's cooperation: clipboard, file copy,
+  session lock, shadowing.
+- **Network-independent access.** The guest needs no network path to its user, nor any network
+  at all: the server reaches the VM's display through QEMU, on the host. A VM in an isolated or
+  micro-segmented network, or without one, is still used remotely.
+- **Native peripheral redirection.** Security keys (FIDO2) and smart cards, webcams and the
+  client's network printers reach the guest as standard USB devices (USB redirection, a UVC
+  webcam, an IPP-over-USB printer), handled by the guest's own drivers.
+- **The whole life of the VM.** The console shows the VM from power-on: the UEFI firmware, the
+  boot menu, an OS installation, updates at boot, recovery mode.
+- **Security by design.** Separate trust domains: the server does not manage the VMs (an
+  adapter under its own account lists and starts them), and can sit behind a broker with no
+  inbound port on the host. It runs as an unprivileged, sandboxed, SELinux-confined service. The
+  agent is optional: a guest without it runs none of the project's code.
 
 > **Status: early development, not yet recommended for production.** It runs day to day on the
 > author's hosts. Do not expose it directly to the internet yet: see [Security](#security).
@@ -17,19 +32,25 @@ redirection.
 
 ## Why
 
+This is a personal project, developed in my spare time.
+
 I wanted a console that shows the whole life of a virtual machine, from power-on: the firmware,
 the boot menu, the "Working on updates" screens. Remote desktops only connect once the guest OS
 runs, so they cannot tell whether a VM is stuck or installing an update.
+
+Remote desktop protocols also need the guest on the network, reachable from its users or from a
+gateway, and running their server. Taking the display from QEMU on the host removes both: the
+VMs' network can stay closed to users, which matters for segmented, sovereign or otherwise
+locked-down infrastructures, and the guest needs no software of ours to be usable.
 
 Recent changes in VMware's licensing pushed many users towards Proxmox VE, libvirt or plain
 QEMU. They find everything there but a console suited to long-distance use. VNC sends the screen
 as compressed rectangles of pixels, with no video codec, which takes a lot of bandwidth for video
 and moving windows. SPICE needs a client to install, and Red Hat Enterprise Linux has dropped it.
 
-I develop this project in my spare time, with the help of AI coding assistants; commits say so
-with an `Assisted-by` trailer. I decide what goes in, test every change on real hardware, and
-answer for it, but I do not master every line: reviews from experienced developers are
-especially welcome. To give feedback or contribute, see [CONTRIBUTING.md](CONTRIBUTING.md).
+I write it with the help of AI coding assistants; commits say so with an `Assisted-by` trailer.
+I decide what goes in, test every change on real hardware, and answer for it. Feedback, reviews
+and contributions are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Features
 
@@ -71,6 +92,10 @@ especially welcome. To give feedback or contribute, see [CONTRIBUTING.md](CONTRI
   controls (brightness, focus, zoom), without the guest agent. Each camera takes one of the VM's
   USB slots. The guest gets the client's H.264, or NV12 when the host's GPU decodes H.264. A
   camera streams only while a guest application uses it.
+- **Printer redirection** (native client): printers the client reaches over IPP appear in the
+  guest as IPP-over-USB printers, installed by the guest's own driverless support (Microsoft IPP
+  Class Driver on Windows, ipp-usb and CUPS on Linux). Each printer takes one of the VM's USB
+  slots ([docs/design/ipp-printers.md](docs/design/ipp-printers.md)).
 - **Metrics** for Prometheus, in the OpenMetrics text format: sessions, media paths, encoding,
   network (`[metrics] listen`, off by default).
 
@@ -310,6 +335,7 @@ server process still does not get the host.
 | [docs/security-standards.md](docs/security-standards.md) | How the project stands against ANSSI and NIST recommendations, gaps included |
 | [docs/guests.md](docs/guests.md) | Guests that suspend themselves, a GPU in the guest, hosts without GL |
 | [docs/design/vm-adapters.md](docs/design/vm-adapters.md) | How a VM manager plugs in: the adapter contract |
+| [docs/design/ipp-printers.md](docs/design/ipp-printers.md) | Agentless printers: the client's IPP printers as IPP-over-USB devices |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | How the server works, with sequence diagrams |
 | [packaging/qemu](packaging/qemu) | The optional QEMU patches |
 | [packaging/libvirt](packaging/libvirt) | The libvirt patch for running the service under its own account |
