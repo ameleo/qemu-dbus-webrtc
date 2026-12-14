@@ -171,10 +171,14 @@ message SessionDescription {
   // In the server's offer: the power actions the user may ask (Power). None for a shadow
   // client, a user without the right to, or a VM whose manager the server cannot ask.
   repeated PowerAction power_actions = 6;
-  // In the server's offer: how many USB devices the client may attach at once (the VM's
-  // usb-redir slots, data channel "usb"). 0 for a shadow client or a VM without slots: the
-  // client then offers none, and leaves its devices to its own machine. The VM's definition
-  // decides whether its users attach USB devices, and which (its slots and their filter).
+  // In the server's offer: the VM's usb-redir slots the client may fill at once. Its USB
+  // devices (data channel "usb"), cameras (data channel "camera") and IPP printers (data
+  // channel "ipp") share them: each takes one slot, so the client counts all three. A camera
+  // of an earlier connection, kept a short while for its client to come back, may still hold
+  // one: an announcement may then be refused for want of a free slot, with its error. 0 for a
+  // shadow client or a VM without slots: the client then offers none, and leaves its devices
+  // to its own machine. The VM's definition decides whether its users attach USB devices, and
+  // which (its slots and their filter).
   uint32 usb_slots = 7;
 }
 
