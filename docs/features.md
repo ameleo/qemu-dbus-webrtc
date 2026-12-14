@@ -36,7 +36,7 @@ overview.
 - **HTTPS only.** Browsers also require HTTPS for clipboard, microphone and camera access.
 - **USB redirection** (native client): a client's USB device in the guest, with the guest's own
   drivers, first of all security keys (FIDO2, smart card, OTP). The VM's definition decides how
-  many devices it takes, and which ([docs/guests.md](guests.md#usb-devices)).
+  many devices it takes, and which ([guests.md](guests.md#usb-devices)).
 - **Camera redirection:** client cameras in the guest as USB webcams (UVC 1.5), with their
   controls (brightness, focus, zoom), without the guest agent. Each camera takes one of the VM's
   USB slots. The guest gets the client's H.264, or NV12 when the host's GPU decodes H.264. A
@@ -44,7 +44,7 @@ overview.
 - **Printer redirection** (native client): printers the client reaches over IPP appear in the
   guest as IPP-over-USB printers, installed by the guest's own driverless support (Microsoft IPP
   Class Driver on Windows, ipp-usb and CUPS on Linux). Each printer takes one of the VM's USB
-  slots ([docs/design/ipp-printers.md](design/ipp-printers.md)).
+  slots ([design/ipp-printers.md](design/ipp-printers.md)).
 - **Metrics** for Prometheus, in the OpenMetrics text format: sessions, media paths, encoding,
   network (`[metrics] listen`, off by default).
 

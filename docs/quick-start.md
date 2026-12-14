@@ -2,7 +2,7 @@
 
 This quick start uses direct access: the host serves its own page and accounts. It is meant
 for trials and testing; the recommended deployment puts the hosts behind a connection broker
-([docs/configuration.md](configuration.md#connection-broker)).
+([configuration.md](configuration.md#connection-broker)).
 
 ## Requirements
 
@@ -12,7 +12,7 @@ for trials and testing; the recommended deployment puts the hosts behind a conne
 | Build | The same libraries' development files, and libclang for the generated bindings |
 
 **QEMU:** a stock QEMU works; no patch is required. The patches in
-[packaging/qemu](../packaging/qemu) fix specific issues:
+[../packaging/qemu](../packaging/qemu) fix specific issues:
 
 | Patch | Needed for | Without it | Upstream |
 |---|---|---|---|
@@ -24,7 +24,7 @@ for trials and testing; the recommended deployment puts the hosts behind a conne
 | 0006 | A guest that drives fewer outputs than it has (Windows' installer) | The pointer stops short of the screen's right edge | No |
 
 **libvirt:** to run the service under its own account rather than root, libvirt needs the patch
-in [packaging/libvirt](../packaging/libvirt) and `dbus_allowed_users = [ "qemu-dbus-webrtc" ]` in
+in [../packaging/libvirt](../packaging/libvirt) and `dbus_allowed_users = [ "qemu-dbus-webrtc" ]` in
 `/etc/libvirt/qemu.conf`.
 
 ## Prepare a VM
@@ -57,8 +57,8 @@ The VM needs a D-Bus display. With libvirt, in the domain's `<devices>`:
 </channel>
 ```
 
-A host without GL needs `gl` off: see [docs/guests.md](guests.md#a-host-without-gl). For
-USB redirection, add `usb-redir` slots: see [docs/guests.md](guests.md#usb-devices).
+A host without GL needs `gl` off: see [guests.md](guests.md#a-host-without-gl). For
+USB redirection, add `usb-redir` slots: see [guests.md](guests.md#usb-devices).
 
 ## Build and run
 
@@ -84,6 +84,11 @@ USB redirection, add `usb-redir` slots: see [docs/guests.md](guests.md#usb-devic
    $argon2id$v=19$m=65536,t=3,p=4$FSOapFmxi8EikVc18No5Kg$ZGe9yEuQ77mKg9YW3pisGRd/FCe39f7jiXFbEi5Hmvg
    ```
 
+> **Test environment only.** The next steps listen on every address and run as root: use a
+> trusted network, and do not expose the port. The packaged service runs under accounts of its
+> own, confined by SELinux ([deployment.md](deployment.md)), and the recommended deployment
+> puts the hosts behind a connection broker.
+
 4. Write a configuration file, `config.toml`. Replace the `password` value with the output of
    step 3:
 
@@ -101,7 +106,7 @@ USB redirection, add `usb-redir` slots: see [docs/guests.md](guests.md#usb-devic
 
 5. Start the server, then libvirt's adapter, which tells it of the domains, both as root (the
    packaged service runs each under an account of its own, see
-   [docs/deployment.md](deployment.md)):
+   [deployment.md](deployment.md)):
 
    ```
    mkdir -p /run/qemu-dbus-webrtc

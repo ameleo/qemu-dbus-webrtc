@@ -78,8 +78,8 @@ flowchart LR
     devices --- client
     client <-- "signaling" --> broker
     broker <-- "mutual TLS, opened by the host" --> server
-    client <== "WebRTC: video, audio, input, devices" ==> server
-    server -- "frames" --> gpu
+    client <== "WebRTC via ICE, direct or TURN relay:<br/>video, audio, input, devices" ==> server
+    server -- "VA-API encoding,<br/>zero-copy DMA-BUF with GL" --> gpu
     server <-- "D-Bus display, usb-redir" --> qemu
     server -- "list, start" --> adapter
     adapter --> manager

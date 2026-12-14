@@ -5,8 +5,9 @@ shows each one in the VM as an IPP-over-USB printer, and relays the guest's IPP 
 the real printer through the client.
 
 Status: the `ipp` data channel ([qdw.proto](../../crates/protocol/proto/qdw.proto)) and the
-server side ([server/src/guest/ippusb.rs](../../server/src/guest/ippusb.rs)) are implemented;
-a mock-up validated the guest side (see [Measurements](#measurements)). The `printer` data
+server side ([server/src/guest/ippusb.rs](../../server/src/guest/ippusb.rs)) are implemented,
+and validated end to end with the native client and real printers (see
+[Measurements](#measurements)); the web page does not offer printers. The `printer` data
 channel (OXPS jobs to the agent's virtual printer) goes away once clients use `ipp`.
 
 ## Overview
@@ -175,7 +176,15 @@ client                                    server
 
 ## Measurements
 
-Mock-up (branch `ipp-usb-mock`, not merged): the server played a USB IPP printer answering a
+With the native client, relaying to real printers on the client's network:
+
+- **Windows 11 guest**, HP printer: the queue is created on the Microsoft IPP Class Driver, the
+  strings file is fetched through the USB link (200), and a test page prints:
+  Validate-Job, Create-Job, Send-Document, then Get-Job-Attributes until the job completes.
+- **Fedora guest**, HP and Sharp printers: ipp-usb and CUPS add both, and fetch their strings
+  files through the USB link (200).
+
+Earlier, a mock-up (branch `ipp-usb-mock`, not merged): the server played a USB IPP printer answering a
 real HP OfficeJet Pro 9010's saved Get-Printer-Attributes response, and wrote the jobs to
 files.
 
@@ -192,8 +201,7 @@ files.
 - Windows asks for the 0x21 descriptor with GET_DESCRIPTOR; the mock-up did not answer it and
   nothing broke. The server will answer it.
 
-UNTESTED: the relay to a real printer (the mock-up answered from a saved response); `ipps://`
-printers; several exchanges at once; Windows Server guests (no Print Support App from the
+UNTESTED: a test page from a Linux guest through the relay; `ipps://` printers; several exchanges at once; Windows Server guests (no Print Support App from the
 Store there; the IPP class driver alone prints).
 
 ## Limits
