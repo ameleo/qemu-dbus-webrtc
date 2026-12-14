@@ -69,6 +69,17 @@ message Vm {
   bool running = 3;
   // Off, the host starts it when a user opens it.
   bool startable = 4;
+  // Detailed power state when the VM manager provides it. Older hosts leave it unspecified.
+  VmState state = 5;
+}
+
+enum VmState {
+  VM_STATE_UNSPECIFIED = 0;
+  VM_STATE_RUNNING = 1;
+  VM_STATE_OFF = 2;
+  VM_STATE_PAUSED = 3;
+  VM_STATE_STARTING = 4;
+  VM_STATE_STOPPING = 5;
 }
 
 // The console page the host serves, after the Hello and again if it changes (a new version).
