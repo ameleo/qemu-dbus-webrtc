@@ -35,7 +35,9 @@ use super::usbredir::{
 
 /// A usbredir packet taken from the guest, at most: a bulk OUT transfer carries a document.
 const MAX_PACKET: usize = 16 << 20;
-/// The bytes of bulk OUT transfers that wait to be read, at most, on one interface.
+/// The bytes of bulk OUT transfers waiting to be read above which the guest's packets are no
+/// longer read: what it sends then waits in QEMU, as a USB device NAKs, until the client took
+/// enough. A packet or a read more may come in: at most MAX_PACKET more wait.
 const MAX_PENDING: usize = 32 << 20;
 /// Bulk IN requests kept waiting per endpoint, at most.
 const MAX_REQUESTS: usize = 64;
@@ -45,6 +47,14 @@ const READ_AHEAD: usize = 64 * 1024;
 /// The largest HTTP head taken.
 const MAX_HEAD: usize = 64 * 1024;
 const BULK_MAX_PACKET: u16 = 512;
+/// A request's IPP operation, at most once rewritten: its IppRequest stays within the client's
+/// MAX_IPP_MESSAGE, with room for the message around it.
+const MAX_OPERATION: usize = MAX_IPP_MESSAGE - 64 * 1024;
+/// A document piece, at most: its IppRequestData fits in one data channel message (MAX_CHUNK),
+/// with room for the message around it.
+const DATA_PIECE: usize = MAX_CHUNK - 64;
+/// client-error-request-entity-too-large (RFC 8011, B.1.4.9).
+const TOO_LARGE: u16 = 0x0408;
 /// The printer's files the guest may fetch, at most: its icons and strings take a few.
 const MAX_FILES: usize = 64;
 
@@ -686,9 +696,9 @@ fn feed(request: &mut Request, bytes: &[u8], cx: &mut Cx) -> usize {
                         operation_read(request, cx);
                     }
                     None => {
-                        if request.operation.len() > MAX_IPP_MESSAGE {
-                            warn!("an IPP request over {MAX_IPP_MESSAGE} bytes");
-                            request.answer_ipp(0x0400);
+                        if request.operation.len() > MAX_OPERATION {
+                            warn!("an IPP operation over {MAX_OPERATION} bytes");
+                            request.answer_ipp(TOO_LARGE);
                         }
                         return bytes.len();
                     }
@@ -706,7 +716,7 @@ fn feed(request: &mut Request, bytes: &[u8], cx: &mut Cx) -> usize {
                     return taken;
                 }
                 let exchange = request.exchange.unwrap_or_default();
-                for piece in rest[..n].chunks(MAX_CHUNK) {
+                for piece in rest[..n].chunks(DATA_PIECE) {
                     cx.events.push(Event::Data {
                         exchange,
                         data: piece.to_vec(),
@@ -735,6 +745,12 @@ fn operation_read(request: &mut Request, cx: &mut Cx) {
                 "IPP request"
             );
             request.operation = ipp::encode(&message);
+            if request.operation.len() > MAX_OPERATION {
+                // Grown by the rewriting.
+                warn!("an IPP operation over {MAX_OPERATION} bytes");
+                request.answer_ipp(TOO_LARGE);
+                return;
+            }
             request.stage = Stage::Deciding;
         }
         Err(e) => {
@@ -799,6 +815,11 @@ impl Device {
             events: Vec::new(),
             packets: Vec::new(),
         }
+    }
+
+    /// Whether the guest's packets are read: not while too many bytes wait (MAX_PENDING).
+    fn reads(&self) -> bool {
+        self.pipes.iter().map(|p| p.pending_bytes).sum::<usize>() < MAX_PENDING
     }
 
     fn out(&self, kind: u32, id: u64, body: &[u8]) -> Vec<u8> {
@@ -938,9 +959,6 @@ impl Device {
                 if endpoint & 0x80 == 0 {
                     let data = body[10..].to_vec();
                     pipe.pending_bytes += data.len();
-                    if pipe.pending_bytes > MAX_PENDING {
-                        bail!("over {MAX_PENDING} bytes of bulk transfers wait");
-                    }
                     pipe.pending.push_back((id, data));
                     self.pump(n)?
                 } else if pipe.waiting.len() >= MAX_REQUESTS {
@@ -1224,7 +1242,7 @@ pub async fn run(
     let ended = async {
         loop {
             let out = tokio::select! {
-                read = stream.read(&mut chunk) => {
+                read = stream.read(&mut chunk), if device.reads() => {
                     let n = read?;
                     if n == 0 {
                         return Ok(());
@@ -1237,6 +1255,8 @@ pub async fn run(
                     out
                 }
                 Some(command) = commands.recv() => device.command(command)?,
+                // The client went while the guest's packets wait: nothing would read them.
+                else => return Ok(()),
             };
             for event in device.events.drain(..) {
                 events(event);
@@ -1542,6 +1562,95 @@ mod tests {
         let out: Vec<u8> = device.pipes[0].output.drain(..).collect();
         assert!(out.starts_with(b"HTTP/1.1 404 Not Found\r\n"));
         assert_eq!(device.events.len(), 2);
+    }
+
+    /// A guest sending more than the client takes is no longer read, instead of losing its
+    /// printer; it is read again as the client takes the document.
+    #[test]
+    fn a_slow_client_holds_the_guest_back() {
+        let identity = Identity::new("MFG:HP;MDL:X;", "").unwrap();
+        let real = Uri::parse("ipp://printer.local/ipp/print").unwrap();
+        let mut device = Device::new(identity, real, Arc::new(AtomicU32::new(1)));
+        device.configuration = 1;
+        let document = 40usize << 20;
+        let ipp = request(0x0002, b"");
+        let mut head = format!(
+            "POST /ipp/print HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+            ipp.len() + document
+        )
+        .into_bytes();
+        head.extend(&ipp);
+        let mut transfers = vec![head];
+        transfers.extend((0..40).map(|_| vec![0x5A; 1 << 20]));
+        for (id, data) in transfers.into_iter().enumerate() {
+            device.pipes[0].pending_bytes += data.len();
+            device.pipes[0].pending.push_back((id as u64, data));
+            device.pump(0).unwrap();
+        }
+        assert!(!device.reads(), "over MAX_PENDING waiting");
+        let mut acks = 0;
+        while !device.reads() {
+            device
+                .command(Command::Ack {
+                    exchange: 1,
+                    bytes: IPP_WINDOW,
+                })
+                .unwrap();
+            acks += 1;
+            assert!(acks < 40);
+        }
+        assert!(device.pipes[0].pending_bytes < MAX_PENDING);
+    }
+
+    /// Each document piece goes in one data channel message, whatever its exchange.
+    #[test]
+    fn a_document_piece_is_one_message() {
+        use qdw_protocol::v1::{IppRequestData, ipp_message};
+        let message = qdw_protocol::v1::IppMessage {
+            message: Some(ipp_message::Message::RequestData(IppRequestData {
+                exchange: u32::MAX,
+                data: vec![0; DATA_PIECE],
+            })),
+        };
+        assert_eq!(qdw_protocol::fragment::encode(&message).len(), 1);
+    }
+
+    /// An operation the client could not take is answered here, too large.
+    #[test]
+    fn a_too_large_operation_is_answered_here() {
+        let mut attributes = vec![
+            Attribute::new(tag::CHARSET, "attributes-charset", b"utf-8"),
+            Attribute::new(tag::LANGUAGE, "attributes-natural-language", b"en"),
+        ];
+        let value = vec![b'x'; 60_000];
+        while (attributes.len() - 2) * value.len() <= MAX_OPERATION {
+            attributes.push(Attribute::new(0x41, "job-name", &value));
+        }
+        let ipp = ipp::encode(&Message {
+            version: (2, 0),
+            code: 0x0002,
+            request_id: 9,
+            groups: vec![Group {
+                tag: tag::OPERATION,
+                attributes,
+            }],
+            data: Vec::new(),
+        });
+        let mut wire = format!(
+            "POST /ipp/print HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+            ipp.len()
+        )
+        .into_bytes();
+        wire.extend(&ipp);
+        let mut t = Test::new();
+        for (i, piece) in wire.chunks(1 << 20).enumerate() {
+            t.write(i as u64, piece);
+        }
+        assert!(t.events.is_empty());
+        let out = t.output();
+        let body = &out.as_bytes()[out.find("\r\n\r\n").unwrap() + 4..];
+        let answer = ipp::parse(body).unwrap();
+        assert_eq!((answer.code, answer.request_id), (TOO_LARGE, 9));
     }
 
     #[test]

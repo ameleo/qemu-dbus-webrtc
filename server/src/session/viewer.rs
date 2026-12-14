@@ -645,7 +645,10 @@ async fn run(
                 // them; its clipboard, printers, cameras and USB devices never do.
                 Some(Signal::Message(Channel::Input, _))
                     if !user && !controlling.as_ref().is_some_and(|control| !control.is_over()) => {}
-                Some(Signal::Message(Channel::Clipboard | Channel::Printer | Channel::Camera | Channel::Usb, _)) if !user => {}
+                Some(Signal::Message(
+                    Channel::Clipboard | Channel::Printer | Channel::Ipp | Channel::Camera | Channel::Usb,
+                    _,
+                )) if !user => {}
                 // The client's cameras, shown in the guest as UVC devices in usb-redir slots.
                 Some(Signal::Message(Channel::Camera, bytes)) => {
                     match CameraMessage::decode(&bytes[..]).map(|m| m.message) {

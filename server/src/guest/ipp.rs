@@ -340,20 +340,40 @@ impl Names<'_> {
                 }
             }
             group.attributes.retain(|a| !a.entries.is_empty());
-            if !group
+            let guest = format!("ipp://{}{GUEST_PATH}", self.host);
+            let Some(supported) = group
                 .attributes
-                .iter()
-                .any(|a| a.name == "printer-uri-supported")
-            {
+                .iter_mut()
+                .find(|a| a.name == "printer-uri-supported")
+            else {
                 continue;
-            }
+            };
+            // The value the guest reaches the printer at: one rewritten, or the guest's
+            // printer URI in place of the first (the printer names itself elsewhere than the
+            // client's URI: the guest still reaches it only over USB).
+            let keep = supported
+                .entries
+                .iter()
+                .position(|e| {
+                    Uri::parse(&String::from_utf8_lossy(&e.value)).is_some_and(|u| {
+                        u.scheme == "ipp"
+                            && u.authority == self.host
+                            && u.under(GUEST_PATH).is_some()
+                    })
+                })
+                .unwrap_or_else(|| {
+                    if let Some(first) = supported.entries.first_mut() {
+                        first.value = guest.clone().into_bytes();
+                    }
+                    0
+                });
             for attribute in &mut group.attributes {
                 match attribute.name.as_str() {
                     "printer-uri-supported" | "uri-authentication-supported" => {
-                        attribute.entries.truncate(1)
+                        keep_only(attribute, keep)
                     }
                     "uri-security-supported" => {
-                        attribute.entries.truncate(1);
+                        keep_only(attribute, keep);
                         if let Some(first) = attribute.entries.first_mut() {
                             first.value = b"none".to_vec();
                         }
@@ -384,6 +404,17 @@ fn host(authority: &str) -> &str {
     match host.strip_prefix('[') {
         Some(rest) => rest.split_once(']').map_or(host, |(ip, _)| ip),
         None => host.split(':').next().unwrap_or_default(),
+    }
+}
+
+/// Keep the value at `index` of an attribute, or its first, under the attribute's name.
+fn keep_only(attribute: &mut Attribute, index: usize) {
+    if index < attribute.entries.len() {
+        attribute.entries.swap(0, index);
+    }
+    attribute.entries.truncate(1);
+    if let Some(first) = attribute.entries.first_mut() {
+        first.name = attribute.name.as_bytes().to_vec();
     }
 }
 
@@ -587,6 +618,74 @@ mod tests {
             ]
         );
         assert_eq!(m.data, b"%PDF");
+    }
+
+    /// The guest is always given its own printer URI, the parallel values alike.
+    #[test]
+    fn the_guest_reaches_the_printer_over_usb_only() {
+        let real = Uri::parse("ipp://printer.local:631/ipp/print").unwrap();
+        let names = Names {
+            real: &real,
+            host: "localhost",
+        };
+        let keywords = |name: &str, v: [&str; 2]| {
+            let mut a = Attribute::new(0x44, name, v[0].as_bytes());
+            a.entries.push(Entry {
+                tag: 0x44,
+                name: Vec::new(),
+                value: v[1].as_bytes().to_vec(),
+            });
+            a
+        };
+        let printer = |uris: [&str; 2]| {
+            message(vec![Group {
+                tag: tag::PRINTER,
+                attributes: vec![
+                    uri("printer-uri-supported", &uris),
+                    keywords("uri-security-supported", ["tls", "none"]),
+                    keywords("uri-authentication-supported", ["basic", "none"]),
+                ],
+            }])
+        };
+        let got = |m: &Message| -> Vec<Vec<String>> {
+            m.groups[0].attributes.iter().map(values).collect()
+        };
+
+        // The second value is under the real URI: it is the one kept, with its parallels.
+        let mut m = printer([
+            "ipps://printer.local/ipp/printer",
+            "ipp://printer.local:631/ipp/print",
+        ]);
+        names.response_to_guest(&mut m);
+        assert_eq!(
+            got(&m),
+            [
+                vec!["ipp://localhost/ipp/print"],
+                vec!["none"],
+                vec!["none"],
+            ]
+        );
+        assert!(
+            m.groups[0]
+                .attributes
+                .iter()
+                .all(|a| a.entries[0].name == a.name.as_bytes())
+        );
+
+        // None is: the first one becomes the guest's.
+        let mut m = printer([
+            "ipps://printer.local/ipp/printer",
+            "ipp://printer.local:631/ipp/other",
+        ]);
+        names.response_to_guest(&mut m);
+        assert_eq!(
+            got(&m),
+            [
+                vec!["ipp://localhost/ipp/print"],
+                vec!["none"],
+                vec!["basic"],
+            ]
+        );
     }
 
     /// Files elsewhere than on the printer: no icon, and no strings.

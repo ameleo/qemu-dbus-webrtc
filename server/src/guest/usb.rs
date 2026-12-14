@@ -326,6 +326,7 @@ struct IppPrinter {
     /// As the audit trail names it, and its slot.
     described: String,
     slot: String,
+    _counted: crate::metrics::Held,
 }
 
 fn ipp(message: ipp_message::Message) -> IppMessage {
@@ -763,8 +764,16 @@ impl ViewerUsb {
         let command = match message.message {
             Some(ipp_message::Message::Announce(announce)) => {
                 let id = announce.id;
+                // A printer of this id whose slot closed, its end not handled yet: it ends now,
+                // before the new one takes its place.
+                let mut out = if self.printers.get(&id).is_some_and(|p| p.task.is_finished()) {
+                    self.ipp_printer_ended(id)
+                } else {
+                    Vec::new()
+                };
                 let error = self.ipp_printer(announce).await.err().unwrap_or_default();
-                return vec![ipp_added(id, &error)];
+                out.push(ipp_added(id, &error));
+                return out;
             }
             Some(ipp_message::Message::Remove(remove)) => {
                 self.ipp_printer_removed(remove.id);
@@ -893,6 +902,7 @@ impl ViewerUsb {
                 commands,
                 described,
                 slot,
+                _counted: crate::metrics::ipp_printer(),
             },
         );
         Ok(())
@@ -913,6 +923,27 @@ impl ViewerUsb {
         }
     }
 
+    /// Printer `printer`'s slot closed: it goes, and the client's exchanges with it end.
+    fn ipp_printer_ended(&mut self, printer: u32) -> Vec<IppMessage> {
+        let mut out = Vec::new();
+        self.routes.retain(|&exchange, &mut p| {
+            if p == printer {
+                out.push(ipp(ipp_message::Message::Abort(IppAbort { exchange })));
+            }
+            p != printer
+        });
+        if let Some(gone) = self.printers.remove(&printer) {
+            info!(
+                printer = gone.described,
+                slot = gone.slot,
+                "IPP printer's slot closed"
+            );
+            self.audit
+                .usb(false, &gone.described, Some(&gone.slot), true);
+        }
+        out
+    }
+
     /// What a printer's device asks of the client: the messages for it.
     pub fn ipp_event(&mut self, event: IppEvent) -> Vec<IppMessage> {
         use ippusb::Event;
@@ -930,23 +961,7 @@ impl ViewerUsb {
             return Vec::new();
         }
         let Some(event) = event else {
-            // The slot closed: the client's exchanges with the printer end.
-            let mut out: Vec<IppMessage> = Vec::new();
-            self.routes.retain(|&exchange, &mut p| {
-                if p == printer {
-                    out.push(ipp(ipp_message::Message::Abort(IppAbort { exchange })));
-                }
-                p != printer
-            });
-            if let Some(gone) = self.printers.remove(&printer) {
-                info!(
-                    printer = gone.described,
-                    slot = gone.slot,
-                    "IPP printer's slot closed"
-                );
-                self.audit
-                    .usb(false, &gone.described, Some(&gone.slot), true);
-            }
+            let mut out = self.ipp_printer_ended(printer);
             out.push(ipp_added(printer, "the printer left the VM"));
             return out;
         };

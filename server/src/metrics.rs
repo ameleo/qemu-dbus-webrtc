@@ -171,6 +171,7 @@ pub struct Metrics {
     pub broker_connected: Gauge,
     guest_agents: Family<VmLabels, Gauge>,
     usb_devices: Gauge,
+    ipp_printers: Gauge,
     sessions_video: std::sync::Arc<SessionsVideo>,
     pub auth_failures: Counter,
     pub auth_wait: Histogram,
@@ -220,6 +221,7 @@ impl Metrics {
             broker_connected: Gauge::default(),
             guest_agents: Family::default(),
             usb_devices: Gauge::default(),
+            ipp_printers: Gauge::default(),
             sessions_video: Default::default(),
             auth_failures: Counter::default(),
             // 1 ms to about 16 s.
@@ -238,6 +240,11 @@ impl Metrics {
             "usb_devices",
             "Client USB devices attached to the VMs",
             metrics.usb_devices.clone(),
+        );
+        r.register(
+            "ipp_printers",
+            "Client IPP printers shown in the VMs as USB printers",
+            metrics.ipp_printers.clone(),
         );
         r.register(
             "vms_attached",
@@ -509,6 +516,11 @@ pub fn claim_vm(uuid: &str) -> u64 {
 /// A client's USB device attached to a VM, while this lasts.
 pub fn usb_device() -> Held {
     Held::new(metrics().usb_devices.clone())
+}
+
+/// A client's IPP printer in a VM's USB slot, while this lasts.
+pub fn ipp_printer() -> Held {
+    Held::new(metrics().ipp_printers.clone())
 }
 
 /// The host connected to its broker, while this lasts.

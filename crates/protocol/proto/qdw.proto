@@ -782,9 +782,11 @@ message IppFetch {
 }
 
 // The printer's response: the HTTP status, and the body when it is 200 (an encoded IPP
-// response). Any other status (401 when the printer asks for credentials, 503...) is given to
-// the guest as it is. `error`: the printer could not be reached; the server answers the guest
-// server-error-service-unavailable (503 Service Unavailable to a fetch).
+// response). Any other status (503...) is given to the guest as a status line alone, without
+// the printer's headers: a 401 reaches it without its WWW-Authenticate challenge, so printers
+// that ask for credentials are not supported. `error`: the printer could not be reached; the
+// server answers the guest server-error-service-unavailable (503 Service Unavailable to a
+// fetch).
 //
 // To an IppFetch: the body with any status, and its Content-Type.
 message IppResponse {

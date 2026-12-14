@@ -125,7 +125,12 @@ client                                    server
   `server-error-service-unavailable` response if it was waiting for one.
 - Flow control: the server keeps at most `IPP_WINDOW` (1 MiB) of a document unacknowledged.
   The client acknowledges what it has written to the printer, so a slow printer slows the
-  guest down instead of filling memory.
+  guest down instead of filling memory: the guest's bulk OUT transfers complete only as they
+  are read, and past 32 MiB of them waiting the server stops reading the device's usb-redir
+  stream, so that the rest waits in QEMU, as a USB device answers NAK.
+- Sizes: an operation over 4 MiB less 64 KiB, once rewritten, is answered
+  `client-error-request-entity-too-large` by the server; document pieces are cut so that each
+  `IppRequestData` fits in one data channel message.
 
 ## Client duties
 
@@ -181,8 +186,10 @@ Store there; the IPP class driver alone prints).
 - Printers without IPP (older network printers, printers plugged into the client by USB) are
   not covered. A printer plugged into the client by USB that speaks IPP over USB can be passed
   through as a USB device instead (usb-redir).
-- Printers that ask for credentials: their 401 reaches the guest as is; whether the guest can
-  answer it over USB is not checked.
+- Printers that ask for credentials are not supported: the printer's 401 reaches the guest
+  without its headers, so without the `WWW-Authenticate` challenge the guest would answer.
+  Carrying the challenge (and the guest's `Authorization` back) would need headers in the
+  channel's messages; no printer asking for credentials was at hand to test it.
 - The printer's web pages (`printer-more-info`) keep the printer's network address: the guest
   reaches them only if it is on the printer's network. Its files on another host than the one
   the client reaches it at (a printer naming itself by another name) are not offered.
