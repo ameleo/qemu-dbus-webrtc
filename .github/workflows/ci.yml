@@ -4,6 +4,10 @@ on:
   push:
     branches: [main]
   pull_request:
+    # Documentation alone: nothing to build, test or fuzz.
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
 
 permissions:
   contents: read

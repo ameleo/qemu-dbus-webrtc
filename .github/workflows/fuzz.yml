@@ -2,6 +2,10 @@ name: Fuzz
 
 on:
   pull_request:
+    # Documentation alone: nothing to build, test or fuzz.
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
   # Every night, longer runs.
   schedule:
     - cron: "17 3 * * *"
