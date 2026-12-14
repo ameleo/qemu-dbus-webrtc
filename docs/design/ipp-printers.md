@@ -1,0 +1,175 @@
+# IPP printers
+
+This document defines how a client's printers reach the guest without an agent: the server
+shows each one in the VM as an IPP-over-USB printer, and relays the guest's IPP requests to
+the real printer through the client.
+
+Status: contract only (the `ipp` data channel in
+[qdw.proto](../../crates/protocol/proto/qdw.proto)). The server side is not implemented; a
+mock-up validated the guest side (see [Measurements](#measurements)). The `printer` data
+channel (OXPS jobs to the agent's virtual printer) goes away once `ipp` is implemented.
+
+## Overview
+
+```
+ client host                        qemu-dbus-webrtc                       guest
+┌───────────────┐  data channel   ┌──────────────────┐  usb-redir slot  ┌───────────────────┐
+│ native client │◄───── "ipp" ───►│ server: USB IPP  │◄────────────────►│ IPP class driver  │
+│  IPP relay    │                 │ printer, rewrites│  bulk = HTTP/1.1 │ ipp-usb + CUPS    │
+└──────┬────────┘                 │ URIs             │                  └───────────────────┘
+       │ HTTP POST application/ipp└──────────────────┘
+       ▼
+   network printer (ipp:// or ipps://)
+```
+
+- The **client** finds the printers on its network, lets the user choose which ones go to the
+  session, and relays the IPP requests it receives to them, byte for byte.
+- The **server** plays one USB printer per chosen printer, in one of the VM's usb-redir slots:
+  descriptors, USB printer class requests, HTTP/1.1 over the bulk endpoints. It rewrites the
+  URIs that name the printer, and relays everything else unchanged.
+- The **guest** sees a USB printer whose IPP attributes are the real printer's. It installs it
+  with its own driverless support: Windows' Microsoft IPP Class Driver (Windows 10 21H2 and
+  later), Linux's ipp-usb with CUPS, macOS. No agent, no driver to ship.
+
+Because the guest sees the real printer's identity (IEEE 1284 device id, attributes), Windows
+associates the manufacturer's Print Support App with it from the Microsoft Store, as for the
+same printer plugged in by USB. Jobs reach the printer in a format the guest chose among those
+the printer lists (PCL, PWG raster, URF, PDF…), untouched by the server or the client.
+
+## The guest side: an IPP-over-USB printer
+
+What the server plays, after the USB Print Interface Class IPP Protocol Specification 1.0
+(USB-IF, December 19, 2012):
+
+- Device descriptor of class 0, vendor 0x46F4 (QEMU's), product 0x0101. The serial number
+  string is derived from the printer's `printer-uuid`, so that the guest finds the same printer
+  in a later session; without a uuid, from the client's printer id (a new printer each
+  session).
+- One configuration with two interfaces of class 7 (printer), subclass 1, protocol 4 (IPP
+  over USB), each at alternate 0 with one bulk OUT and one bulk IN endpoint (3.2: at least two
+  interfaces, all functionally equal).
+- The Device Info class-specific descriptor (4.3, type 0x21), with the Print capability only:
+  not "Any HTTP/1.1 over USB", so the server only serves `/ipp/print` (6.3) and answers 404
+  to any other path, and there is no `/icon.png` (6.5).
+- The USB printer class requests (Universal Serial Bus Device Class Definition for Printing
+  Devices 1.1): GET_DEVICE_ID answers the printer's IEEE 1284 device id, without its serial
+  number keys; GET_PORT_STATUS answers "selected, no error, paper not empty"; SOFT_RESET.
+- HTTP/1.1 on each interface's bulk endpoints: requests with Content-Length or chunked bodies,
+  `Expect: 100-continue`, and 505 to an HTTP/1.0 request (6.1). The `Server` header of each
+  reply is the request's `Host` (6.2).
+
+The guest names the printer `ipp://localhost/ipp/print` (6.4), or with whatever host and port
+its `Host` header carries (6.2). The server writes the URIs under the printer's URI in that
+form in each response (`printer-uri-supported`, `job-uri`, `job-printer-uri`…), and the real
+ones in each request (`printer-uri`, `job-uri`). Other URIs (`printer-more-info`,
+`printer-icons`, `printer-supply-info-uri`) pass unchanged.
+
+## The `ipp` data channel
+
+Both ways, reliable and ordered; one `IppMessage` per data channel message. Messages larger
+than `MAX_CHUNK` go in `IppFragment` pieces (`qdw_protocol::fragment` does both sides). The
+comments in [qdw.proto](../../crates/protocol/proto/qdw.proto) are the reference; this is the
+sequence.
+
+### Printers
+
+```
+client                                   server
+  │── IppPrinterAnnounce{id, uri, ...} ──►│  takes a free usb-redir slot, plugs the printer
+  │◄──────── IppPrinterAdded{id, ""} ─────│
+  ...
+  │── IppPrinterRemove{id} ──────────────►│  unplugs it
+```
+
+- The id is the client's, unique in the connection.
+- `IppPrinterAdded` with an error: no free usb-redir slot, the connection is a shadow one, or
+  the announcement is invalid. Later, the same message with an error when the printer is gone
+  on the server's side (the VM stopped).
+- A printer takes one usb-redir slot, as a USB device or a camera does; the
+  `SessionDescription`'s `usb_slots` says how many the VM has. Which printers to use within
+  that limit is the client's (the user's) choice.
+- The printers leave the guest with the connection.
+
+### Exchanges
+
+One exchange per HTTP request the guest sends on `/ipp/print`. The guest may run several at
+once (one per USB interface): the client must handle them concurrently.
+
+```
+client                                    server
+  │◄─ IppRequest{exchange, printer_id, ────│  the guest's request, URIs rewritten
+  │     operation, document: true}         │
+  │◄─ IppRequestData{exchange, data} ──────│  the document, up to IPP_WINDOW unacknowledged
+  │── IppAck{exchange, bytes} ────────────►│
+  │◄─ IppRequestEnd{exchange} ─────────────│
+  │── IppResponse{exchange, 200, body} ───►│  URIs rewritten, given to the guest
+```
+
+- Without a document (`document: false`), no `IppRequestData` nor `IppRequestEnd` follows.
+- The response may come before the document's end: an IPP printer may answer before it has
+  read the whole request (RFC 8010, section 4). The client then stops sending the document to
+  the printer and drops the pieces still coming.
+- `IppAbort` ends an exchange without a response: from the server when the guest went away,
+  from the client when the printer stopped answering. The server gives the guest an IPP
+  `server-error-service-unavailable` response if it was waiting for one.
+- Flow control: the server keeps at most `IPP_WINDOW` (1 MiB) of a document unacknowledged.
+  The client acknowledges what it has written to the printer, so a slow printer slows the
+  guest down instead of filling memory.
+
+## Client duties
+
+- **Discovery.** DNS-SD browsing of `_ipp._tcp` and `_ipps._tcp` (the client is the one on the
+  printers' network); printers the user types in are fine too. The printer URI is built from
+  the service's host and port and its TXT record's `rp` key.
+- **Identity.** Before announcing a printer, a Get-Printer-Attributes request for
+  `printer-device-id`, `printer-uuid` and `printer-name` (or `printer-make-and-model`). A
+  printer without `printer-device-id` cannot be shown as a USB printer: the guest's IPP class
+  driver needs its make and model.
+- **Choice.** The user picks the printers to send to the session, within `usb_slots`.
+- **Relay.** For each `IppRequest`: an HTTP/1.1 POST to the printer URI's path, Content-Type
+  `application/ipp` (RFC 8010, section 4), body = `operation` then the document pieces, sent
+  chunked when there is a document (printers must accept chunked requests, same section).
+  TLS for `ipps://` URIs. The response's status and body go back in `IppResponse`, untouched.
+- The client parses no IPP: the server does the rewriting.
+
+## Server duties
+
+- Plays the USB printer (see above) on a usb-redir slot, one per announced printer.
+- Parses each guest HTTP request, checks the path, and turns it into an exchange.
+- Rewrites the URIs under the printer's URI both ways in the IPP attributes (the printer's
+  and its jobs'); everything else, including the document, passes unchanged.
+- Refuses the channel's printers to shadow connections, as it does cameras and USB devices.
+
+## Measurements
+
+Mock-up (branch `ipp-usb-mock`, not merged): the server played a USB IPP printer answering a
+real HP OfficeJet Pro 9010's saved Get-Printer-Attributes response, and wrote the jobs to
+files.
+
+- **Fedora guest**: lsusb shows the printer as "HP OfficeJet Pro 9010 series"; ipp-usb
+  publishes it on DNS-SD with the HP identity; CUPS creates a driverless queue. Test page:
+  Validate-Job, Create-Job, Send-Document in `image/urf` with gzip compression. ipp-usb also
+  probes `/ipp/faxout` and `/eSCL`; their 404 is harmless.
+- **Windows 11 guest**: the queue is created automatically on the Microsoft IPP Class Driver,
+  port USB001. Its hardware ids (`PSA_HPHP_OfficeJet_Pro_95A6B`, `1284_CID_MS_IPP`…) come from
+  the device id's MFG and MDL, not from the USB vendor and product. The Store installed HP's
+  Print Support App on its own. Test page: Validate-Job, Create-Job, Send-Document in
+  `application/vnd.hp-PCL` with gzip compression, produced by HP's app: printer-ready data to
+  relay as is.
+- Windows asks for the 0x21 descriptor with GET_DESCRIPTOR; the mock-up did not answer it and
+  nothing broke. The server will answer it.
+
+UNTESTED: the relay to a real printer (the mock-up answered from a saved response); `ipps://`
+printers; several exchanges at once; Windows Server guests (no Print Support App from the
+Store there; the IPP class driver alone prints).
+
+## Limits
+
+- Printers without IPP (older network printers, printers plugged into the client by USB) are
+  not covered. A printer plugged into the client by USB that speaks IPP over USB can be passed
+  through as a USB device instead (usb-redir).
+- Printers that ask for credentials: their 401 reaches the guest as is; whether the guest can
+  answer it over USB is not checked.
+- The printer's web pages and icons (`printer-more-info`, `printer-icons`) keep the printer's
+  network address: the guest reaches them only if it is on the printer's network.
+- Scanning and faxing (eSCL, `/ipp/faxout`) are not relayed.

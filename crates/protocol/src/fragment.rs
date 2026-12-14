@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! Messages over a data channel that may not fit in one: those larger than [`MAX_CHUNK`] go in
-//! fragments. The printer messages have a fragment variant for this.
+//! fragments. The printer and IPP messages have a fragment variant for this.
 
 use prost::Message;
 
-use crate::MAX_CHUNK;
-use crate::v1::{PrinterFragment, PrinterMessage, printer_message};
+use crate::v1::{
+    IppFragment, IppMessage, PrinterFragment, PrinterMessage, ipp_message, printer_message,
+};
+use crate::{MAX_CHUNK, MAX_IPP_MESSAGE};
 
 /// A message type with a fragment variant.
 pub trait Fragmented: Message + Default + Sized {
@@ -33,6 +35,24 @@ impl Fragmented for PrinterMessage {
     fn into_fragment(self) -> Result<(Vec<u8>, bool), Self> {
         match self.message {
             Some(printer_message::Message::Fragment(f)) => Ok((f.part, f.last)),
+            message => Err(Self { message }),
+        }
+    }
+}
+
+impl Fragmented for IppMessage {
+    /// A printer's attributes, with room to spare.
+    const MAX: usize = MAX_IPP_MESSAGE;
+
+    fn fragment(part: Vec<u8>, last: bool) -> Self {
+        Self {
+            message: Some(ipp_message::Message::Fragment(IppFragment { part, last })),
+        }
+    }
+
+    fn into_fragment(self) -> Result<(Vec<u8>, bool), Self> {
+        match self.message {
+            Some(ipp_message::Message::Fragment(f)) => Ok((f.part, f.last)),
             message => Err(Self { message }),
         }
     }
@@ -165,6 +185,26 @@ mod tests {
         let parts = encode(&message);
         assert_eq!(parts.len(), 5);
         let mut reassembler = Reassembler::<PrinterMessage>::default();
+        let (last, first) = parts.split_last().unwrap();
+        for part in first {
+            assert_eq!(reassembler.push(part).unwrap(), None);
+        }
+        assert_eq!(reassembler.push(last).unwrap(), Some(message));
+    }
+
+    #[test]
+    fn ipp_responses_go_in_fragments() {
+        let message = IppMessage {
+            message: Some(ipp_message::Message::Response(crate::v1::IppResponse {
+                exchange: 7,
+                http_status: 200,
+                body: vec![0x47; 200 * 1024],
+                error: String::new(),
+            })),
+        };
+        let parts = encode(&message);
+        assert_eq!(parts.len(), 4);
+        let mut reassembler = Reassembler::<IppMessage>::default();
         let (last, first) = parts.split_last().unwrap();
         for part in first {
             assert_eq!(reassembler.push(part).unwrap(), None);
