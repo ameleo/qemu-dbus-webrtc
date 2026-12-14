@@ -1,9 +1,9 @@
 # qemu-dbus-webrtc
 
-A remote desktop for QEMU virtual machines, over WebRTC: for virtual desktops (Cloud PCs) as
-much as for administration consoles. It runs on the host, attaches to each VM through QEMU's
-`-display dbus` interface, and streams the display, keyboard, mouse and audio to a web browser
-or a native client.
+Agentless remote desktop and VM console access for QEMU, streamed over WebRTC directly from the
+hypervisor host: for virtual desktops (Cloud PCs) as much as for administration. It attaches to
+each VM through QEMU's `-display dbus` interface, and streams the display, keyboard, mouse and
+audio to a web browser or a native client.
 
 - **Agentless by design.** The desktop works with nothing installed in the guest: the display,
   input, audio, USB devices, cameras and printers all go through QEMU's virtual hardware. A
@@ -17,10 +17,11 @@ or a native client.
   webcam, an IPP-over-USB printer), handled by the guest's own drivers.
 - **The whole life of the VM.** The console shows the VM from power-on: the UEFI firmware, the
   boot menu, an OS installation, updates at boot, recovery mode.
-- **Security by design.** Separate trust domains: the server does not manage the VMs (an
-  adapter under its own account lists and starts them), and can sit behind a broker with no
-  inbound port on the host. It runs as an unprivileged, sandboxed, SELinux-confined service. The
-  agent is optional: a guest without it runs none of the project's code.
+- **Privilege separation by design.** The streaming server runs without the VM manager's
+  privileges: a separately confined adapter exposes only the operations it needs, listing and
+  starting the VMs. The server runs as an unprivileged, sandboxed, SELinux-confined service,
+  behind a broker that leaves the host with no inbound port. The agent is optional: a guest
+  without it runs none of the project's code.
 
 > **Status: early development, not yet recommended for production.** It runs day to day on the
 > author's hosts. Direct access, where the host serves its own page and accounts, is for trials
