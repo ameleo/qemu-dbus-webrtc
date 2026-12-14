@@ -106,8 +106,6 @@ The guest agent implements the
 
 - **Clipboard:** text and images, in both directions.
 - **File copy and paste** in both directions, with Explorer's progress dialog (native client).
-- **Printer redirection:** client printers in the guest, with their driver's options and settings
-  dialog. Jobs print on the client (native client on Windows).
 - **Session lock** when the user leaves: at once on a disconnect, or a minute after a lost
   connection that the client did not restore.
 - **Shadowing with consent:** an allowed user can watch the session (`?shadow` in the URL), and
@@ -119,7 +117,7 @@ Agents, both under the GPL version 3:
 - [qdw-agent-linux](https://github.com/ameleo/qdw-agent-linux) for Linux
   guests;
 - [qdw-agent-win](https://github.com/ameleo/qdw-agent-win) for Windows
-  guests. Client printers need the agent's Print Support App (see its README).
+  guests.
 
 ### Clients
 
