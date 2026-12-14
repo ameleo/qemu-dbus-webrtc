@@ -23,15 +23,17 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
+use qdw_protocol::v1::guest_device::Device as Kind;
 use qdw_protocol::v1::{
-    IppAbort, IppFetch, IppMessage, IppPrinterAdded, IppPrinterAnnounce, IppRequest,
-    IppRequestData, IppRequestEnd, UsbAttach, UsbAttached, UsbClientMessage, UsbData, UsbDetached,
-    UsbRefused, UsbServerMessage, ipp_message, usb_client_message, usb_server_message,
+    DeviceMap, GuestCamera, GuestDevice, GuestPrinter, GuestUsbDevice, IppAbort, IppFetch,
+    IppMessage, IppPrinterAdded, IppPrinterAnnounce, IppRequest, IppRequestData, IppRequestEnd,
+    UsbAttach, UsbAttached, UsbClientMessage, UsbData, UsbDetached, UsbRefused, UsbServerMessage,
+    ipp_message, usb_client_message, usb_server_message,
 };
 use qdw_protocol::{MAX_CHUNK, Message as _};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tracing::{debug, info, warn};
 
 use super::ippusb;
@@ -58,6 +60,9 @@ pub struct Usb {
     parked: Mutex<HashMap<(String, String), Parked>>,
     /// The generation of the next camera parked, so that an expiry removes only its own.
     parkings: AtomicU64,
+    /// Counts the changes of the slots: taken or freed, a camera parked or taken back, a
+    /// camera started or stopped; the viewers send their device map again.
+    changes: watch::Sender<u64>,
 }
 
 /// How long a camera stays in the guest after its viewer left (the client closed, the link
@@ -115,7 +120,13 @@ impl Usb {
             taken: Mutex::default(),
             parked: Mutex::default(),
             parkings: AtomicU64::new(0),
+            changes: watch::Sender::new(0),
         })
+    }
+
+    /// The slots changed: the viewers' device maps are to be sent again.
+    fn changed(&self) {
+        self.changes.send_modify(|n| *n = n.wrapping_add(1));
     }
 
     /// How many slots the VM has, taken or not: as many devices as a client may attach at once.
@@ -163,6 +174,7 @@ impl Usb {
                 events,
                 camera_calls,
                 ipp_events,
+                changes: self.changes.subscribe(),
             },
         )
     }
@@ -193,6 +205,7 @@ impl Usb {
                     "UVC camera unplugged: its client did not come back"
                 );
                 parked.camera.task.abort();
+                usb.changed();
             }
         });
         info!(
@@ -211,6 +224,7 @@ impl Usb {
             replaced.expiry.abort();
             replaced.camera.task.abort();
         }
+        self.changed();
     }
 
     /// Take a free slot and open it, under the id of the slot. A slot is free when no viewer of
@@ -227,7 +241,10 @@ impl Usb {
                 id,
             };
             match slot.plug().await {
-                Ok(stream) => return Ok(Some((taken, stream))),
+                Ok(stream) => {
+                    self.changed();
+                    return Ok(Some((taken, stream)));
+                }
                 Err(e) => debug!(slot = taken.id, error = %format!("{e:#}"), "usb-redir slot busy"),
             }
         }
@@ -244,6 +261,7 @@ struct Taken {
 impl Drop for Taken {
     fn drop(&mut self) {
         self.usb.taken.lock().unwrap().remove(&self.id);
+        self.usb.changed();
     }
 }
 
@@ -254,6 +272,8 @@ pub struct UsbFollow {
     pub camera_calls: mpsc::UnboundedReceiver<(u32, super::uvc::Call)>,
     /// What the client's IPP printers ask of it.
     pub ipp_events: mpsc::UnboundedReceiver<IppEvent>,
+    /// The slots changed: the device map is to be sent again.
+    pub changes: watch::Receiver<u64>,
 }
 
 /// What comes from a printer's device: `serial` tells which announcement of the printer it is.
@@ -291,6 +311,8 @@ struct Attached {
     /// The device as the client describes it, and the slot, for the audit trail.
     described: String,
     slot: String,
+    /// The client's description, for its device map.
+    attach: UsbAttach,
     _counted: crate::metrics::Held,
 }
 
@@ -326,6 +348,9 @@ struct IppPrinter {
     /// As the audit trail names it, and its slot.
     described: String,
     slot: String,
+    /// As the client announced it, for its device map.
+    name: String,
+    uuid: String,
     _counted: crate::metrics::Held,
 }
 
@@ -362,6 +387,8 @@ struct UvcCamera {
     controls: Vec<super::uvc::Control>,
     /// The camera track the client streams it on, while it does.
     mid: Option<String>,
+    /// Its slot.
+    slot: String,
 }
 
 /// The bytes of a device for QEMU, to its relay, counted until written: at most
@@ -434,6 +461,32 @@ fn refused(device: u32, reason: &str) -> Vec<u8> {
 
 /// The device as the client describes it, for the audit trail and the logs: its vendor and
 /// product ids, its name.
+/// The device map: the devices of a viewer (`mine`) and those kept from earlier connections
+/// (`kept`), and the slots `taken` none of them holds, as held by a device the viewer does not
+/// know; in the order of the slots' names.
+fn device_map(
+    usb_slots: u32,
+    mine: Vec<GuestDevice>,
+    kept: Vec<GuestDevice>,
+    taken: impl IntoIterator<Item = String>,
+) -> DeviceMap {
+    let mut devices = mine;
+    devices.extend(kept);
+    let known: HashSet<String> = devices.iter().map(|d| d.slot.clone()).collect();
+    devices.extend(
+        taken
+            .into_iter()
+            .filter(|slot| !known.contains(slot))
+            .map(|slot| GuestDevice {
+                slot,
+                kept: true,
+                device: None,
+            }),
+    );
+    devices.sort_by(|a, b| a.slot.cmp(&b.slot));
+    DeviceMap { usb_slots, devices }
+}
+
 fn described(attach: &UsbAttach) -> String {
     format!(
         "{:04x}:{:04x} {}",
@@ -442,6 +495,69 @@ fn described(attach: &UsbAttach) -> String {
 }
 
 impl ViewerUsb {
+    /// The VM's `usb_slots` slots and what holds them, for the viewer's client. Its cameras kept
+    /// from an earlier connection of its account are named; those of another account are not.
+    pub fn device_map(&self, usb_slots: u32) -> DeviceMap {
+        let mine = |slot: &str, device: Kind| GuestDevice {
+            slot: slot.to_owned(),
+            kept: false,
+            device: Some(device),
+        };
+        let mut devices: Vec<GuestDevice> = Vec::new();
+        for (&id, attached) in self.devices.iter().filter(|(_, a)| !a.relay.is_finished()) {
+            devices.push(mine(
+                &attached.slot,
+                Kind::Usb(GuestUsbDevice {
+                    device: id,
+                    vendor_id: attached.attach.vendor_id,
+                    product_id: attached.attach.product_id,
+                    name: attached.attach.name.clone(),
+                }),
+            ));
+        }
+        for (&id, camera) in self.cameras.iter().filter(|(_, c)| !c.task.is_finished()) {
+            devices.push(mine(
+                &camera.slot,
+                Kind::Camera(GuestCamera {
+                    id,
+                    name: camera.name.clone(),
+                    in_use: camera.mid.is_some(),
+                }),
+            ));
+        }
+        for (&id, printer) in self.printers.iter().filter(|(_, p)| !p.task.is_finished()) {
+            devices.push(mine(
+                &printer.slot,
+                Kind::Printer(GuestPrinter {
+                    id,
+                    name: printer.name.clone(),
+                    uuid: printer.uuid.clone(),
+                }),
+            ));
+        }
+        let kept = self
+            .usb
+            .parked
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, p)| !p.camera.task.is_finished())
+            .map(|((account, name), p)| GuestDevice {
+                slot: p.camera.slot.clone(),
+                kept: true,
+                device: (*account == self.account).then(|| {
+                    Kind::Camera(GuestCamera {
+                        id: 0,
+                        name: name.clone(),
+                        in_use: false,
+                    })
+                }),
+            })
+            .collect();
+        let taken: Vec<String> = self.usb.taken.lock().unwrap().iter().cloned().collect();
+        device_map(usb_slots, devices, kept, taken)
+    }
+
     /// A message of the client: the messages to answer it with.
     pub async fn message(&mut self, bytes: &[u8]) -> Result<Vec<Vec<u8>>> {
         let message = UsbClientMessage::decode(bytes)?;
@@ -524,6 +640,7 @@ impl ViewerUsb {
                 relay,
                 described,
                 slot,
+                attach,
                 _counted: crate::metrics::usb_device(),
             },
         );
@@ -635,6 +752,7 @@ impl ViewerUsb {
                 .changes
                 .send(super::uvc::Change::Back(controls));
             self.cameras.insert(id, parked.camera);
+            self.usb.changed();
             return Ok(());
         }
         let (taken, stream) = match self.usb.plug().await {
@@ -655,6 +773,7 @@ impl ViewerUsb {
             sizes = sizes.len(),
             "UVC camera plugged"
         );
+        let slot = taken.id.clone();
         let serial = format!("QDW{id:04}");
         let shown = name.clone();
         let (units_tx, units) = super::uvc::units();
@@ -699,6 +818,7 @@ impl ViewerUsb {
                 sizes: kept_sizes,
                 controls: kept_controls,
                 mid: None,
+                slot,
             },
         );
         Ok(())
@@ -724,6 +844,7 @@ impl ViewerUsb {
             .collect();
         let mid = mids.into_iter().find(|mid| !used.contains(mid))?;
         self.cameras.get_mut(&id)?.mid = Some(mid.clone());
+        self.usb.changed();
         Some(mid)
     }
 
@@ -731,6 +852,7 @@ impl ViewerUsb {
     pub fn camera_stopped(&mut self, id: u32) {
         if let Some(camera) = self.cameras.get_mut(&id) {
             camera.mid = None;
+            self.usb.changed();
         }
     }
 
@@ -902,6 +1024,8 @@ impl ViewerUsb {
                 commands,
                 described,
                 slot,
+                name: announce.name,
+                uuid: announce.uuid,
                 _counted: crate::metrics::ipp_printer(),
             },
         );
@@ -1118,7 +1242,42 @@ mod tests {
             sizes: Vec::new(),
             controls: Vec::new(),
             mid: None,
+            slot: "charredir0".into(),
         }
+    }
+
+    /// The device map: the viewer's devices, the kept ones, and the other slots taken, in the
+    /// order of the slots' names.
+    #[test]
+    fn a_device_map_names_every_slot_taken() {
+        let device = |slot: &str, kept: bool, name: &str| GuestDevice {
+            slot: slot.into(),
+            kept,
+            device: Some(Kind::Camera(GuestCamera {
+                id: 0,
+                name: name.into(),
+                in_use: false,
+            })),
+        };
+        let map = device_map(
+            4,
+            vec![device("charredir2", false, "mine")],
+            vec![device("charredir0", true, "kept")],
+            ["charredir0", "charredir1", "charredir2"].map(String::from),
+        );
+        assert_eq!(map.usb_slots, 4);
+        assert_eq!(
+            map.devices,
+            [
+                device("charredir0", true, "kept"),
+                GuestDevice {
+                    slot: "charredir1".into(),
+                    kept: true,
+                    device: None,
+                },
+                device("charredir2", false, "mine"),
+            ]
+        );
     }
 
     /// A camera announced again while it runs is refused; one whose task ended is replaced.

@@ -175,7 +175,8 @@ message SessionDescription {
   // devices (data channel "usb"), cameras (data channel "camera") and IPP printers (data
   // channel "ipp") share them: each takes one slot, so the client counts all three. A camera
   // of an earlier connection, kept a short while for its client to come back, may still hold
-  // one: an announcement may then be refused for want of a free slot, with its error. 0 for a
+  // one: an announcement may then be refused for want of a free slot, with its error. The
+  // control channel's DeviceMap tells which slots are taken, and by what. 0 for a
   // shadow client or a VM without slots: the client then offers none, and leaves its devices
   // to its own machine. The VM's definition decides whether its users attach USB devices, and
   // which (its slots and their filter).
@@ -439,7 +440,63 @@ message ControlMessage {
     PointerMode pointer_mode = 5;
     // Server to client.
     EncodeLatency encode_latency = 6;
+    // Server to client.
+    DeviceMap device_map = 7;
   }
+}
+
+// The VM's usb-redir slots and what holds them: the client's USB devices (data channel "usb"),
+// cameras ("camera") and IPP printers ("ipp"), one slot each. Sent to the user's client (not
+// to shadow clients) when the control channel opens, then whenever it changes: a device
+// plugged or gone, a camera kept or taken back, a camera the guest starts or stops streaming.
+// The client shows what it has in the guest and how many slots are free, before it announces
+// a device that would be refused for want of one. A slot held by another program than the
+// server (none in a VM the server manages) is not seen: the free ones are at most
+// `usb_slots - devices`.
+message DeviceMap {
+  // As SessionInfo's: all the slots, taken or not.
+  uint32 usb_slots = 1;
+  // The slots taken, in the order of their names.
+  repeated GuestDevice devices = 2;
+}
+
+message GuestDevice {
+  // The slot's name, as the VM's definition gives it (its chardev's id).
+  string slot = 1;
+  // Not this connection's: a camera of an earlier connection, kept a short while for its
+  // client to come back (the client takes it back by announcing it again, same name, formats
+  // and controls), or a device of a connection still leaving. Without `device` when this
+  // connection does not know it.
+  bool kept = 2;
+  oneof device {
+    GuestUsbDevice usb = 3;
+    GuestPrinter printer = 4;
+    GuestCamera camera = 5;
+  }
+}
+
+// A USB device, as the client described it (UsbAttach).
+message GuestUsbDevice {
+  uint32 device = 1;
+  uint32 vendor_id = 2;
+  uint32 product_id = 3;
+  string name = 4;
+}
+
+// An IPP printer, as the client announced it (IppPrinterAnnounce).
+message GuestPrinter {
+  uint32 id = 1;
+  string name = 2;
+  string uuid = 3;
+}
+
+// A camera, as the client announced it (CameraAnnounce): its id (none for a kept one: the
+// connection that announced it left) and name, and whether an application in the guest
+// streams it now.
+message GuestCamera {
+  uint32 id = 1;
+  string name = 2;
+  bool in_use = 3;
 }
 
 // How long the frames of a guest screen took on the server over the last second: from the
