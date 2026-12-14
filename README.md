@@ -55,6 +55,42 @@ I write it with the help of AI coding assistants; commits say so with an `Assist
 I decide what goes in, test every change on real hardware, and answer for it. Feedback, reviews
 and contributions are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## Architecture at a glance
+
+```mermaid
+flowchart LR
+    subgraph user["User's device"]
+        client["Browser or native client"]
+        devices["Security keys, smart cards,<br/>webcams, printers"]
+    end
+    broker["Connection broker<br/>sign-in, access"]
+    subgraph host["Hypervisor host"]
+        server["qemu-dbus-webrtc<br/>unprivileged, SELinux-confined"]
+        gpu["GPU, VA-API"]
+        adapter["VM manager adapter"]
+        manager["VM manager<br/>libvirt, ..."]
+        subgraph vm["VM"]
+            qemu["QEMU virtual hardware<br/>display, input, audio, USB"]
+            guest["Guest OS<br/>no agent required"]
+        end
+    end
+    net["VM network<br/>closed to users"]
+    devices --- client
+    client <-- "signaling" --> broker
+    broker <-- "mutual TLS, opened by the host" --> server
+    client <== "WebRTC: video, audio, input, devices" ==> server
+    server -- "frames" --> gpu
+    server <-- "D-Bus display, usb-redir" --> qemu
+    server -- "list, start" --> adapter
+    adapter --> manager
+    qemu --- guest
+    guest -. "its own network, if any" .- net
+```
+
+The video leaves the host, encoded from the VM's display; the guest is never reached over the
+network. The broker carries the signaling only: the media go directly between the client and the
+host, or through a TURN relay. Details in [ARCHITECTURE.md](ARCHITECTURE.md).
+
 ## Use cases
 
 - **Virtual desktops (Cloud PCs):** users reach their own VM from a browser or the native client,
