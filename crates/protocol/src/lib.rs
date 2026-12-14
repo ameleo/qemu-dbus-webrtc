@@ -49,6 +49,10 @@ pub const PRINTER_CHANNEL: &str = "printer";
 /// The data channel of the client's cameras, both ways: [`v1::CameraMessage`] messages.
 pub const CAMERA_CHANNEL: &str = "camera";
 
+/// The data channel of the client's IPP printers, shown in the guest as IPP-over-USB
+/// printers, both ways: [`v1::IppMessage`] messages.
+pub const IPP_CHANNEL: &str = "ipp";
+
 /// The data channel of the client's USB devices, both ways: [`v1::UsbClientMessage`] messages
 /// from the client, [`v1::UsbServerMessage`] messages from the server.
 pub const USB_CHANNEL: &str = "usb";
@@ -60,6 +64,13 @@ pub const MAX_CAMERA_STREAMS: usize = 4;
 /// The most bytes of a print job the server sends before the client acknowledges them:
 /// 1 MiB.
 pub const PRINTER_WINDOW: u32 = 1024 * 1024;
+
+/// The most bytes of an IPP request's document the server sends before the client
+/// acknowledges them: 1 MiB.
+pub const IPP_WINDOW: u32 = 1024 * 1024;
+
+/// The largest encoded IPP message, put together from its [`v1::IppFragment`] pieces: 4 MiB.
+pub const MAX_IPP_MESSAGE: usize = 4 * 1024 * 1024;
 
 /// The largest data chunk of a [`v1::ClipboardData`], a [`v1::ClipboardFileData`] or a
 /// [`v1::UsbData`]: 60 KiB.

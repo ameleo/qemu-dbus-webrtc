@@ -1,0 +1,2183 @@
+// SPDX-License-Identifier: MPL-2.0
+
+//! A client's IPP printer, played in the guest as an IPP-over-USB printer on a usb-redir slot.
+//! The guest's IPP requests go to the client, which sends them to the real printer and returns
+//! its responses (the "ipp" data channel; docs/design/ipp-printers.md).
+//!
+//! It follows the USB Print Interface Class IPP Protocol Specification 1.0 (USB-IF, December
+//! 2012): two Print class interfaces whose alternate 0 is protocol 4 (IPP USB), each with one
+//! bulk OUT and one bulk IN endpoint (3.2) and the Device Info class-specific descriptor (4.3);
+//! HTTP/1.1 only, 505 to HTTP/1.0 (6.1); the Host header's value in the Server header and in the
+//! printer's URIs (6.2); the Printer object at /ipp/print (6.3), and the files the printer names
+//! in its attributes (its icons, its strings) at the paths their URLs became (6.2), nothing
+//! else, as the Device Info descriptor says no "Any HTTP" (6.1). GET_DEVICE_ID, GET_PORT_STATUS
+//! and SOFT_RESET follow the USB Device Class Definition for Printing Devices 1.1.
+//!
+//! What the guest writes on an interface is read only as far as the client takes it: a
+//! document goes within [`IPP_WINDOW`] unacknowledged bytes, and the guest's bulk OUT transfers
+//! complete as they are read, so that the guest waits for a slow printer.
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use anyhow::{Result, bail};
+use qdw_protocol::{IPP_WINDOW, MAX_CHUNK, MAX_IPP_MESSAGE};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixStream;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tracing::{debug, info, warn};
+
+use super::ipp::{self, Files, Names, Uri};
+use super::usbredir::{
+    OUR_CAPS, Packet, encode, hello, packet, status, string_descriptor, take_packets,
+};
+
+/// A usbredir packet taken from the guest, at most: a bulk OUT transfer carries a document.
+const MAX_PACKET: usize = 16 << 20;
+/// The bytes of bulk OUT transfers waiting to be read above which the guest's packets are no
+/// longer read: what it sends then waits in QEMU, as a USB device NAKs, until the client took
+/// enough. A packet or a read more may come in: at most MAX_PACKET more wait.
+const MAX_PENDING: usize = 32 << 20;
+/// Bulk IN requests kept waiting per endpoint, at most.
+const MAX_REQUESTS: usize = 64;
+/// The bytes of an interface read ahead of its HTTP parsing while it waits (for the client,
+/// the guest, the budget), below which the next transfer is read. It reads on while it needs
+/// bytes: what it keeps then is bounded by MAX_HEAD and MAX_LINE.
+const READ_AHEAD: usize = 64 * 1024;
+/// The largest HTTP head taken, and trailer section.
+const MAX_HEAD: usize = 64 * 1024;
+/// The largest chunk-size line taken, extensions included.
+const MAX_LINE: usize = 4 * 1024;
+/// The bytes of responses an interface keeps for the guest above which it takes no next
+/// request: until the guest reads them, or resets the interface.
+const MAX_OUTPUT: usize = 1024 * 1024;
+const BULK_MAX_PACKET: u16 = 512;
+/// A request's IPP operation, at most once rewritten: its IppRequest stays within the client's
+/// MAX_IPP_MESSAGE, with room for the message around it.
+const MAX_OPERATION: usize = MAX_IPP_MESSAGE - 64 * 1024;
+/// A document piece, at most: its IppRequestData fits in one data channel message (MAX_CHUNK),
+/// with room for the message around it.
+const DATA_PIECE: usize = MAX_CHUNK - 64;
+/// client-error-request-entity-too-large (RFC 8011, B.1.4.9).
+const TOO_LARGE: u16 = 0x0408;
+/// The bytes of a printer's requests waiting for the client's connection, at most: a request
+/// holds of it until the connection takes it, and the guest is read no further meanwhile, as
+/// for the USB devices (usb.rs). Its largest request (MAX_OPERATION) fits.
+const BUDGET: usize = MAX_IPP_MESSAGE;
+/// The budget a request needs to start: room for a fetch, whose URL is an IPP value (at most
+/// 65535 bytes).
+const START: usize = 128 * 1024;
+
+const STRING_MANUFACTURER: u8 = 1;
+const STRING_PRODUCT: u8 = 2;
+const STRING_SERIAL: u8 = 3;
+const STRING_PRINTER_UUID: u8 = 4;
+
+/// The vendor and product ids of the printers: QEMU's vendor id, as for the cameras.
+pub const VENDOR: u16 = 0x46f4;
+pub const PRODUCT: u16 = 0x0101;
+
+/// What the device says it is.
+#[derive(Clone, Debug)]
+pub struct Identity {
+    pub manufacturer: String,
+    pub model: String,
+    /// From the printer's uuid; none without one.
+    pub serial: Option<String>,
+    /// The IEEE 1284 device id, GET_DEVICE_ID's answer, without serial number.
+    pub device_id: String,
+    /// The printer's `printer-uuid`, empty if unknown.
+    pub uuid: String,
+}
+
+impl Identity {
+    /// The identity of the printer the client announced: its device id gives its make and
+    /// model, its uuid the serial number: the same printer is the same device in the guest,
+    /// from one session to the next. Without a uuid, no serial number: the guest knows the
+    /// device by the port it is on.
+    pub fn new(device_id: &str, uuid: &str) -> Result<Self, String> {
+        let device_id = ipp::device_id_without_serial(device_id);
+        let manufacturer = ipp::device_id_field(&device_id, &["MFG", "MANUFACTURER"])
+            .ok_or("the device id has no manufacturer (MFG)")?;
+        let model = ipp::device_id_field(&device_id, &["MDL", "MODEL"])
+            .ok_or("the device id has no model (MDL)")?;
+        let hex: String = uuid
+            .strip_prefix("urn:uuid:")
+            .unwrap_or(uuid)
+            .chars()
+            .filter(char::is_ascii_hexdigit)
+            .map(|c| c.to_ascii_uppercase())
+            .collect();
+        let serial = (hex.len() == 32).then_some(hex);
+        Ok(Self {
+            manufacturer,
+            model,
+            serial,
+            device_id,
+            uuid: uuid.to_owned(),
+        })
+    }
+}
+
+/// Bytes of the printer's budget an event holds until the client's connection takes it.
+#[derive(Debug, Default)]
+pub struct Held(Option<OwnedSemaphorePermit>);
+
+impl Held {
+    pub fn into_permit(self) -> Option<OwnedSemaphorePermit> {
+        self.0
+    }
+}
+
+/// Events are equal whatever they hold.
+impl PartialEq for Held {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+/// What the device asks of the client.
+#[derive(Debug, PartialEq)]
+pub enum Event {
+    Request {
+        exchange: u32,
+        operation: Vec<u8>,
+        document: bool,
+        held: Held,
+    },
+    Data {
+        exchange: u32,
+        data: Vec<u8>,
+        held: Held,
+    },
+    End {
+        exchange: u32,
+    },
+    Abort {
+        exchange: u32,
+    },
+    /// A file of the printer, at its real URL.
+    Fetch {
+        exchange: u32,
+        uri: String,
+        held: Held,
+    },
+}
+
+/// What the client answers.
+#[derive(Debug)]
+pub enum Command {
+    Response {
+        exchange: u32,
+        http_status: u32,
+        body: Vec<u8>,
+        error: String,
+        /// A fetched file's.
+        content_type: String,
+    },
+    Ack {
+        exchange: u32,
+        bytes: u32,
+    },
+    Abort {
+        exchange: u32,
+    },
+}
+
+/// The two IPP USB interfaces: bulk OUT and IN endpoints of each.
+const INTERFACES: [(u8, u8); 2] = [(0x01, 0x81), (0x02, 0x82)];
+
+fn device_descriptor(identity: &Identity) -> Vec<u8> {
+    let mut d = vec![18, 1];
+    d.extend_from_slice(&0x0200u16.to_le_bytes()); // USB 2.0
+    // The class is the interfaces'.
+    d.extend_from_slice(&[0, 0, 0, 64]);
+    d.extend_from_slice(&VENDOR.to_le_bytes());
+    d.extend_from_slice(&PRODUCT.to_le_bytes());
+    d.extend_from_slice(&0x0100u16.to_le_bytes());
+    let serial = if identity.serial.is_some() {
+        STRING_SERIAL
+    } else {
+        0
+    };
+    d.extend_from_slice(&[STRING_MANUFACTURER, STRING_PRODUCT, serial, 1]);
+    d
+}
+
+fn qualifier_descriptor() -> Vec<u8> {
+    let mut d = vec![10, 6];
+    d.extend_from_slice(&0x0200u16.to_le_bytes());
+    d.extend_from_slice(&[0, 0, 0, 64, 1, 0]);
+    d
+}
+
+/// The Device Info descriptor (4.3): release 1, one capabilities descriptor, the IPP Basic
+/// Capabilities: Print (bit 1, the least significant) only, no authentication; the IPP versions
+/// left to IPP (index 0), the printer's uuid in a string if known.
+fn device_info_descriptor(identity: &Identity) -> Vec<u8> {
+    let mut d = vec![0x0A, 0x21, 0x01, 0x01, 0x00, 0x04];
+    d.extend_from_slice(&0x0001u16.to_le_bytes());
+    let uuid = if identity.uuid.is_empty() {
+        0
+    } else {
+        STRING_PRINTER_UUID
+    };
+    d.extend_from_slice(&[0, uuid]);
+    d
+}
+
+fn configuration_descriptor(identity: &Identity) -> Vec<u8> {
+    let mut body = Vec::new();
+    for (number, (out, inp)) in INTERFACES.iter().enumerate() {
+        // Interface: Print class, Printers subclass, protocol 4 (IPP USB), at alternate 0.
+        body.extend_from_slice(&[9, 4, number as u8, 0, 2, 0x07, 0x01, 0x04, 0]);
+        body.extend(device_info_descriptor(identity));
+        for endpoint in [*out, *inp] {
+            body.extend_from_slice(&[7, 5, endpoint, 0x02]);
+            body.extend_from_slice(&BULK_MAX_PACKET.to_le_bytes());
+            body.push(0);
+        }
+    }
+    let total = (9 + body.len()) as u16;
+    let mut d = vec![9, 2];
+    d.extend_from_slice(&total.to_le_bytes());
+    // Two interfaces, configuration 1, self-powered, 2 mA.
+    d.extend_from_slice(&[INTERFACES.len() as u8, 1, 0, 0xC0, 1]);
+    d.extend(body);
+    d
+}
+
+fn ep_info() -> Vec<u8> {
+    let mut types = [255u8; 32];
+    let intervals = [0u8; 32];
+    let mut interfaces = [0u8; 32];
+    let mut max_packet = [0u16; 32];
+    for control in [0, 16] {
+        types[control] = 0;
+        max_packet[control] = 64;
+    }
+    for (number, (out, inp)) in INTERFACES.iter().enumerate() {
+        for endpoint in [*out, *inp] {
+            let at = usize::from(endpoint & 0x0F) + if endpoint & 0x80 != 0 { 16 } else { 0 };
+            types[at] = 2;
+            interfaces[at] = number as u8;
+            max_packet[at] = BULK_MAX_PACKET;
+        }
+    }
+    let mut body = Vec::with_capacity(160);
+    body.extend_from_slice(&types);
+    body.extend_from_slice(&intervals);
+    body.extend_from_slice(&interfaces);
+    for size in max_packet {
+        body.extend_from_slice(&size.to_le_bytes());
+    }
+    body
+}
+
+fn interface_info() -> Vec<u8> {
+    let mut body = (INTERFACES.len() as u32).to_le_bytes().to_vec();
+    let mut numbers = [0u8; 32];
+    let mut classes = [0u8; 32];
+    let mut subclasses = [0u8; 32];
+    let mut protocols = [0u8; 32];
+    for number in 0..INTERFACES.len() {
+        numbers[number] = number as u8;
+        classes[number] = 0x07;
+        subclasses[number] = 0x01;
+        protocols[number] = 0x04;
+    }
+    for array in [numbers, classes, subclasses, protocols] {
+        body.extend_from_slice(&array);
+    }
+    body
+}
+
+fn device_connect() -> Vec<u8> {
+    // High speed, the device descriptor's class.
+    let mut body = vec![2, 0, 0, 0];
+    body.extend_from_slice(&VENDOR.to_le_bytes());
+    body.extend_from_slice(&PRODUCT.to_le_bytes());
+    body.extend_from_slice(&0x0100u16.to_le_bytes());
+    body
+}
+
+// --- HTTP over the bulk pipes ---------------------------------------------------------------
+
+/// How a request's body comes.
+#[derive(Debug, PartialEq)]
+enum Framing {
+    /// `Content-Length`: this many bytes to come.
+    Length(usize),
+    /// Chunked: a chunk size line to read.
+    ChunkSize,
+    /// Chunked: this many bytes of the current chunk to come.
+    Chunk(usize),
+    /// Chunked: the CRLF after a chunk's data.
+    ChunkEnd,
+    /// Chunked: the trailers after the last chunk, up to an empty line: their bytes so far.
+    Trailers(usize),
+}
+
+/// What becomes of a request's body.
+#[derive(Debug, PartialEq)]
+enum Stage {
+    /// The IPP operation, until its end-of-attributes tag.
+    Operation,
+    /// The operation is whole: whether a document follows is not known yet.
+    Deciding,
+    /// The document, to the client.
+    Document,
+    /// The rest of the body is dropped: answered already, or not for the printer.
+    Discard,
+}
+
+/// One HTTP request of the guest, and what it becomes.
+struct Request {
+    /// The `Host` header's value, "localhost" if none.
+    host: String,
+    stage: Stage,
+    /// The exchange with the client, if the request goes to the printer.
+    exchange: Option<u32>,
+    /// It fetches a file of the printer, not an IPP request.
+    fetch: bool,
+    /// The body's IPP operation, as far as read.
+    operation: Vec<u8>,
+    /// Whether the client was sent the request: then it ends with a response or an abort.
+    sent: bool,
+    /// Document bytes sent, and acknowledged.
+    data_sent: u64,
+    data_acked: u64,
+    /// The HTTP response for the guest, once known, until it goes to the guest.
+    response: Option<Vec<u8>>,
+    /// The response went to the guest: the rest of the body, if any, is dropped.
+    answered: bool,
+}
+
+impl Request {
+    fn new(host: String, stage: Stage, exchange: Option<u32>) -> Self {
+        Self {
+            host,
+            stage,
+            exchange,
+            fetch: false,
+            operation: Vec::new(),
+            sent: false,
+            data_sent: 0,
+            data_acked: 0,
+            response: None,
+            answered: false,
+        }
+    }
+
+    /// A request answered here, `status`.
+    fn local(host: String, status: u32) -> Self {
+        let mut request = Self::new(host, Stage::Discard, None);
+        request.response = Some(http_response(&request.host, status, None));
+        request
+    }
+
+    /// Whether the client's answer is awaited.
+    fn awaited(&self) -> bool {
+        self.sent && !self.answered && self.response.is_none()
+    }
+
+    /// Answer the guest `status` in IPP itself, and drop the rest of the body.
+    fn answer_ipp(&mut self, status: u16) {
+        let body = ipp::status_response(&self.operation, status);
+        self.response = Some(http_response(&self.host, 200, Some((IPP_TYPE, &body))));
+        self.stage = Stage::Discard;
+    }
+
+    /// The printer did not answer: server-error-service-unavailable, or 503 to a fetch.
+    fn unavailable(&mut self) {
+        if self.fetch {
+            self.response = Some(http_response(&self.host, 503, None));
+            self.stage = Stage::Discard;
+        } else {
+            self.answer_ipp(ipp::SERVICE_UNAVAILABLE);
+        }
+    }
+}
+
+enum Phase {
+    Head,
+    Body(Framing, Request),
+    /// The body is read whole; the response awaited.
+    Waiting(Request),
+    /// The request's framing could not be read: the guest was answered 400, and what it writes
+    /// is dropped until it resets the interface (a USB link does not close).
+    Broken,
+}
+
+/// Why parsing stopped.
+#[derive(Debug, PartialEq)]
+enum Stop {
+    /// It needs more of the guest's bytes.
+    Input,
+    /// It waits for something else: the client, the guest reading the output, the budget.
+    Held,
+}
+
+/// How reading a body stopped.
+enum BodyStop {
+    More(Framing, Stop),
+    End,
+    /// The framing is wrong.
+    Broken,
+}
+
+const IPP_TYPE: &str = "application/ipp";
+
+/// An HTTP response: its status, and a body with its Content-Type.
+fn http_response(host: &str, status: u32, body: Option<(&str, &[u8])>) -> Vec<u8> {
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        501 => "Not Implemented",
+        503 => "Service Unavailable",
+        505 => "HTTP Version Not Supported",
+        _ => "",
+    };
+    let (kind, body) = match body {
+        Some((kind, body)) => (format!("Content-Type: {kind}\r\n"), body),
+        None => (String::new(), &[][..]),
+    };
+    // After a 400, the rest of what the guest sends is dropped: the connection is done with.
+    let close = if status == 400 {
+        "Connection: close\r\n"
+    } else {
+        ""
+    };
+    let mut out = format!(
+        "HTTP/1.1 {status} {reason}\r\nServer: {host}\r\n{close}{kind}Content-Length: {}\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    out.extend_from_slice(body);
+    out
+}
+
+/// A request target in origin form: an absolute one (RFC 9112, 3.2.2) loses its scheme and
+/// authority.
+fn origin_form(target: &str) -> String {
+    let Some((_, rest)) = target
+        .split_once("://")
+        .filter(|(scheme, _)| !scheme.contains('/'))
+    else {
+        return target.to_owned();
+    };
+    match rest.find(['/', '?']) {
+        Some(at) if rest[at..].starts_with('/') => rest[at..].to_owned(),
+        Some(at) => format!("/{}", &rest[at..]),
+        None => "/".to_owned(),
+    }
+}
+
+/// How a request's head frames its body (RFC 9112, 6.3).
+#[derive(Debug, PartialEq)]
+enum Framed {
+    Body(Framing),
+    /// A transfer coding other than chunked before chunked: 501 (RFC 9112, 6.1), the body
+    /// chunked still.
+    NotImplemented,
+    /// The length cannot be known: 400, and the connection is done with (RFC 9112, 6.3, 3 to 5).
+    Invalid,
+}
+
+/// The framing the `Content-Length` and `Transfer-Encoding` field values give, all their
+/// lines.
+fn framing(lengths: &[&str], codings: &[&str]) -> Framed {
+    if !codings.is_empty() {
+        // Both: handled as an error, and the connection closed (6.1, 6.3 item 3).
+        if !lengths.is_empty() {
+            return Framed::Invalid;
+        }
+        let codings: Vec<String> = codings
+            .iter()
+            .flat_map(|line| line.split(','))
+            .map(|coding| coding.trim().to_ascii_lowercase())
+            .filter(|coding| !coding.is_empty())
+            .collect();
+        return match codings.split_last() {
+            Some((last, [])) if last == "chunked" => Framed::Body(Framing::ChunkSize),
+            Some((last, others)) if last == "chunked" && !others.contains(last) => {
+                Framed::NotImplemented
+            }
+            // Chunked not the final coding, or twice (6.1): the length is not known.
+            _ => Framed::Invalid,
+        };
+    }
+    // A list of the same valid value stands for it (6.3 item 5).
+    let mut length = None;
+    for value in lengths.iter().flat_map(|line| line.split(',')) {
+        let value = value.trim_matches([' ', '\t']);
+        if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+            return Framed::Invalid;
+        }
+        let Ok(value) = value.parse::<usize>() else {
+            return Framed::Invalid;
+        };
+        if length.is_some_and(|length| length != value) {
+            return Framed::Invalid;
+        }
+        length = Some(value);
+    }
+    Framed::Body(Framing::Length(length.unwrap_or(0)))
+}
+
+/// A chunk-size line's size: `1*HEXDIG [ chunk-ext ]` (RFC 9112, 7.1, 7.1.1).
+fn chunk_size(line: &[u8]) -> Option<usize> {
+    let digits = line.iter().take_while(|b| b.is_ascii_hexdigit()).count();
+    let rest = line[digits..].trim_ascii_start();
+    if digits == 0 || !(rest.is_empty() || rest.starts_with(b";")) {
+        return None;
+    }
+    usize::from_str_radix(std::str::from_utf8(&line[..digits]).ok()?, 16).ok()
+}
+
+fn find(input: &[u8], what: &[u8]) -> Option<usize> {
+    input.windows(what.len()).position(|w| w == what)
+}
+
+/// One IPP USB interface: an HTTP/1.1 connection over its bulk pipes.
+struct Pipe {
+    /// Bulk OUT transfers not read yet: id, endpoint, data.
+    pending: VecDeque<(u64, Vec<u8>)>,
+    pending_bytes: usize,
+    /// Bytes of the transfers read, not parsed yet.
+    input: Vec<u8>,
+    phase: Phase,
+    output: VecDeque<u8>,
+    /// Bulk IN requests waiting for bytes: id, length.
+    waiting: VecDeque<(u64, usize)>,
+}
+
+/// What a pipe's parsing does besides its own state.
+struct Cx<'a> {
+    real: &'a Uri,
+    /// The printer's files the guest may fetch.
+    files: &'a Files,
+    exchanges: &'a AtomicU32,
+    events: &'a mut Vec<Event>,
+    /// The printer's bytes waiting for the client's connection take this budget.
+    budget: &'a Arc<Semaphore>,
+    /// Bytes of the budget the parsing waits for, if it does.
+    wanted: &'a mut usize,
+}
+
+impl Cx<'_> {
+    /// `n` bytes of the budget, if it has them; otherwise they are wanted.
+    fn hold(&mut self, n: usize) -> Option<Held> {
+        let n = n.min(BUDGET);
+        match self.budget.clone().try_acquire_many_owned(n as u32) {
+            Ok(held) => Some(Held(Some(held))),
+            Err(_) => {
+                *self.wanted = (*self.wanted).max(n);
+                None
+            }
+        }
+    }
+}
+
+impl Pipe {
+    fn new() -> Self {
+        Self {
+            pending: VecDeque::new(),
+            pending_bytes: 0,
+            input: Vec::new(),
+            phase: Phase::Head,
+            output: VecDeque::new(),
+            waiting: VecDeque::new(),
+        }
+    }
+
+    /// The guest reset the interface: its request in progress ends, and the bulk OUT
+    /// transfers not read yet are cancelled: their ids.
+    fn reset(&mut self, events: &mut Vec<Event>) -> Vec<u64> {
+        if let Some(exchange) = self.in_progress() {
+            events.push(Event::Abort { exchange });
+        }
+        self.input.clear();
+        self.phase = Phase::Head;
+        self.output.clear();
+        self.pending_bytes = 0;
+        self.pending.drain(..).map(|(id, _)| id).collect()
+    }
+
+    /// The exchange of the request in progress the client still answers, if any.
+    fn in_progress(&self) -> Option<u32> {
+        match &self.phase {
+            Phase::Body(_, r) | Phase::Waiting(r) if r.awaited() => r.exchange,
+            _ => None,
+        }
+    }
+
+    fn request_mut(&mut self, exchange: u32) -> Option<&mut Request> {
+        match &mut self.phase {
+            Phase::Body(_, r) | Phase::Waiting(r) if r.exchange == Some(exchange) => Some(r),
+            _ => None,
+        }
+    }
+
+    /// Read the transfers and parse what they bring, as far as the requests allow: the bulk
+    /// OUT transfers completed, for the guest. A transfer is read whenever the parsing needs
+    /// more bytes, and ahead of it up to READ_AHEAD bytes when it waits for something else.
+    fn pump(&mut self, cx: &mut Cx, completed: &mut Vec<(u64, usize)>) {
+        loop {
+            if self.parse(cx) == Stop::Held && self.input.len() >= READ_AHEAD {
+                return;
+            }
+            let Some((id, data)) = self.pending.pop_front() else {
+                return;
+            };
+            self.pending_bytes -= data.len();
+            completed.push((id, data.len()));
+            self.input.extend_from_slice(&data);
+        }
+    }
+
+    /// Give the guest the request's response, if known.
+    fn respond(&mut self, request: &mut Request) {
+        if let Some(response) = request.response.take() {
+            self.output.extend(response);
+            request.answered = true;
+        }
+    }
+
+    /// The framing is lost: 400 (RFC 9112, 6.3), and the guest's bytes dropped until it resets
+    /// the interface. The client no longer answers the request.
+    fn broken(&mut self, host: &str, request: Option<&Request>, cx: &mut Cx) {
+        warn!("an HTTP request's framing is wrong: the rest is dropped until the guest resets");
+        if let Some(exchange) = request.filter(|r| r.awaited()).and_then(|r| r.exchange) {
+            cx.events.push(Event::Abort { exchange });
+        }
+        self.output.extend(http_response(host, 400, None));
+        self.phase = Phase::Broken;
+    }
+
+    /// Parse the input as far as it goes.
+    fn parse(&mut self, cx: &mut Cx) -> Stop {
+        loop {
+            match std::mem::replace(&mut self.phase, Phase::Head) {
+                Phase::Broken => {
+                    self.input.clear();
+                    self.phase = Phase::Broken;
+                    return Stop::Input;
+                }
+                Phase::Head => {
+                    // No next request while the guest has not read enough of the responses,
+                    // nor while the budget could not take the next exchange's start.
+                    if self.output.len() > MAX_OUTPUT {
+                        return Stop::Held;
+                    }
+                    if cx.budget.available_permits() < START {
+                        *cx.wanted = (*cx.wanted).max(START);
+                        return Stop::Held;
+                    }
+                    let end = find(&self.input, b"\r\n\r\n");
+                    if end.map_or(self.input.len(), |end| end + 4) > MAX_HEAD {
+                        warn!("an HTTP head over {MAX_HEAD} bytes");
+                        self.broken("localhost", None, cx);
+                        continue;
+                    }
+                    let Some(end) = end else {
+                        return Stop::Input;
+                    };
+                    let text = String::from_utf8_lossy(&self.input[..end]).into_owned();
+                    self.input.drain(..end + 4);
+                    self.head(&text, cx);
+                }
+                Phase::Body(framing, mut request) => {
+                    // A response before the body's end goes as it comes.
+                    self.respond(&mut request);
+                    match self.body(framing, &mut request, cx) {
+                        BodyStop::More(framing, stop) => {
+                            self.phase = Phase::Body(framing, request);
+                            return stop;
+                        }
+                        BodyStop::End => {
+                            if finish(&mut request, cx) {
+                                self.phase = Phase::Waiting(request);
+                            } else {
+                                // The budget did not take it: ended, again later.
+                                self.phase = Phase::Body(Framing::Length(0), request);
+                                return Stop::Held;
+                            }
+                        }
+                        BodyStop::Broken => {
+                            let host = request.host.clone();
+                            self.broken(&host, Some(&request), cx);
+                        }
+                    }
+                }
+                Phase::Waiting(mut request) => {
+                    self.respond(&mut request);
+                    if !request.answered {
+                        self.phase = Phase::Waiting(request);
+                        return Stop::Held;
+                    }
+                }
+            }
+        }
+    }
+
+    /// A request's head: the phase it starts.
+    fn head(&mut self, text: &str, cx: &mut Cx) {
+        let mut lines = text.split("\r\n");
+        let line = lines.next().unwrap_or_default();
+        let mut parts = line.split(' ');
+        let (method, path, version) = (
+            parts.next().unwrap_or_default(),
+            parts.next().unwrap_or_default(),
+            parts.next().unwrap_or_default(),
+        );
+        let (mut host, mut lengths, mut codings, mut continues) =
+            (String::new(), Vec::new(), Vec::new(), false);
+        for header in lines {
+            let Some((key, value)) = header.split_once(':') else {
+                continue;
+            };
+            let value = value.trim();
+            match key.trim().to_ascii_lowercase().as_str() {
+                "host" => host = value.to_owned(),
+                "content-length" => lengths.push(value),
+                "transfer-encoding" => codings.push(value),
+                "expect" => continues = value.eq_ignore_ascii_case("100-continue"),
+                _ => {}
+            }
+        }
+        if host.is_empty() {
+            host = "localhost".into();
+        }
+        let framed = framing(&lengths, &codings);
+        debug!(request = line, host, ?framed, "HTTP request");
+        let http11 = version == "HTTP/1.1";
+        let framing = match framed {
+            // HTTP/1.0 with a transfer coding: its framing is faulty (RFC 9112, 6.1).
+            _ if !http11 && !codings.is_empty() => {
+                self.output.extend(http_response(&host, 505, None));
+                self.phase = Phase::Broken;
+                return;
+            }
+            Framed::Invalid => {
+                self.broken(&host, None, cx);
+                return;
+            }
+            Framed::NotImplemented => {
+                self.phase = Phase::Body(Framing::ChunkSize, Request::local(host, 501));
+                return;
+            }
+            Framed::Body(framing) if !http11 => {
+                self.phase = Phase::Body(framing, Request::local(host, 505));
+                return;
+            }
+            Framed::Body(framing) => framing,
+        };
+        if continues {
+            self.output.extend(b"HTTP/1.1 100 Continue\r\n\r\n");
+        }
+        let path = origin_form(path);
+        let for_printer = method == "POST"
+            && path
+                .strip_prefix(ipp::GUEST_PATH)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?']));
+        if method == "GET"
+            && let Some(url) = cx.files.url(&path)
+        {
+            // Within START, which parse saw the budget had.
+            let Some(held) = cx.hold(url.len() + 64) else {
+                self.phase = Phase::Body(framing, Request::local(host, 503));
+                return;
+            };
+            let exchange = cx.exchanges.fetch_add(1, Ordering::Relaxed);
+            info!(path, exchange, "printer file");
+            cx.events.push(Event::Fetch {
+                exchange,
+                uri: url.to_owned(),
+                held,
+            });
+            let mut request = Request::new(host, Stage::Discard, Some(exchange));
+            request.fetch = true;
+            request.sent = true;
+            self.phase = Phase::Body(framing, request);
+            return;
+        }
+        if !for_printer {
+            debug!(method, path, "HTTP request: not found");
+            self.phase = Phase::Body(framing, Request::local(host, 404));
+            return;
+        }
+        let exchange = cx.exchanges.fetch_add(1, Ordering::Relaxed);
+        self.phase = Phase::Body(
+            framing,
+            Request::new(host, Stage::Operation, Some(exchange)),
+        );
+    }
+
+    /// Read the body: the framing left and why it stopped, its end, or a framing error.
+    fn body(&mut self, mut framing: Framing, request: &mut Request, cx: &mut Cx) -> BodyStop {
+        loop {
+            framing = match framing {
+                Framing::Length(0) => return BodyStop::End,
+                Framing::Length(left) | Framing::Chunk(left) => {
+                    if self.input.is_empty() {
+                        return BodyStop::More(framing, Stop::Input);
+                    }
+                    let n = left.min(self.input.len());
+                    let taken = feed(request, &self.input[..n], cx);
+                    self.input.drain(..taken);
+                    let rest = left - taken;
+                    let next = match framing {
+                        Framing::Length(_) => Framing::Length(rest),
+                        _ if rest == 0 => Framing::ChunkEnd,
+                        _ => Framing::Chunk(rest),
+                    };
+                    if taken < n {
+                        // The request takes no more for now.
+                        return BodyStop::More(next, Stop::Held);
+                    }
+                    next
+                }
+                Framing::ChunkEnd => match self.input.get(..2) {
+                    None => return BodyStop::More(Framing::ChunkEnd, Stop::Input),
+                    Some(b"\r\n") => {
+                        self.input.drain(..2);
+                        Framing::ChunkSize
+                    }
+                    Some(_) => return BodyStop::Broken,
+                },
+                Framing::ChunkSize => {
+                    let end = find(&self.input, b"\r\n");
+                    if end.unwrap_or(self.input.len()) > MAX_LINE {
+                        return BodyStop::Broken;
+                    }
+                    let Some(end) = end else {
+                        return BodyStop::More(Framing::ChunkSize, Stop::Input);
+                    };
+                    let Some(size) = chunk_size(&self.input[..end]) else {
+                        return BodyStop::Broken;
+                    };
+                    self.input.drain(..end + 2);
+                    if size == 0 {
+                        Framing::Trailers(0)
+                    } else {
+                        Framing::Chunk(size)
+                    }
+                }
+                Framing::Trailers(seen) => {
+                    let end = find(&self.input, b"\r\n");
+                    if seen + end.unwrap_or(self.input.len()) > MAX_HEAD {
+                        return BodyStop::Broken;
+                    }
+                    let Some(end) = end else {
+                        return BodyStop::More(Framing::Trailers(seen), Stop::Input);
+                    };
+                    self.input.drain(..end + 2);
+                    // The empty line ends them.
+                    if end == 0 {
+                        return BodyStop::End;
+                    }
+                    Framing::Trailers(seen + end + 2)
+                }
+            };
+        }
+    }
+}
+
+/// Body bytes of `request`: how many it takes.
+fn feed(request: &mut Request, bytes: &[u8], cx: &mut Cx) -> usize {
+    let mut taken = 0;
+    while taken < bytes.len() {
+        let rest = &bytes[taken..];
+        match request.stage {
+            Stage::Discard => return bytes.len(),
+            Stage::Operation => {
+                let before = request.operation.len();
+                request.operation.extend_from_slice(rest);
+                match ipp::operation_length(&request.operation) {
+                    Some(length) => {
+                        request.operation.truncate(length);
+                        taken += length - before;
+                        operation_read(request, cx);
+                    }
+                    None => {
+                        if request.operation.len() > MAX_OPERATION {
+                            warn!("an IPP operation over {MAX_OPERATION} bytes");
+                            request.answer_ipp(TOO_LARGE);
+                        }
+                        return bytes.len();
+                    }
+                }
+            }
+            Stage::Deciding => {
+                if !send_request(request, true, cx) {
+                    return taken;
+                }
+                request.stage = Stage::Document;
+            }
+            Stage::Document => {
+                let room = (u64::from(IPP_WINDOW) + request.data_acked)
+                    .saturating_sub(request.data_sent) as usize;
+                let n = rest.len().min(room).min(DATA_PIECE);
+                if n == 0 {
+                    return taken;
+                }
+                let Some(held) = cx.hold(n) else {
+                    return taken;
+                };
+                cx.events.push(Event::Data {
+                    exchange: request.exchange.unwrap_or_default(),
+                    data: rest[..n].to_vec(),
+                    held,
+                });
+                request.data_sent += n as u64;
+                taken += n;
+            }
+        }
+    }
+    taken
+}
+
+/// The operation is whole: rewritten for the printer, or answered here if it is no IPP.
+fn operation_read(request: &mut Request, cx: &mut Cx) {
+    match ipp::parse(&request.operation) {
+        Ok(mut message) => {
+            Names {
+                real: cx.real,
+                host: &request.host,
+            }
+            .request_to_real(&mut message);
+            info!(
+                operation = format!("{:#06x}", message.code),
+                exchange = request.exchange,
+                "IPP request"
+            );
+            request.operation = ipp::encode(&message);
+            if request.operation.len() > MAX_OPERATION {
+                // Grown by the rewriting.
+                warn!("an IPP operation over {MAX_OPERATION} bytes");
+                request.answer_ipp(TOO_LARGE);
+                return;
+            }
+            request.stage = Stage::Deciding;
+        }
+        Err(e) => {
+            warn!(error = %format!("{e:#}"), "IPP request not understood");
+            // client-error-bad-request (RFC 8011, B.1.4.1).
+            request.answer_ipp(0x0400);
+        }
+    }
+}
+
+/// Send the client the request, if the budget takes it.
+fn send_request(request: &mut Request, document: bool, cx: &mut Cx) -> bool {
+    let Some(exchange) = request.exchange else {
+        return true;
+    };
+    let Some(held) = cx.hold(request.operation.len() + 64) else {
+        return false;
+    };
+    cx.events.push(Event::Request {
+        exchange,
+        operation: request.operation.clone(),
+        document,
+        held,
+    });
+    request.sent = true;
+    true
+}
+
+/// The body ended: false if the budget could not take what it sends the client.
+fn finish(request: &mut Request, cx: &mut Cx) -> bool {
+    match request.stage {
+        Stage::Operation => request.answer_ipp(0x0400),
+        Stage::Deciding => {
+            if !send_request(request, false, cx) {
+                return false;
+            }
+            request.stage = Stage::Discard;
+        }
+        Stage::Document => {
+            if let Some(exchange) = request.exchange {
+                cx.events.push(Event::End { exchange });
+            }
+            request.stage = Stage::Discard;
+        }
+        Stage::Discard => {}
+    }
+    true
+}
+
+// --- the device -----------------------------------------------------------------------------
+
+struct Device {
+    identity: Identity,
+    real: Uri,
+    /// The printer's files its responses named.
+    files: Files,
+    exchanges: Arc<AtomicU32>,
+    /// The printer's bytes waiting for the client's connection hold of it (BUDGET).
+    budget: Arc<Semaphore>,
+    /// Bytes of the budget the parsing waits for, if it does.
+    wanted: usize,
+    ids64: bool,
+    configuration: u8,
+    pipes: [Pipe; 2],
+    events: Vec<Event>,
+    /// Packets for the guest besides the answer to the one handled.
+    packets: Vec<Vec<u8>>,
+}
+
+impl Device {
+    fn new(identity: Identity, real: Uri, exchanges: Arc<AtomicU32>) -> Self {
+        Self {
+            identity,
+            real,
+            files: Files::default(),
+            exchanges,
+            budget: Arc::new(Semaphore::new(BUDGET)),
+            wanted: 0,
+            ids64: false,
+            configuration: 0,
+            pipes: [Pipe::new(), Pipe::new()],
+            events: Vec::new(),
+            packets: Vec::new(),
+        }
+    }
+
+    /// Whether the guest's packets are read: not while too many bytes wait (MAX_PENDING).
+    fn reads(&self) -> bool {
+        self.pipes.iter().map(|p| p.pending_bytes).sum::<usize>() < MAX_PENDING
+    }
+
+    fn out(&self, kind: u32, id: u64, body: &[u8]) -> Vec<u8> {
+        encode(kind, id, self.ids64, body)
+    }
+
+    fn describe(&self) -> Vec<Vec<u8>> {
+        vec![
+            self.out(packet::EP_INFO, 0, &ep_info()),
+            self.out(packet::INTERFACE_INFO, 0, &interface_info()),
+            self.out(packet::DEVICE_CONNECT, 0, &device_connect()),
+        ]
+    }
+
+    fn pipe_of(endpoint: u8) -> Option<usize> {
+        INTERFACES
+            .iter()
+            .position(|(out, inp)| *out == endpoint || *inp == endpoint)
+    }
+
+    /// Reset pipe `pipe`, or all: its transfers not read yet complete as cancelled.
+    fn reset(&mut self, pipe: Option<usize>) {
+        for n in 0..self.pipes.len() {
+            if pipe.is_none_or(|only| only == n) {
+                for id in self.pipes[n].reset(&mut self.events) {
+                    let cancelled = self.bulk(INTERFACES[n].0, id, status::CANCELLED, &[]);
+                    self.packets.push(cancelled);
+                }
+            }
+        }
+    }
+
+    /// Read what pipe `n` can, and answer its waiting transfers: those IN first, as what they
+    /// take may let the parsing on.
+    fn pump(&mut self, n: usize) -> Vec<Vec<u8>> {
+        let mut out = self.serve(n);
+        let mut completed = Vec::new();
+        let mut cx = Cx {
+            real: &self.real,
+            files: &self.files,
+            exchanges: &self.exchanges,
+            events: &mut self.events,
+            budget: &self.budget,
+            wanted: &mut self.wanted,
+        };
+        self.pipes[n].pump(&mut cx, &mut completed);
+        let endpoint = INTERFACES[n].0;
+        out.extend(
+            completed
+                .into_iter()
+                .map(|(id, length)| self.bulk_written(endpoint, id, length)),
+        );
+        out.extend(self.serve(n));
+        out
+    }
+
+    /// The budget has the bytes wanted: both pipes go on.
+    fn budget_freed(&mut self) -> Vec<Vec<u8>> {
+        self.wanted = 0;
+        let mut out = self.pump(0);
+        out.extend(self.pump(1));
+        out
+    }
+
+    fn packet(&mut self, packet: Packet) -> Result<Vec<Vec<u8>>> {
+        let id = packet.id;
+        let body = packet.body;
+        let byte = |i: usize| body.get(i).copied().unwrap_or(0);
+        Ok(match packet.kind {
+            packet::HELLO => self.describe(),
+            packet::RESET => {
+                self.reset(None);
+                Vec::new()
+            }
+            packet::SET_CONFIGURATION => {
+                self.reset(None);
+                let ok = byte(0) <= 1;
+                if ok {
+                    self.configuration = byte(0);
+                }
+                let status = if ok { status::SUCCESS } else { status::STALL };
+                vec![self.out(
+                    packet::CONFIGURATION_STATUS,
+                    id,
+                    &[status, self.configuration],
+                )]
+            }
+            packet::GET_CONFIGURATION => vec![self.out(
+                packet::CONFIGURATION_STATUS,
+                id,
+                &[status::SUCCESS, self.configuration],
+            )],
+            packet::SET_ALT_SETTING => {
+                let (interface, alt) = (byte(0), byte(1));
+                let ok = usize::from(interface) < INTERFACES.len() && alt == 0;
+                if ok {
+                    self.reset(Some(usize::from(interface)));
+                }
+                let status = if ok { status::SUCCESS } else { status::STALL };
+                vec![self.out(packet::ALT_SETTING_STATUS, id, &[status, interface, 0])]
+            }
+            packet::GET_ALT_SETTING => vec![self.out(
+                packet::ALT_SETTING_STATUS,
+                id,
+                &[status::SUCCESS, byte(0), 0],
+            )],
+            packet::START_ISO_STREAM | packet::STOP_ISO_STREAM => {
+                vec![self.out(packet::ISO_STREAM_STATUS, id, &[status::INVAL, byte(0)])]
+            }
+            packet::START_INTERRUPT_RECEIVING | packet::STOP_INTERRUPT_RECEIVING => vec![self.out(
+                packet::INTERRUPT_RECEIVING_STATUS,
+                id,
+                &[status::INVAL, byte(0)],
+            )],
+            packet::ALLOC_BULK_STREAMS | packet::FREE_BULK_STREAMS => {
+                let mut reply = body.get(..4).unwrap_or(&[0; 4]).to_vec();
+                reply.extend_from_slice(&[0, 0, 0, 0, status::INVAL]);
+                vec![self.out(packet::BULK_STREAMS_STATUS, id, &reply)]
+            }
+            packet::CANCEL_DATA_PACKET => {
+                let mut out = Vec::new();
+                for (n, (out_ep, in_ep)) in INTERFACES.iter().enumerate() {
+                    let pipe = &mut self.pipes[n];
+                    if let Some(at) = pipe.waiting.iter().position(|(w, _)| *w == id) {
+                        pipe.waiting.remove(at);
+                        out.push(self.bulk(*in_ep, id, status::CANCELLED, &[]));
+                    } else if let Some(at) = pipe.pending.iter().position(|(p, _)| *p == id) {
+                        // Not read yet: the guest takes it back.
+                        if let Some((_, data)) = pipe.pending.remove(at) {
+                            pipe.pending_bytes -= data.len();
+                        }
+                        out.push(self.bulk(*out_ep, id, status::CANCELLED, &[]));
+                    }
+                }
+                out
+            }
+            packet::FILTER_REJECT => bail!("the usb-guest's filter rejected the printer"),
+            packet::CONTROL_PACKET => vec![self.control(id, &body)],
+            packet::BULK_PACKET => {
+                if body.len() < 10 {
+                    bail!("short usbredir bulk packet");
+                }
+                let endpoint = body[0];
+                let length = usize::from(u16::from_le_bytes([body[2], body[3]]))
+                    | usize::from(u16::from_le_bytes([body[8], body[9]])) << 16;
+                let Some(n) = Self::pipe_of(endpoint).filter(|_| self.configuration == 1) else {
+                    return Ok(vec![self.bulk(endpoint, id, status::STALL, &[])]);
+                };
+                let pipe = &mut self.pipes[n];
+                if endpoint & 0x80 == 0 {
+                    let data = body[10..].to_vec();
+                    pipe.pending_bytes += data.len();
+                    pipe.pending.push_back((id, data));
+                    self.pump(n)
+                } else if pipe.waiting.len() >= MAX_REQUESTS {
+                    vec![self.bulk(endpoint, id, status::STALL, &[])]
+                } else {
+                    pipe.waiting.push_back((id, length));
+                    // What it takes may let the next request in (MAX_OUTPUT).
+                    self.pump(n)
+                }
+            }
+            other => {
+                debug!(kind = other, "usbredir packet ignored");
+                Vec::new()
+            }
+        })
+    }
+
+    /// A command of the client: the packets it makes for the guest.
+    fn command(&mut self, command: Command) -> Result<Vec<Vec<u8>>> {
+        let exchange = match &command {
+            Command::Response { exchange, .. }
+            | Command::Ack { exchange, .. }
+            | Command::Abort { exchange } => *exchange,
+        };
+        let Some(n) = self
+            .pipes
+            .iter_mut()
+            .position(|p| p.request_mut(exchange).is_some())
+        else {
+            debug!(exchange, "IPP answer for no request");
+            return Ok(Vec::new());
+        };
+        let Some(request) = self.pipes[n].request_mut(exchange) else {
+            return Ok(Vec::new());
+        };
+        match command {
+            Command::Ack { bytes, .. } => {
+                request.data_acked = (request.data_acked + u64::from(bytes)).min(request.data_sent)
+            }
+            _ if request.response.is_some() || request.answered => {}
+            Command::Response {
+                http_status,
+                body,
+                error,
+                content_type,
+                ..
+            } => {
+                if !error.is_empty() {
+                    warn!(exchange, error, "the printer did not answer");
+                    request.unavailable();
+                } else if request.fetch {
+                    info!(
+                        exchange,
+                        http_status,
+                        bytes = body.len(),
+                        "printer file fetched"
+                    );
+                    // A header value: no control characters (RFC 9110, 5.5).
+                    let kind = match content_type.as_str() {
+                        "" => "application/octet-stream",
+                        kind if kind.chars().any(char::is_control) => "application/octet-stream",
+                        kind => kind,
+                    };
+                    request.response = Some(http_response(
+                        &request.host,
+                        http_status,
+                        Some((kind, &body)),
+                    ));
+                    request.stage = Stage::Discard;
+                } else if http_status == 200 {
+                    let body = match ipp::parse(&body) {
+                        Ok(mut message) => {
+                            Names {
+                                real: &self.real,
+                                host: &request.host,
+                            }
+                            .response_to_guest(&mut message, &mut self.files);
+                            info!(
+                                exchange,
+                                status = format!("{:#06x}", message.code),
+                                "IPP response"
+                            );
+                            ipp::encode(&message)
+                        }
+                        Err(e) => {
+                            warn!(exchange, error = %format!("{e:#}"), "IPP response not understood: given as it is");
+                            body
+                        }
+                    };
+                    request.response =
+                        Some(http_response(&request.host, 200, Some((IPP_TYPE, &body))));
+                    request.stage = Stage::Discard;
+                } else {
+                    info!(exchange, http_status, "HTTP error of the printer");
+                    request.response = Some(http_response(&request.host, http_status, None));
+                    request.stage = Stage::Discard;
+                }
+            }
+            Command::Abort { .. } => {
+                info!(exchange, "IPP request aborted by the client");
+                request.unavailable();
+            }
+        }
+        Ok(self.pump(n))
+    }
+
+    /// Answer the waiting bulk IN requests of pipe `n` with the bytes it has to send.
+    fn serve(&mut self, n: usize) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        let endpoint = INTERFACES[n].1;
+        while !self.pipes[n].output.is_empty() {
+            let Some((id, length)) = self.pipes[n].waiting.pop_front() else {
+                break;
+            };
+            let take = length.min(self.pipes[n].output.len());
+            let data: Vec<u8> = self.pipes[n].output.drain(..take).collect();
+            out.push(self.bulk(endpoint, id, status::SUCCESS, &data));
+        }
+        out
+    }
+
+    fn bulk(&self, endpoint: u8, id: u64, status: u8, data: &[u8]) -> Vec<u8> {
+        let mut body = bulk_header(endpoint, status, data.len());
+        body.extend_from_slice(data);
+        self.out(packet::BULK_PACKET, id, &body)
+    }
+
+    /// A bulk OUT transfer read whole: its length, no data.
+    fn bulk_written(&self, endpoint: u8, id: u64, length: usize) -> Vec<u8> {
+        self.out(
+            packet::BULK_PACKET,
+            id,
+            &bulk_header(endpoint, status::SUCCESS, length),
+        )
+    }
+
+    fn control(&mut self, id: u64, body: &[u8]) -> Vec<u8> {
+        if body.len() < 10 {
+            let mut header = body.to_vec();
+            header.resize(10, 0);
+            header[3] = status::INVAL;
+            return self.out(packet::CONTROL_PACKET, id, &header);
+        }
+        let (request, request_type) = (body[1], body[2]);
+        let value = u16::from_le_bytes([body[4], body[5]]);
+        let index = u16::from_le_bytes([body[6], body[7]]);
+        let length = usize::from(u16::from_le_bytes([body[8], body[9]]));
+        let data_length = body.len() - 10;
+        let answer: Option<Vec<u8>> = if request_type & 0x80 != 0 {
+            self.control_in(request_type, request, value, index)
+                .map(|mut d| {
+                    d.truncate(length);
+                    d
+                })
+        } else {
+            self.control_out(request_type, request, index)
+                .then(Vec::new)
+        };
+        debug!(
+            request_type,
+            request,
+            value,
+            index,
+            length,
+            ok = answer.is_some(),
+            "control transfer"
+        );
+        let mut header = body[..10].to_vec();
+        match &answer {
+            Some(read) => {
+                header[3] = status::SUCCESS;
+                let done = if request_type & 0x80 != 0 {
+                    read.len()
+                } else {
+                    data_length
+                };
+                header[8..10].copy_from_slice(&(done as u16).to_le_bytes());
+            }
+            None => {
+                header[3] = status::STALL;
+                header[8..10].copy_from_slice(&0u16.to_le_bytes());
+            }
+        }
+        if let Some(read) = answer {
+            header.extend_from_slice(&read);
+        }
+        self.out(packet::CONTROL_PACKET, id, &header)
+    }
+
+    fn control_in(&self, request_type: u8, request: u8, value: u16, index: u16) -> Option<Vec<u8>> {
+        let identity = &self.identity;
+        match (request_type, request) {
+            (0x80, 0) => Some(vec![1, 0]), // self-powered
+            (0x81 | 0x82, 0) => Some(vec![0, 0]),
+            (0x80 | 0x81, 6) => {
+                let [kind, which] = value.to_be_bytes();
+                let descriptor = match kind {
+                    1 => Some(device_descriptor(identity)),
+                    2 => Some(configuration_descriptor(identity)),
+                    3 => match which {
+                        0 => Some(vec![4, 3, 0x09, 0x04]),
+                        STRING_MANUFACTURER => Some(string_descriptor(&identity.manufacturer)),
+                        STRING_PRODUCT => Some(string_descriptor(&identity.model)),
+                        STRING_SERIAL => identity.serial.as_deref().map(string_descriptor),
+                        STRING_PRINTER_UUID if !identity.uuid.is_empty() => {
+                            Some(string_descriptor(&identity.uuid))
+                        }
+                        _ => None,
+                    },
+                    6 => Some(qualifier_descriptor()),
+                    0x21 => Some(device_info_descriptor(identity)),
+                    _ => None,
+                };
+                if descriptor.is_none() {
+                    debug!(kind, which, "descriptor not given");
+                }
+                descriptor
+            }
+            // Printer class, GET_DEVICE_ID: the 1284 device id after its length, big endian,
+            // the length's two bytes included. wIndex: the interface in its high byte.
+            (0xA1, 0) if usize::from(index >> 8) < INTERFACES.len() => {
+                let id = identity.device_id.as_bytes();
+                let mut d = ((id.len() + 2) as u16).to_be_bytes().to_vec();
+                d.extend_from_slice(id);
+                Some(d)
+            }
+            // GET_PORT_STATUS: selected, no error, paper not empty.
+            (0xA1, 1) => Some(vec![0x18]),
+            _ => None,
+        }
+    }
+
+    fn control_out(&mut self, request_type: u8, request: u8, index: u16) -> bool {
+        match (request_type, request) {
+            // CLEAR_FEATURE, SET_FEATURE.
+            (0x00..=0x02, 1 | 3) => true,
+            // Printer class, SOFT_RESET: of the interface in wIndex's low byte. Recipient
+            // interface (0x21), or other (0x23) as Linux's usblp sends it.
+            (0x21 | 0x23, 2) => {
+                let interface = usize::from(index as u8);
+                if interface < INTERFACES.len() {
+                    self.reset(Some(interface));
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+fn bulk_header(endpoint: u8, status: u8, length: usize) -> Vec<u8> {
+    let length = length as u32;
+    let mut body = vec![endpoint, status];
+    body.extend_from_slice(&(length as u16).to_le_bytes());
+    body.extend_from_slice(&0u32.to_le_bytes());
+    body.extend_from_slice(&((length >> 16) as u16).to_le_bytes());
+    body
+}
+
+/// Play the printer on a usb-redir slot's `stream` until the slot closes: what it asks of the
+/// client goes to `events`, the client's answers come in `commands`. `exchanges` numbers the
+/// exchanges of all the viewer's printers.
+pub async fn run(
+    mut stream: UnixStream,
+    identity: Identity,
+    real: Uri,
+    exchanges: Arc<AtomicU32>,
+    mut commands: mpsc::UnboundedReceiver<Command>,
+    events: impl Fn(Event),
+) -> Result<()> {
+    let mut device = Device::new(identity, real, exchanges);
+    let budget = device.budget.clone();
+    stream.write_all(&hello()).await?;
+    let mut buffer = Vec::new();
+    let mut chunk = vec![0u8; 256 * 1024];
+    let ended = async {
+        loop {
+            let out = tokio::select! {
+                read = stream.read(&mut chunk), if device.reads() => {
+                    let n = read?;
+                    if n == 0 {
+                        return Ok(());
+                    }
+                    buffer.extend_from_slice(&chunk[..n]);
+                    let mut out = Vec::new();
+                    for packet in take_packets(&mut buffer, &mut device.ids64, OUR_CAPS, MAX_PACKET)? {
+                        out.extend(device.packet(packet)?);
+                    }
+                    out
+                }
+                Some(command) = commands.recv() => device.command(command)?,
+                // The bytes the parsing waits for are back: the permits only tell it.
+                Ok(_) = budget.clone().acquire_many_owned(device.wanted as u32), if device.wanted > 0 => {
+                    device.budget_freed()
+                }
+                // The client went while the guest's packets wait: nothing would read them.
+                else => return Ok(()),
+            };
+            for event in device.events.drain(..) {
+                events(event);
+            }
+            let packets = std::mem::take(&mut device.packets);
+            for packet in packets.into_iter().chain(out) {
+                stream.write_all(&packet).await?;
+            }
+        }
+    }
+    .await;
+    // What the client still answers is no longer awaited.
+    let mut left = Vec::new();
+    device.reset(None);
+    left.append(&mut device.events);
+    for event in left {
+        events(event);
+    }
+    ended
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ipp::{Attribute, Group, Message, tag};
+    use super::*;
+
+    fn request(code: u16, data: &[u8]) -> Vec<u8> {
+        ipp::encode(&Message {
+            version: (2, 0),
+            code,
+            request_id: 7,
+            groups: vec![Group {
+                tag: tag::OPERATION,
+                attributes: vec![
+                    Attribute::new(tag::CHARSET, "attributes-charset", b"utf-8"),
+                    Attribute::new(tag::LANGUAGE, "attributes-natural-language", b"en"),
+                    Attribute::new(tag::URI, "printer-uri", b"ipp://localhost:60000/ipp/print"),
+                ],
+            }],
+            data: data.to_vec(),
+        })
+    }
+
+    struct Test {
+        pipe: Pipe,
+        real: Uri,
+        files: Files,
+        exchanges: AtomicU32,
+        events: Vec<Event>,
+        completed: Vec<(u64, usize)>,
+        budget: Arc<Semaphore>,
+        wanted: usize,
+    }
+
+    impl Test {
+        fn new() -> Self {
+            Self {
+                pipe: Pipe::new(),
+                real: Uri::parse("ipps://printer.local:443/ipp/print").unwrap(),
+                files: Files::default(),
+                exchanges: AtomicU32::new(1),
+                events: Vec::new(),
+                completed: Vec::new(),
+                budget: Arc::new(Semaphore::new(BUDGET)),
+                wanted: 0,
+            }
+        }
+
+        fn write(&mut self, id: u64, bytes: &[u8]) {
+            self.pipe.pending_bytes += bytes.len();
+            self.pipe.pending.push_back((id, bytes.to_vec()));
+            self.pump();
+        }
+
+        fn pump(&mut self) {
+            let mut cx = Cx {
+                real: &self.real,
+                files: &self.files,
+                exchanges: &self.exchanges,
+                events: &mut self.events,
+                budget: &self.budget,
+                wanted: &mut self.wanted,
+            };
+            self.pipe.pump(&mut cx, &mut self.completed);
+        }
+
+        fn output(&mut self) -> String {
+            let out: Vec<u8> = self.pipe.output.drain(..).collect();
+            String::from_utf8_lossy(&out).into_owned()
+        }
+
+        fn answer(&mut self, exchange: u32, body: Vec<u8>) {
+            let request = self.pipe.request_mut(exchange).unwrap();
+            request.response = Some(http_response(
+                &request.host.clone(),
+                200,
+                Some((IPP_TYPE, &body)),
+            ));
+            request.stage = Stage::Discard;
+            self.pump();
+        }
+    }
+
+    /// A chunked request without document, after 100-continue, any split: the client gets it
+    /// whole, its URIs rewritten; the response follows the 100.
+    #[test]
+    fn a_chunked_request_goes_whole_to_the_client() {
+        let ipp = request(0x000B, b"");
+        let mut wire = b"POST /ipp/print HTTP/1.1\r\nHost: localhost:60000\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\n\r\n".to_vec();
+        for part in ipp.chunks(5) {
+            wire.extend(format!("{:x}\r\n", part.len()).as_bytes());
+            wire.extend(part);
+            wire.extend(b"\r\n");
+        }
+        wire.extend(b"0\r\n\r\n");
+        let mut t = Test::new();
+        for (i, byte) in wire.iter().enumerate() {
+            t.write(i as u64, std::slice::from_ref(byte));
+        }
+        assert_eq!(t.completed.len(), wire.len());
+        let [
+            Event::Request {
+                exchange: 1,
+                operation,
+                document: false,
+                ..
+            },
+        ] = t.events.as_slice()
+        else {
+            panic!("{:?}", t.events);
+        };
+        let sent = ipp::parse(operation).unwrap();
+        assert_eq!(
+            sent.groups[0].attributes[2].entries[0].value,
+            b"ipps://printer.local:443/ipp/print"
+        );
+        assert_eq!(t.output(), "HTTP/1.1 100 Continue\r\n\r\n");
+        t.answer(1, b"answer".to_vec());
+        assert_eq!(
+            t.output(),
+            "HTTP/1.1 200 OK\r\nServer: localhost:60000\r\nContent-Type: application/ipp\r\nContent-Length: 6\r\n\r\nanswer"
+        );
+        assert!(t.pipe.input.is_empty());
+    }
+
+    /// A document goes within the window, the guest's transfers held meanwhile.
+    #[test]
+    fn a_document_goes_within_the_window() {
+        let document = vec![0x5A; 3 * IPP_WINDOW as usize];
+        let ipp = request(0x0002, &document);
+        let mut wire = format!(
+            "POST /ipp/print HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+            ipp.len()
+        )
+        .into_bytes();
+        wire.extend(&ipp);
+        let mut t = Test::new();
+        for (i, piece) in wire.chunks(256 * 1024).enumerate() {
+            t.write(i as u64, piece);
+        }
+        let sent = |events: &[Event]| -> usize {
+            events
+                .iter()
+                .map(|e| match e {
+                    Event::Data { data, .. } => data.len(),
+                    _ => 0,
+                })
+                .sum()
+        };
+        assert!(matches!(t.events[0], Event::Request { document: true, .. }));
+        assert_eq!(sent(&t.events), IPP_WINDOW as usize);
+        // Not all transfers read: the guest waits.
+        assert!(t.completed.len() < wire.len().div_ceil(256 * 1024));
+        let mut acked = 0;
+        while acked < document.len() {
+            let request = t.pipe.request_mut(1).unwrap();
+            request.data_acked = request.data_sent;
+            acked = request.data_sent as usize;
+            t.pump();
+        }
+        assert_eq!(sent(&t.events), document.len());
+        assert_eq!(t.events.last(), Some(&Event::End { exchange: 1 }));
+        assert_eq!(t.completed.len(), wire.len().div_ceil(256 * 1024));
+    }
+
+    /// A response before the document's end: the rest is read and dropped, then the response
+    /// goes; the next request follows.
+    #[test]
+    fn an_early_response_drops_the_rest() {
+        let ipp = request(0x0002, &vec![1; 2 * IPP_WINDOW as usize]);
+        let mut wire = format!(
+            "POST /ipp/print HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+            ipp.len()
+        )
+        .into_bytes();
+        wire.extend(&ipp);
+        wire.extend(b"GET /eSCL HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        wire.extend(b"POST /ipp/print HTTP/1.0\r\nContent-Length: 0\r\n\r\n");
+        let mut t = Test::new();
+        for (i, piece) in wire.chunks(256 * 1024).enumerate() {
+            t.write(i as u64, piece);
+        }
+        t.answer(1, b"refused".to_vec());
+        let output = t.output();
+        let at = |text: &str| output.find(text).unwrap_or_else(|| panic!("{output}"));
+        assert!(at("\r\n\r\nrefused") < at("HTTP/1.1 404 Not Found\r\n"));
+        assert!(at("HTTP/1.1 404") < at("HTTP/1.1 505 HTTP Version Not Supported\r\n"));
+        assert!(!t.events.iter().any(|e| matches!(e, Event::End { .. })));
+    }
+
+    /// A response while the guest still sends the document goes at once, the guest still
+    /// writing; the rest of the body is dropped, then the next request is read.
+    #[test]
+    fn an_early_response_goes_before_the_body_s_end() {
+        let ipp = request(0x0002, b"");
+        let document = 3 * IPP_WINDOW as usize;
+        let mut head = format!(
+            "POST /ipp/print HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+            ipp.len() + document
+        )
+        .into_bytes();
+        head.extend(&ipp);
+        head.extend([0x5A; 1024]);
+        let mut t = Test::new();
+        t.write(0, &head);
+        assert!(matches!(t.events[0], Event::Request { exchange: 1, .. }));
+        t.answer(1, b"refused".to_vec());
+        assert!(t.output().ends_with("\r\n\r\nrefused"));
+        assert_eq!(t.pipe.in_progress(), None);
+        // The rest of the document, and the next request.
+        let mut rest = vec![0x5A; document - 1024];
+        rest.extend(b"GET /x HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        for (i, piece) in rest.chunks(256 * 1024).enumerate() {
+            t.write(i as u64 + 1, piece);
+        }
+        assert!(t.output().starts_with("HTTP/1.1 404 Not Found\r\n"));
+        assert!(!t.events.iter().any(|e| matches!(e, Event::End { .. })));
+        // The client answering late changes nothing.
+        assert!(t.pipe.request_mut(1).is_none());
+    }
+
+    /// A guest that sends requests without reading the responses is read no further past
+    /// MAX_OUTPUT of them; reading them lets it on.
+    #[test]
+    fn unread_responses_hold_the_guest_back() {
+        let get = b"GET /x HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        let count = 2 * MAX_OUTPUT / 64;
+        let wire: Vec<u8> = get
+            .iter()
+            .copied()
+            .cycle()
+            .take(get.len() * count)
+            .collect();
+        let mut t = Test::new();
+        for (i, piece) in wire.chunks(16 * 1024).enumerate() {
+            t.write(i as u64, piece);
+        }
+        let held = t.pipe.output.len();
+        assert!(held > MAX_OUTPUT && held < MAX_OUTPUT + 1024, "{held}");
+        assert!(t.completed.len() < wire.len().div_ceil(16 * 1024));
+        let mut answered = 0;
+        while answered < count {
+            answered += t.output().matches("404 Not Found").count();
+            t.pump();
+            assert!(t.pipe.output.len() <= MAX_OUTPUT + 1024);
+            if t.pipe.output.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(answered, count);
+        assert_eq!(t.completed.len(), wire.len().div_ceil(16 * 1024));
+    }
+
+    #[test]
+    fn framings() {
+        use Framed::*;
+        assert_eq!(framing(&[], &[]), Body(Framing::Length(0)));
+        assert_eq!(framing(&["12"], &[]), Body(Framing::Length(12)));
+        assert_eq!(framing(&["12, 12", "12"], &[]), Body(Framing::Length(12)));
+        for lengths in [
+            &["12", "13"][..],
+            &["12, 13"],
+            &["-1"],
+            &["+1"],
+            &["1 2"],
+            &[""],
+            &["0x10"],
+        ] {
+            assert_eq!(framing(lengths, &[]), Invalid, "{lengths:?}");
+        }
+        assert_eq!(framing(&["99999999999999999999999"], &[]), Invalid);
+        assert_eq!(framing(&[], &["Chunked"]), Body(Framing::ChunkSize));
+        assert_eq!(framing(&[], &["gzip", "chunked"]), NotImplemented);
+        assert_eq!(framing(&[], &["chunked, gzip"]), Invalid);
+        assert_eq!(framing(&[], &["chunked, chunked"]), Invalid);
+        assert_eq!(framing(&[], &["gzip"]), Invalid);
+        assert_eq!(framing(&["5"], &["chunked"]), Invalid);
+        assert_eq!(chunk_size(b"1a"), Some(26));
+        assert_eq!(chunk_size(b"1A ; name=\"v\""), Some(26));
+        for line in [
+            &b""[..],
+            b"x",
+            b"1 a",
+            b" 1",
+            b"1x",
+            b"fffffffffffffffffffff",
+        ] {
+            assert_eq!(chunk_size(line), None, "{line:?}");
+        }
+    }
+
+    /// A request whose framing cannot be read is answered 400, and what follows is dropped,
+    /// the transfers completed, until the guest resets the interface.
+    #[test]
+    fn a_framing_error_waits_for_a_reset() {
+        let cases: [&[u8]; 4] = [
+            b"POST /ipp/print HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n",
+            b"POST /ipp/print HTTP/1.1\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n",
+            b"POST /ipp/print HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nabcdeXY",
+            b"POST /ipp/print HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n",
+        ];
+        for case in cases {
+            let mut t = Test::new();
+            t.write(0, case);
+            t.write(1, b"GET /x HTTP/1.1\r\n\r\n");
+            let out = t.output();
+            assert!(
+                out.starts_with("HTTP/1.1 400 Bad Request\r\n")
+                    && out.contains("Connection: close"),
+                "{out}"
+            );
+            assert_eq!(out.matches("HTTP/1.1").count(), 1, "{out}");
+            assert_eq!(t.completed.len(), 2);
+            let _ = t.pipe.reset(&mut t.events);
+            t.write(2, b"GET /x HTTP/1.1\r\n\r\n");
+            assert!(t.output().starts_with("HTTP/1.1 404"));
+        }
+    }
+
+    /// A document cut by a framing error: the client's exchange ends.
+    #[test]
+    fn a_framing_error_aborts_the_exchange() {
+        let ipp = request(0x0002, &[0x5A; 64]);
+        let mut wire = b"POST /ipp/print HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        wire.extend(format!("{:x}\r\n", ipp.len()).as_bytes());
+        wire.extend(&ipp);
+        wire.extend(b"!!");
+        let mut t = Test::new();
+        t.write(0, &wire);
+        assert!(matches!(t.events[0], Event::Request { document: true, .. }));
+        assert_eq!(t.events.last(), Some(&Event::Abort { exchange: 1 }));
+        assert!(t.output().starts_with("HTTP/1.1 400"));
+    }
+
+    /// Other transfer codings than chunked are not implemented: 501, the body read through.
+    #[test]
+    fn a_transfer_coding_is_not_implemented() {
+        let mut t = Test::new();
+        t.write(
+            0,
+            b"POST /ipp/print HTTP/1.1\r\nTransfer-Encoding: gzip, chunked\r\n\r\n3\r\nabc\r\n0\r\nX-T: 1\r\n\r\nGET /x HTTP/1.1\r\n\r\n",
+        );
+        let out = t.output();
+        assert!(out.starts_with("HTTP/1.1 501 Not Implemented\r\n"), "{out}");
+        assert!(out.contains("HTTP/1.1 404"), "{out}");
+        assert!(t.events.is_empty());
+    }
+
+    /// Lines are bounded whether they come whole or in pieces; up to the bound, a head comes
+    /// in any number of transfers.
+    #[test]
+    fn lines_are_bounded() {
+        let mut long = b"GET /x HTTP/1.1\r\nX: ".to_vec();
+        long.resize(MAX_HEAD - 8, b'a');
+        long.extend(b"\r\n\r\n");
+        let mut t = Test::new();
+        for (i, piece) in long.chunks(1000).enumerate() {
+            t.write(i as u64, piece);
+        }
+        assert!(t.output().starts_with("HTTP/1.1 404"));
+
+        let mut over = b"GET /x HTTP/1.1\r\nX: ".to_vec();
+        over.resize(MAX_HEAD + 8, b'a');
+        over.extend(b"\r\n\r\n");
+        let mut t = Test::new();
+        t.write(0, &over);
+        assert!(t.output().starts_with("HTTP/1.1 400"));
+
+        let mut chunk =
+            b"POST /ipp/print HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1;".to_vec();
+        chunk.resize(chunk.len() + MAX_LINE, b'a');
+        let mut t = Test::new();
+        for (i, piece) in chunk.chunks(1000).enumerate() {
+            t.write(i as u64, piece);
+        }
+        assert!(t.output().starts_with("HTTP/1.1 400"));
+        assert_eq!(t.completed.len(), chunk.len().div_ceil(1000));
+    }
+
+    /// The guest resets the interface while the client answers: the client is told.
+    #[test]
+    fn a_reset_aborts_the_exchange() {
+        let ipp = request(0x000B, b"");
+        let mut wire = format!(
+            "POST /ipp/print HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+            ipp.len()
+        )
+        .into_bytes();
+        wire.extend(&ipp);
+        let mut t = Test::new();
+        t.write(0, &wire);
+        let _ = t.pipe.reset(&mut t.events);
+        assert_eq!(t.events.last(), Some(&Event::Abort { exchange: 1 }));
+    }
+
+    /// A file the printer names in a response: the guest gets its URL at its host, fetches
+    /// it there (in absolute form too), and the client is asked for the real URL. Other paths
+    /// stay unknown.
+    #[test]
+    fn the_printer_s_files_are_fetched() {
+        let identity = Identity::new("MFG:Brother;MDL:DCP;", "").unwrap();
+        let real = Uri::parse("ipps://10.0.0.5:443/ipp/print").unwrap();
+        let mut device = Device::new(identity, real, Arc::new(AtomicU32::new(1)));
+        device.configuration = 1;
+        let send = |device: &mut Device, wire: &[u8]| {
+            device.pipes[0].pending.push_back((0, wire.to_vec()));
+            device.pipes[0].pending_bytes += wire.len();
+            device.pump(0);
+        };
+        let ipp = request(0x000B, b"");
+        let mut wire = format!(
+            "POST /ipp/print HTTP/1.1\r\nHost: localhost:60000\r\nContent-Length: {}\r\n\r\n",
+            ipp.len()
+        )
+        .into_bytes();
+        wire.extend(&ipp);
+        send(&mut device, &wire);
+        let response = ipp::encode(&Message {
+            version: (2, 0),
+            code: 0,
+            request_id: 7,
+            groups: vec![Group {
+                tag: tag::PRINTER,
+                attributes: vec![Attribute::new(
+                    tag::URI,
+                    "printer-strings-uri",
+                    b"https://10.0.0.5/ipp/strings/fr.txt",
+                )],
+            }],
+            data: Vec::new(),
+        });
+        device
+            .command(Command::Response {
+                exchange: 1,
+                http_status: 200,
+                body: response,
+                error: String::new(),
+                content_type: String::new(),
+            })
+            .unwrap();
+        let out: Vec<u8> = device.pipes[0].output.drain(..).collect();
+        let answer =
+            ipp::parse(&out[out.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4..]).unwrap();
+        assert_eq!(
+            answer.groups[0].attributes[0].entries[0].value,
+            b"http://localhost:60000/ipp/strings/fr.txt"
+        );
+
+        send(
+            &mut device,
+            b"GET http://localhost:60000/ipp/strings/fr.txt HTTP/1.1\r\nHost: localhost:60000\r\n\r\n",
+        );
+        assert_eq!(
+            device.events.last(),
+            Some(&Event::Fetch {
+                exchange: 2,
+                uri: "https://10.0.0.5/ipp/strings/fr.txt".into(),
+                held: Held::default(),
+            })
+        );
+        device
+            .command(Command::Response {
+                exchange: 2,
+                http_status: 200,
+                body: b"\"a\" = \"b\";".to_vec(),
+                error: String::new(),
+                content_type: "text/strings\r\nX: y".into(),
+            })
+            .unwrap();
+        let out: Vec<u8> = device.pipes[0].output.drain(..).collect();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "HTTP/1.1 200 OK\r\nServer: localhost:60000\r\nContent-Type: application/octet-stream\r\nContent-Length: 10\r\n\r\n\"a\" = \"b\";"
+        );
+
+        send(
+            &mut device,
+            b"GET /ipp/strings/en.txt HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        let out: Vec<u8> = device.pipes[0].output.drain(..).collect();
+        assert!(out.starts_with(b"HTTP/1.1 404 Not Found\r\n"));
+        assert_eq!(device.events.len(), 2);
+    }
+
+    /// A guest sending more than the client takes is no longer read, instead of losing its
+    /// printer; it is read again as the client takes the document.
+    #[test]
+    fn a_slow_client_holds_the_guest_back() {
+        let identity = Identity::new("MFG:HP;MDL:X;", "").unwrap();
+        let real = Uri::parse("ipp://printer.local/ipp/print").unwrap();
+        let mut device = Device::new(identity, real, Arc::new(AtomicU32::new(1)));
+        device.configuration = 1;
+        let document = 40usize << 20;
+        let ipp = request(0x0002, b"");
+        let mut head = format!(
+            "POST /ipp/print HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+            ipp.len() + document
+        )
+        .into_bytes();
+        head.extend(&ipp);
+        let mut transfers = vec![head];
+        transfers.extend((0..40).map(|_| vec![0x5A; 1 << 20]));
+        for (id, data) in transfers.into_iter().enumerate() {
+            device.pipes[0].pending_bytes += data.len();
+            device.pipes[0].pending.push_back((id as u64, data));
+            device.pump(0);
+        }
+        assert!(!device.reads(), "over MAX_PENDING waiting");
+        let mut acks = 0;
+        while !device.reads() {
+            // The client's connection takes what was sent.
+            device.events.clear();
+            device
+                .command(Command::Ack {
+                    exchange: 1,
+                    bytes: IPP_WINDOW,
+                })
+                .unwrap();
+            acks += 1;
+            assert!(acks < 40);
+        }
+        assert!(device.pipes[0].pending_bytes < MAX_PENDING);
+    }
+
+    /// The requests the client's connection did not take yet hold the budget: past it, the
+    /// guest is read no further, whatever the client acknowledged, even across resets; taken,
+    /// it goes on.
+    #[test]
+    fn a_slow_connection_holds_the_guest_back() {
+        let identity = Identity::new("MFG:HP;MDL:X;", "").unwrap();
+        let real = Uri::parse("ipp://printer.local/ipp/print").unwrap();
+        let mut device = Device::new(identity, real, Arc::new(AtomicU32::new(1)));
+        device.configuration = 1;
+        let sent = |device: &Device| -> usize {
+            device
+                .events
+                .iter()
+                .map(|e| match e {
+                    Event::Data { data, .. } => data.len(),
+                    Event::Request { operation, .. } => operation.len(),
+                    _ => 0,
+                })
+                .sum()
+        };
+        let ipp = request(0x0002, b"");
+        let mut head = format!(
+            "POST /ipp/print HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+            ipp.len() + (8 << 20)
+        )
+        .into_bytes();
+        head.extend(&ipp);
+        // Each round: a document, acknowledged by the client as it comes, then a reset.
+        for round in 0..4 {
+            device.pipes[0].pending_bytes += head.len();
+            device.pipes[0].pending.push_back((0, head.clone()));
+            device.pump(0);
+            for id in 1..=8 {
+                device.pipes[0].pending_bytes += 1 << 20;
+                device.pipes[0].pending.push_back((id, vec![0x5A; 1 << 20]));
+                device.pump(0);
+                let exchange = round + 1;
+                device
+                    .command(Command::Ack {
+                        exchange,
+                        bytes: IPP_WINDOW,
+                    })
+                    .unwrap();
+            }
+            device.reset(Some(0));
+            device.packets.clear();
+        }
+        assert!(sent(&device) <= BUDGET, "{} bytes held", sent(&device));
+        assert!(device.wanted > 0);
+        assert!(device.budget.available_permits() < device.wanted);
+        // The connection takes them: the guest is read on.
+        device.events.clear();
+        let mut wire = head.clone();
+        wire.extend([0x5A; 1024]);
+        device.pipes[0].pending_bytes += wire.len();
+        device.pipes[0].pending.push_back((0, wire));
+        device.budget_freed();
+        assert!(matches!(device.events[0], Event::Request { .. }));
+        assert!(matches!(device.events[1], Event::Data { .. }));
+    }
+
+    /// Each document piece goes in one data channel message, whatever its exchange.
+    #[test]
+    fn a_document_piece_is_one_message() {
+        use qdw_protocol::v1::{IppRequestData, ipp_message};
+        let message = qdw_protocol::v1::IppMessage {
+            message: Some(ipp_message::Message::RequestData(IppRequestData {
+                exchange: u32::MAX,
+                data: vec![0; DATA_PIECE],
+            })),
+        };
+        assert_eq!(qdw_protocol::fragment::encode(&message).len(), 1);
+    }
+
+    /// An operation the client could not take is answered here, too large.
+    #[test]
+    fn a_too_large_operation_is_answered_here() {
+        let mut attributes = vec![
+            Attribute::new(tag::CHARSET, "attributes-charset", b"utf-8"),
+            Attribute::new(tag::LANGUAGE, "attributes-natural-language", b"en"),
+        ];
+        let value = vec![b'x'; 60_000];
+        while (attributes.len() - 2) * value.len() <= MAX_OPERATION {
+            attributes.push(Attribute::new(0x41, "job-name", &value));
+        }
+        let ipp = ipp::encode(&Message {
+            version: (2, 0),
+            code: 0x0002,
+            request_id: 9,
+            groups: vec![Group {
+                tag: tag::OPERATION,
+                attributes,
+            }],
+            data: Vec::new(),
+        });
+        let mut wire = format!(
+            "POST /ipp/print HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+            ipp.len()
+        )
+        .into_bytes();
+        wire.extend(&ipp);
+        let mut t = Test::new();
+        for (i, piece) in wire.chunks(1 << 20).enumerate() {
+            t.write(i as u64, piece);
+        }
+        assert!(t.events.is_empty());
+        let out = t.output();
+        let body = &out.as_bytes()[out.find("\r\n\r\n").unwrap() + 4..];
+        let answer = ipp::parse(body).unwrap();
+        assert_eq!((answer.code, answer.request_id), (TOO_LARGE, 9));
+    }
+
+    #[test]
+    fn origin_forms() {
+        assert_eq!(origin_form("/ipp/print"), "/ipp/print");
+        assert_eq!(origin_form("http://localhost:60000/a?b"), "/a?b");
+        assert_eq!(origin_form("http://localhost?b"), "/?b");
+        assert_eq!(origin_form("http://localhost"), "/");
+        assert_eq!(origin_form("/x?y=http://z"), "/x?y=http://z");
+    }
+
+    #[test]
+    fn identities() {
+        let id = Identity::new(
+            "MFG:HP;MDL:OfficeJet Pro 9010 series;SN:TH1;",
+            "urn:uuid:4f8b5e1a-1c2d-4e3f-8a9b-0c1d2e3f4a5b",
+        )
+        .unwrap();
+        assert_eq!(
+            id.serial.as_deref(),
+            Some("4F8B5E1A1C2D4E3F8A9B0C1D2E3F4A5B")
+        );
+        assert_eq!(id.device_id, "MFG:HP;MDL:OfficeJet Pro 9010 series;");
+        assert_eq!(Identity::new("MFG:HP;MDL:X;", "").unwrap().serial, None);
+        assert!(Identity::new("MDL:X;", "").is_err());
+    }
+}

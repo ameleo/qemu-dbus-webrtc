@@ -18,14 +18,15 @@
 //! sends what nobody asked for) is taken out.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
 use qdw_protocol::v1::{
-    UsbAttach, UsbAttached, UsbClientMessage, UsbData, UsbDetached, UsbRefused, UsbServerMessage,
-    usb_client_message, usb_server_message,
+    IppAbort, IppFetch, IppMessage, IppPrinterAdded, IppPrinterAnnounce, IppRequest,
+    IppRequestData, IppRequestEnd, UsbAttach, UsbAttached, UsbClientMessage, UsbData, UsbDetached,
+    UsbRefused, UsbServerMessage, ipp_message, usb_client_message, usb_server_message,
 };
 use qdw_protocol::{MAX_CHUNK, Message as _};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -33,6 +34,7 @@ use tokio::net::UnixStream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tracing::{debug, info, warn};
 
+use super::ippusb;
 use crate::host::audit;
 
 /// The most bytes of a device QEMU wrote that wait for the client's connection to take them.
@@ -139,6 +141,7 @@ impl Usb {
     ) -> (ViewerUsb, UsbFollow) {
         let (events_tx, events) = mpsc::unbounded_channel();
         let (camera_calls_tx, camera_calls) = mpsc::unbounded_channel();
+        let (ipp_events_tx, ipp_events) = mpsc::unbounded_channel();
         let viewer = ViewerUsb {
             usb: self.clone(),
             allowed,
@@ -149,12 +152,17 @@ impl Usb {
             events: events_tx,
             cameras: HashMap::new(),
             camera_calls: camera_calls_tx,
+            printers: HashMap::new(),
+            exchanges: Arc::new(AtomicU32::new(1)),
+            routes: HashMap::new(),
+            ipp_events: ipp_events_tx,
         };
         (
             viewer,
             UsbFollow {
                 events,
                 camera_calls,
+                ipp_events,
             },
         )
     }
@@ -244,6 +252,16 @@ pub struct UsbFollow {
     pub events: mpsc::UnboundedReceiver<Event>,
     /// What the guest asks of the client's cameras played as UVC devices.
     pub camera_calls: mpsc::UnboundedReceiver<(u32, super::uvc::Call)>,
+    /// What the client's IPP printers ask of it.
+    pub ipp_events: mpsc::UnboundedReceiver<IppEvent>,
+}
+
+/// What comes from a printer's device: `serial` tells which announcement of the printer it is.
+#[derive(Debug)]
+pub struct IppEvent {
+    printer: u32,
+    serial: u64,
+    event: Option<ippusb::Event>,
 }
 
 /// What comes from a device's slot. `serial` tells which attachment of the device it is: an
@@ -290,6 +308,38 @@ pub struct ViewerUsb {
     /// camera.
     cameras: HashMap<u32, UvcCamera>,
     camera_calls: mpsc::UnboundedSender<(u32, super::uvc::Call)>,
+    /// The client's IPP printers played as IPP-over-USB printers, by the client's id.
+    printers: HashMap<u32, IppPrinter>,
+    /// The number of the next exchange of any of its printers.
+    exchanges: Arc<AtomicU32>,
+    /// The printer of each exchange the client answers.
+    routes: HashMap<u32, u32>,
+    ipp_events: mpsc::UnboundedSender<IppEvent>,
+}
+
+/// A client's IPP printer in a slot.
+struct IppPrinter {
+    serial: u64,
+    /// Aborted when the printer goes, which frees its slot.
+    task: tokio::task::AbortHandle,
+    commands: mpsc::UnboundedSender<ippusb::Command>,
+    /// As the audit trail names it, and its slot.
+    described: String,
+    slot: String,
+    _counted: crate::metrics::Held,
+}
+
+fn ipp(message: ipp_message::Message) -> IppMessage {
+    IppMessage {
+        message: Some(message),
+    }
+}
+
+fn ipp_added(id: u32, error: &str) -> IppMessage {
+    ipp(ipp_message::Message::Added(IppPrinterAdded {
+        id,
+        error: error.to_owned(),
+    }))
 }
 
 /// Where a camera's calls go: the client's id of the camera and its viewer's channel.
@@ -708,8 +758,272 @@ impl ViewerUsb {
         }
     }
 
+    /// A message of the client on the "ipp" channel: the messages to answer it with.
+    pub async fn ipp_message(&mut self, message: IppMessage) -> Vec<IppMessage> {
+        use ippusb::Command;
+        let command = match message.message {
+            Some(ipp_message::Message::Announce(announce)) => {
+                let id = announce.id;
+                // A printer of this id whose slot closed, its end not handled yet: it ends now,
+                // before the new one takes its place.
+                let mut out = if self.printers.get(&id).is_some_and(|p| p.task.is_finished()) {
+                    self.ipp_printer_ended(id)
+                } else {
+                    Vec::new()
+                };
+                let error = self.ipp_printer(announce).await.err().unwrap_or_default();
+                out.push(ipp_added(id, &error));
+                return out;
+            }
+            Some(ipp_message::Message::Remove(remove)) => {
+                self.ipp_printer_removed(remove.id);
+                return Vec::new();
+            }
+            Some(ipp_message::Message::Response(r)) => {
+                self.routes.get(&r.exchange).copied().map(|printer| {
+                    self.routes.remove(&r.exchange);
+                    let command = Command::Response {
+                        exchange: r.exchange,
+                        http_status: r.http_status,
+                        body: r.body,
+                        error: r.error,
+                        content_type: r.content_type,
+                    };
+                    (printer, command)
+                })
+            }
+            Some(ipp_message::Message::Ack(a)) => self.routes.get(&a.exchange).map(|&printer| {
+                let command = Command::Ack {
+                    exchange: a.exchange,
+                    bytes: a.bytes,
+                };
+                (printer, command)
+            }),
+            Some(ipp_message::Message::Abort(a)) => {
+                self.routes.remove(&a.exchange).map(|printer| {
+                    (
+                        printer,
+                        Command::Abort {
+                            exchange: a.exchange,
+                        },
+                    )
+                })
+            }
+            // Server to client only, put together already, or empty.
+            _ => None,
+        };
+        match command {
+            Some((printer, command)) => {
+                if let Some(printer) = self.printers.get(&printer) {
+                    let _ = printer.commands.send(command);
+                }
+            }
+            None => debug!("IPP message for no exchange"),
+        }
+        Vec::new()
+    }
+
+    /// Show the client's printer in the guest as an IPP-over-USB printer, in a free slot.
+    async fn ipp_printer(&mut self, announce: IppPrinterAnnounce) -> Result<(), String> {
+        let id = announce.id;
+        let described = format!(
+            "{:04x}:{:04x} {} (IPP printer)",
+            ippusb::VENDOR,
+            ippusb::PRODUCT,
+            announce.name
+        );
+        if !self.allowed {
+            info!(printer = described, "IPP printer refused: a shadow client");
+            self.audit.usb(true, &described, None, false);
+            return Err("a shadow client brings no printer".into());
+        }
+        if self
+            .printers
+            .get(&id)
+            .is_some_and(|p| !p.task.is_finished())
+        {
+            return Err("a printer of this id is announced already".into());
+        }
+        let real = super::ipp::Uri::parse(&announce.uri)
+            .ok_or("the printer's URI is no ipp:// or ipps:// URI")?;
+        let identity = ippusb::Identity::new(&announce.device_id, &announce.uuid)?;
+        let (taken, stream) = match self.usb.plug().await {
+            Ok(Some(plugged)) => plugged,
+            Ok(None) => {
+                info!(printer = described, "IPP printer refused: no free slot");
+                self.audit.usb(true, &described, None, false);
+                return Err("no free USB slot in the VM".into());
+            }
+            Err(e) => {
+                warn!(printer = described, error = %format!("{e:#}"), "IPP printer not plugged");
+                self.audit.usb(true, &described, None, false);
+                return Err("the VM's USB slots cannot be reached".into());
+            }
+        };
+        let serial = self.next_serial;
+        self.next_serial += 1;
+        let slot = taken.id.clone();
+        info!(
+            printer = described,
+            slot,
+            uri = announce.uri,
+            make = identity.manufacturer,
+            model = identity.model,
+            "IPP printer plugged"
+        );
+        self.audit.usb(true, &described, Some(&slot), true);
+        let (commands, commands_rx) = mpsc::unbounded_channel();
+        let events = self.ipp_events.clone();
+        let exchanges = self.exchanges.clone();
+        let task = tokio::spawn(async move {
+            let emit = |event| {
+                let _ = events.send(IppEvent {
+                    printer: id,
+                    serial,
+                    event: Some(event),
+                });
+            };
+            if let Err(e) = ippusb::run(stream, identity, real, exchanges, commands_rx, emit).await
+            {
+                warn!(printer = id, error = %format!("{e:#}"), "IPP printer stopped");
+            }
+            drop(taken);
+            let _ = events.send(IppEvent {
+                printer: id,
+                serial,
+                event: None,
+            });
+        });
+        self.printers.insert(
+            id,
+            IppPrinter {
+                serial,
+                task: task.abort_handle(),
+                commands,
+                described,
+                slot,
+                _counted: crate::metrics::ipp_printer(),
+            },
+        );
+        Ok(())
+    }
+
+    /// The client's printer `id` leaves the guest.
+    fn ipp_printer_removed(&mut self, id: u32) {
+        if let Some(printer) = self.printers.remove(&id) {
+            printer.task.abort();
+            self.routes.retain(|_, p| *p != id);
+            info!(
+                printer = printer.described,
+                slot = printer.slot,
+                "IPP printer unplugged"
+            );
+            self.audit
+                .usb(false, &printer.described, Some(&printer.slot), true);
+        }
+    }
+
+    /// Printer `printer`'s slot closed: it goes, and the client's exchanges with it end.
+    fn ipp_printer_ended(&mut self, printer: u32) -> Vec<IppMessage> {
+        let mut out = Vec::new();
+        self.routes.retain(|&exchange, &mut p| {
+            if p == printer {
+                out.push(ipp(ipp_message::Message::Abort(IppAbort { exchange })));
+            }
+            p != printer
+        });
+        if let Some(gone) = self.printers.remove(&printer) {
+            info!(
+                printer = gone.described,
+                slot = gone.slot,
+                "IPP printer's slot closed"
+            );
+            self.audit
+                .usb(false, &gone.described, Some(&gone.slot), true);
+        }
+        out
+    }
+
+    /// What a printer's device asks of the client: the messages for it, each with what it holds
+    /// of the printer's budget until the client's connection takes it.
+    pub fn ipp_event(
+        &mut self,
+        event: IppEvent,
+    ) -> Vec<(IppMessage, Option<OwnedSemaphorePermit>)> {
+        use ippusb::Event;
+        let IppEvent {
+            printer,
+            serial,
+            event,
+        } = event;
+        if self
+            .printers
+            .get(&printer)
+            .is_none_or(|p| p.serial != serial)
+        {
+            // An earlier announcement's.
+            return Vec::new();
+        }
+        let Some(event) = event else {
+            let mut out = self.ipp_printer_ended(printer);
+            out.push(ipp_added(printer, "the printer left the VM"));
+            return out.into_iter().map(|m| (m, None)).collect();
+        };
+        let (message, held) = match event {
+            Event::Request {
+                exchange,
+                operation,
+                document,
+                held,
+            } => {
+                self.routes.insert(exchange, printer);
+                let request = IppRequest {
+                    exchange,
+                    printer_id: printer,
+                    operation,
+                    document,
+                };
+                (ipp_message::Message::Request(request), held.into_permit())
+            }
+            Event::Data {
+                exchange,
+                data,
+                held,
+            } => (
+                ipp_message::Message::RequestData(IppRequestData { exchange, data }),
+                held.into_permit(),
+            ),
+            Event::End { exchange } => (
+                ipp_message::Message::RequestEnd(IppRequestEnd { exchange }),
+                None,
+            ),
+            Event::Abort { exchange } => {
+                self.routes.remove(&exchange);
+                (ipp_message::Message::Abort(IppAbort { exchange }), None)
+            }
+            Event::Fetch {
+                exchange,
+                uri,
+                held,
+            } => {
+                self.routes.insert(exchange, printer);
+                let fetch = IppFetch {
+                    exchange,
+                    printer_id: printer,
+                    uri,
+                };
+                (ipp_message::Message::Fetch(fetch), held.into_permit())
+            }
+        };
+        vec![(ipp(message), held)]
+    }
+
     /// The session ends: every device leaves the guest.
     pub fn release(&mut self) {
+        let printers: Vec<u32> = self.printers.keys().copied().collect();
+        for printer in printers {
+            self.ipp_printer_removed(printer);
+        }
         for (_, camera) in self.cameras.drain() {
             self.usb.park(&self.account, camera);
         }

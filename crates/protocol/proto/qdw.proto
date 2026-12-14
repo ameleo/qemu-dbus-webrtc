@@ -171,10 +171,14 @@ message SessionDescription {
   // In the server's offer: the power actions the user may ask (Power). None for a shadow
   // client, a user without the right to, or a VM whose manager the server cannot ask.
   repeated PowerAction power_actions = 6;
-  // In the server's offer: how many USB devices the client may attach at once (the VM's
-  // usb-redir slots, data channel "usb"). 0 for a shadow client or a VM without slots: the
-  // client then offers none, and leaves its devices to its own machine. The VM's definition
-  // decides whether its users attach USB devices, and which (its slots and their filter).
+  // In the server's offer: the VM's usb-redir slots the client may fill at once. Its USB
+  // devices (data channel "usb"), cameras (data channel "camera") and IPP printers (data
+  // channel "ipp") share them: each takes one slot, so the client counts all three. A camera
+  // of an earlier connection, kept a short while for its client to come back, may still hold
+  // one: an announcement may then be refused for want of a free slot, with its error. 0 for a
+  // shadow client or a VM without slots: the client then offers none, and leaves its devices
+  // to its own machine. The VM's definition decides whether its users attach USB devices, and
+  // which (its slots and their filter).
   uint32 usb_slots = 7;
 }
 
@@ -642,6 +646,164 @@ message PrinterPropertiesDone {
   uint32 request_id = 1;
   string print_ticket = 2;
   bool cancelled = 3;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Data channel "ipp", both ways, reliable and ordered: one IppMessage per message.
+//
+// Client printers shown in the guest as IPP-over-USB printers (USB Print Interface Class IPP
+// Protocol Specification 1.0): the server plays each one as a USB printer in one of the VM's
+// usb-redir slots, and the guest installs it with its own driverless IPP support (Windows'
+// IPP class driver, Linux's ipp-usb and CUPS, macOS). The printer the guest talks to is the
+// client's real one: the server relays each IPP request the guest sends to the client, which
+// sends it to the printer and returns its response. The guest so sees the printer's own
+// attributes and identity, and Windows installs the manufacturer's Print Support App for it;
+// jobs reach the printer in the format the guest chose among those it supports, untouched.
+// See docs/design/ipp-printers.md.
+//
+// The client finds its printers (DNS-SD `_ipp._tcp` and `_ipps._tcp`, or as the user gives
+// them) and announces those the user chose (IppPrinterAnnounce), with an id of its choosing,
+// unique in the connection. The server answers IppPrinterAdded once a slot took the printer,
+// or with an error (no free usb-redir slot, a shadow client). Each printer takes one slot.
+//
+// Exchanges: the server sends an IPP request as IppRequest, then, if it has a document,
+// IppRequestData for each piece in order and IppRequestEnd; the client acknowledges the
+// pieces it took (IppAck): the server keeps at most IPP_WINDOW (1 MiB) unacknowledged. The
+// client answers with IppResponse, at any time after IppRequest (a printer may refuse a job
+// before its document), and stops reading the document then; the server sends no more of it,
+// and the client drops the pieces already on their way. IppAbort ends an exchange
+// early, from the server (the guest went away) or the client (the printer stopped answering).
+//
+// The server rewrites the URIs that name the printer and its jobs, both ways: the guest knows
+// the printer as `ipp://localhost/ipp/print`, or with the host and port of the Host header it
+// sends (the USB specification, 6.2 to 6.4); the client gave its real URI. The client sends
+// the bytes it gets as they are, and returns the printer's as they are.
+//
+// Fetches: the printer names files of its own in its attributes (`printer-strings-uri`, the
+// strings of its attributes' values; `printer-icons`), at `http` or `https` URLs on its host.
+// The server gives them to the guest at its own host (the USB specification, 6.2), and when
+// the guest asks for one of them (HTTP GET), it sends IppFetch with the printer's URL; the
+// client answers with IppResponse, the file as the body. The guest reaches nothing else of the
+// printer's web server: the device does not offer "Any HTTP/1.1 over USB" (4.3, 6.1).
+//
+// A message larger than a data channel takes (a response with a printer's attributes: some
+// 200 KB) goes as IppFragment messages: its encoded bytes in pieces of MAX_CHUNK at most, sent
+// one after the other with nothing in between, the last one marked. No message is larger than
+// MAX_IPP_MESSAGE (4 MiB) encoded; a printer's response that would be is given to the guest
+// as an error.
+
+message IppMessage {
+  oneof message {
+    // Client to server.
+    IppPrinterAnnounce announce = 1;
+    IppPrinterRemove remove = 2;
+    IppAck ack = 3;
+    IppResponse response = 4;
+    // Server to client.
+    IppPrinterAdded added = 5;
+    IppRequest request = 6;
+    IppRequestData request_data = 7;
+    IppRequestEnd request_end = 8;
+    IppFetch fetch = 11;
+    // Both ways.
+    IppAbort abort = 9;
+    IppFragment fragment = 10;
+  }
+}
+
+message IppFragment {
+  bytes part = 1;
+  bool last = 2;
+}
+
+// A printer of the client, to show in the guest.
+message IppPrinterAnnounce {
+  uint32 id = 1;
+  // The printer's IPP URI, where the client sends the requests: `ipp://` or `ipps://`, its
+  // host and port, and its resource path (DNS-SD's `rp` key). The server reads its authority
+  // and path, to rewrite them; it never connects to it.
+  string uri = 2;
+  // The printer's IEEE 1284 device id, its `printer-device-id` attribute: the USB printer's
+  // GET_DEVICE_ID answer, and where the guest takes its make and model from. The server leaves
+  // out its serial number (SN, SERN, SERIALNUMBER).
+  string device_id = 3;
+  // Its `printer-uuid`, a `urn:uuid:` URI; empty if it has none. The server derives the USB
+  // serial number from it, so that the guest knows the printer again in a later session.
+  string uuid = 4;
+  // For people: logs and audit.
+  string name = 5;
+}
+
+// The printer leaves the guest.
+message IppPrinterRemove {
+  uint32 id = 1;
+}
+
+// What became of an announced printer: empty error when it is plugged in the guest. A printer
+// whose slot closed (the VM stopped) comes as an error too, later. `error` is for people.
+message IppPrinterAdded {
+  uint32 id = 1;
+  string error = 2;
+}
+
+// An IPP request for printer `printer_id`: its encoded operation, up to and including the
+// end-of-attributes tag (RFC 8010, 3.1.1). The server chooses the exchange id. Send it to the
+// printer's URI as an HTTP POST, Content-Type application/ipp (RFC 8010, 4), the document
+// after it if `document` is set.
+message IppRequest {
+  uint32 exchange = 1;
+  uint32 printer_id = 2;
+  bytes operation = 3;
+  // A document follows, in IppRequestData pieces then IppRequestEnd: send the body chunked.
+  bool document = 4;
+}
+
+// The next piece of a request's document.
+message IppRequestData {
+  uint32 exchange = 1;
+  bytes data = 2;
+}
+
+// The whole document was sent.
+message IppRequestEnd {
+  uint32 exchange = 1;
+}
+
+// The client took `bytes` more bytes of the exchange's document.
+message IppAck {
+  uint32 exchange = 1;
+  uint32 bytes = 2;
+}
+
+// A file of printer `printer_id`: GET `uri` (an `http` or `https` URL the printer gave, on
+// its host), as the client reaches the printer for IPP (the same trust of its certificate),
+// and answer IppResponse: the HTTP status, the body and its Content-Type. The server chooses
+// the exchange id; IppAbort ends it as an IPP exchange.
+message IppFetch {
+  uint32 exchange = 1;
+  uint32 printer_id = 2;
+  string uri = 3;
+}
+
+// The printer's response: the HTTP status, and the body when it is 200 (an encoded IPP
+// response). Any other status (503...) is given to the guest as a status line alone, without
+// the printer's headers: a 401 reaches it without its WWW-Authenticate challenge, so printers
+// that ask for credentials are not supported. `error`: the printer could not be reached; the
+// server answers the guest server-error-service-unavailable (503 Service Unavailable to a
+// fetch).
+//
+// To an IppFetch: the body with any status, and its Content-Type.
+message IppResponse {
+  uint32 exchange = 1;
+  uint32 http_status = 2;
+  bytes body = 3;
+  string error = 4;
+  string content_type = 5;
+}
+
+// The exchange ends without a response, or its response is no longer wanted.
+message IppAbort {
+  uint32 exchange = 1;
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use super::usbredir::{
-    OUR_CAPS, Packet, encode, hello, packet, status, string_descriptor, take_packets,
+    MAX_PACKET, OUR_CAPS, Packet, encode, hello, packet, status, string_descriptor, take_packets,
 };
 use anyhow::{Result, bail};
 use qdw_video_vaapi::H264Decoder;
@@ -1339,7 +1339,7 @@ async fn play(
                 }
                 buffer.extend_from_slice(&chunk[..n]);
                 let mut out = Vec::new();
-                for packet in take_packets(&mut buffer, &mut device.ids64, OUR_CAPS)? {
+                for packet in take_packets(&mut buffer, &mut device.ids64, OUR_CAPS, MAX_PACKET)? {
                     out.extend(device.packet(packet)?);
                 }
                 out
