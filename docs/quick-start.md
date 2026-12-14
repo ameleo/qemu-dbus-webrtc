@@ -1,7 +1,7 @@
 # Quick start
 
-This quick start uses direct access: the host serves its own page and accounts. It is for
-trials and testing only; a deployment puts the hosts behind a connection broker
+This quick start uses direct access: the host serves its own page and accounts. It is meant
+for trials and testing; the recommended deployment puts the hosts behind a connection broker
 ([docs/configuration.md](configuration.md#connection-broker)).
 
 ## Requirements

@@ -19,14 +19,14 @@ audio to a web browser or a native client.
   boot menu, an OS installation, updates at boot, recovery mode.
 - **Privilege separation by design.** The streaming server runs without the VM manager's
   privileges: a separately confined adapter exposes only the operations it needs, listing and
-  starting the VMs. The server runs as an unprivileged, sandboxed, SELinux-confined service,
-  behind a broker that leaves the host with no inbound port. The agent is optional: a guest
+  starting the VMs. The server runs as an unprivileged, sandboxed, SELinux-confined service, and
+  behind a connection broker, leaves the host with no inbound port. The agent is optional: a guest
   without it runs none of the project's code.
 
 > **Status: early development, not yet recommended for production.** It runs day to day on the
-> author's hosts. Direct access, where the host serves its own page and accounts, is for trials
-> and live testing only; a deployment needs a connection broker in front of the hosts: see
-> [Security](#security).
+> author's hosts. Direct access, where the host serves its own page and accounts, is meant for
+> trials and live testing; the recommended deployment puts a connection broker in front of the
+> hosts: see [Security](#security).
 
 | Windows 11 | Fedora 44, KDE Plasma |
 |---|---|
@@ -47,9 +47,9 @@ VMs' network can stay closed to users, which matters for segmented, sovereign or
 locked-down infrastructures, and the guest needs no software of ours to be usable.
 
 Recent changes in VMware's licensing pushed many users towards Proxmox VE, libvirt or plain
-QEMU. They find everything there but a console suited to long-distance use. VNC sends the screen
-as compressed rectangles of pixels, with no video codec, which takes a lot of bandwidth for video
-and moving windows. SPICE needs a client to install, and Red Hat Enterprise Linux has dropped it.
+QEMU. They find everything there but a console suited to long-distance use. VNC's traditional
+encodings, the ones QEMU's VNC server offers, send the screen as compressed rectangles of
+pixels without a video codec, which takes a lot of bandwidth for video and moving windows. SPICE needs a client to install, and Red Hat Enterprise Linux has dropped it.
 
 I write it with the help of AI coding assistants; commits say so with an `Assisted-by` trailer.
 I decide what goes in, test every change on real hardware, and answer for it. Feedback, reviews
@@ -108,8 +108,8 @@ Rust crate ([crates/adapter](crates/adapter)) and libvirt's adapter as the refer
 Requirements: a host with a VA-API GPU (or the CPU fallback), libvirt or plain QEMU with
 `-display dbus`; a stock QEMU works, and optional patches fix specific issues. The steps to
 prepare a VM, build and run are in [docs/quick-start.md](docs/quick-start.md). They use direct
-access, where the host serves its own page and accounts: for trials and testing only. A
-deployment puts the hosts behind a connection broker
+access, where the host serves its own page and accounts, meant for trials and testing. The
+recommended deployment puts the hosts behind a connection broker
 ([docs/configuration.md](docs/configuration.md#connection-broker)), and runs the packaged service
 ([docs/deployment.md](docs/deployment.md)).
 
@@ -165,9 +165,11 @@ server process still does not get the host.
 
 - membership in `qemu` still gives full control of every VM through its QMP socket and display
   bus: anyone who takes over the server process takes over the host's VMs, though not root;
-- direct access, without a broker, is for trials and testing only: the host then opens a port,
-  and its HTTPS page and signaling answer before authentication. A deployment needs a
-  connection broker, which signs users in and opens no port on the hosts;
+- direct access, without a broker, is meant for trials and testing: the host then opens a port,
+  and its HTTPS page and signaling answer before authentication. WebRTC does not need a broker,
+  and direct access over a VPN or a closed administration network works, but anyone on that
+  network reaches the page before signing in. The recommended deployment is a connection
+  broker, which signs users in and opens no port on the hosts;
 - the media (DTLS-SRTP) key exchange is not post-quantum yet;
 - `/metrics` (`[metrics] listen`, off by default) is plain HTTP without authentication. It
   exposes the UUIDs of the VMs in use, which the server otherwise never shows before
