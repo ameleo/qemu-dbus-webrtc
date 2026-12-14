@@ -49,7 +49,8 @@ locked-down infrastructures, and the guest needs no software of ours to be usabl
 Recent changes in VMware's licensing pushed many users towards Proxmox VE, libvirt or plain
 QEMU. They find everything there but a console suited to long-distance use. VNC's traditional
 encodings, the ones QEMU's VNC server offers, send the screen as compressed rectangles of
-pixels without a video codec, which takes a lot of bandwidth for video and moving windows. SPICE needs a client to install, and Red Hat Enterprise Linux has dropped it.
+pixels without a video codec, which takes a lot of bandwidth for video and moving windows.
+SPICE needs a client to install, and Red Hat Enterprise Linux has dropped it.
 
 I write it with the help of AI coding assistants; commits say so with an `Assisted-by` trailer.
 I decide what goes in, test every change on real hardware, and answer for it. Feedback, reviews
@@ -226,26 +227,11 @@ server process still does not get the host.
 | [docs/guests.md](docs/guests.md) | Guests that suspend themselves, a GPU in the guest, hosts without GL |
 | [docs/design/vm-adapters.md](docs/design/vm-adapters.md) | How a VM manager plugs in: the adapter contract |
 | [docs/design/ipp-printers.md](docs/design/ipp-printers.md) | Agentless printers: the client's IPP printers as IPP-over-USB devices |
-| [ARCHITECTURE.md](ARCHITECTURE.md) | How the server works, with sequence diagrams |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | The project's goals, and how the server works, with sequence diagrams |
 | [packaging/qemu](packaging/qemu) | The optional QEMU patches |
 | [packaging/libvirt](packaging/libvirt) | The libvirt patch for running the service under its own account |
 | [packaging/selinux](packaging/selinux) | The SELinux module: the service's and libvirt adapter's domains, libvirt's D-Bus display |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | How to give feedback and contribute |
-
-## Goals
-
-- Hardware video encoding on the host (VA-API first: Intel and AMD GPUs, integrated ones
-  included), so that one inexpensive GPU serves several consoles, with a CPU fallback.
-- Standard WebRTC in any modern browser: no plugin, no client installation required.
-- Independence from the VM manager: the server attaches to running VMs (QMP and D-Bus), and each
-  VM manager plugs in through a small adapter that lists its VMs and starts them, so it works
-  with libvirt, plain QEMU, or any other manager.
-
-## Design
-
-See [ARCHITECTURE.md](ARCHITECTURE.md): video encoding with VA-API (or libvpx on the CPU), WebRTC
-with str0m, royalty-free AV1 by default and VP9 4:4:4 for sharp colored text, and the Remote
-Desktop Protocol's device redirection formats carried over WebRTC data channels.
 
 ## License
 

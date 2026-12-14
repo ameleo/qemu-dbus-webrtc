@@ -22,6 +22,7 @@ flowchart LR
     qemu <-- "D-Bus over a character device" --> agent
 ```
 
+- [Goals](#goals)
 - [Source layout](#source-layout)
 - [VMs](#vms)
 - [Sessions](#sessions)
@@ -34,6 +35,15 @@ flowchart LR
 - [Control, shadowing and power](#control-shadowing-and-power)
 - [Devices over data channels](#devices-over-data-channels)
 - [Metrics](#metrics)
+
+## Goals
+
+- Hardware video encoding on the host (VA-API first: Intel and AMD GPUs, integrated ones
+  included), so that one inexpensive GPU serves several consoles, with a CPU fallback.
+- Standard WebRTC in any modern browser: no plugin, no client installation required.
+- Independence from the VM manager: the server attaches to running VMs (QMP and D-Bus), and each
+  VM manager plugs in through a small adapter that lists its VMs and starts them, so it works
+  with libvirt, plain QEMU, or any other manager.
 
 ## Source layout
 
