@@ -7,10 +7,11 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{Instrument, debug, info, warn};
 
 use qdw_protocol::Message;
+use qdw_protocol::fragment::{self, Reassembler};
 use qdw_protocol::v1::camera_message::Message as CameraIn;
 use qdw_protocol::v1::{
     BandwidthEstimate, CameraAdded, CameraControlValue, CameraMessage, CameraStart, CameraStop,
-    Control, ControlMessage, ControlRequest, EncodeLatency, Ended, Input, Microphone,
+    Control, ControlMessage, ControlRequest, EncodeLatency, Ended, Input, IppMessage, Microphone,
     MonitorLayout, PointerMode, Power, PowerAction, PowerDone, SessionDescription, VideoPause,
     Waiting, client_message, control_message, ended, server_message,
 };
@@ -472,6 +473,16 @@ fn camera_message(message: CameraIn) -> Vec<u8> {
     .encode_to_vec()
 }
 
+/// Messages of the "ipp" channel, for the client: in fragments when larger than a data channel
+/// message.
+fn send_ipp(session: &Session, messages: Vec<IppMessage>) {
+    for message in messages {
+        for part in fragment::encode(&message) {
+            session.send(Channel::Ipp, part);
+        }
+    }
+}
+
 fn send_all(session: &Session, channel: Channel, messages: Vec<Vec<u8>>) {
     for message in messages {
         session.send(channel, message);
@@ -542,6 +553,8 @@ async fn run(
         };
         session.send(Channel::Control, message.encode_to_vec());
     };
+    // The "ipp" channel's messages, put back together from their fragments.
+    let mut ipp_in = Reassembler::<IppMessage>::default();
     let mut reception = tokio::time::interval(std::time::Duration::from_secs(5));
     // The power actions under way answer here.
     let (power_done_tx, mut power_done) = mpsc::unbounded_channel::<(PowerAction, Result<()>)>();
@@ -694,6 +707,13 @@ async fn run(
                         warn!(error = %format!("{e:#}"), "printer");
                     }
                 }
+                // The client's IPP printers, shown in the guest as IPP-over-USB printers in
+                // usb-redir slots; refused to a shadow client.
+                Some(Signal::Message(Channel::Ipp, bytes)) => match ipp_in.push(&bytes) {
+                    Ok(Some(message)) => send_ipp(session, usb.ipp_message(message).await),
+                    Ok(None) => {}
+                    Err(e) => warn!(error = %e, "IPP message dropped"),
+                },
                 Some(Signal::Message(Channel::Usb, bytes)) => match usb.message(&bytes).await {
                     Ok(messages) => send_all(session, Channel::Usb, messages),
                     Err(e) => warn!(error = %format!("{e:#}"), "usb"),
@@ -717,7 +737,7 @@ async fn run(
                         send_microphone(*mic_wanted.borrow_and_update());
                     }
                 }
-                Some(Signal::Open(Channel::Input | Channel::Printer | Channel::Camera | Channel::Usb)) => {}
+                Some(Signal::Open(Channel::Input | Channel::Printer | Channel::Camera | Channel::Usb | Channel::Ipp)) => {}
                 Some(Signal::Path(path)) => report_path(socket, path).await?,
                 Some(Signal::Estimate(estimate)) => {
                     // The user's bandwidth sets the bitrate of the video, which all viewers
@@ -820,6 +840,7 @@ async fn run(
                     session.send(Channel::Camera, camera_message(CameraIn::SetControl(value)));
                 }
             },
+            Some(event) = follow.usb.ipp_events.recv() => send_ipp(session, usb.ipp_event(event)),
             Some(event) = follow.usb.events.recv() => {
                 for (message, held) in usb.event(event) {
                     match held {

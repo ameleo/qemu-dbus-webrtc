@@ -62,13 +62,19 @@ pub struct Packet {
     pub body: Vec<u8>,
 }
 
-/// The largest packet taken from the usb-guest: it sends control transfers (at most 64 KiB)
-/// and requests, never bulk data, to the devices played here (a camera).
-const MAX_PACKET: usize = 70_000;
+/// The largest packet a camera takes from the usb-guest: it sends control transfers (at most
+/// 64 KiB) and requests, never bulk data, to a device that only streams.
+pub const MAX_PACKET: usize = 70_000;
 
 /// The packets in `buffer`, taken out of it as they are whole. `ids64`: whether the header has
-/// a 64-bit id, which both sides agree on in their hellos; until then, 32 bits.
-pub fn take_packets(buffer: &mut Vec<u8>, ids64: &mut bool, ours: u32) -> Result<Vec<Packet>> {
+/// a 64-bit id, which both sides agree on in their hellos; until then, 32 bits. A packet longer
+/// than `max` bytes is an error.
+pub fn take_packets(
+    buffer: &mut Vec<u8>,
+    ids64: &mut bool,
+    ours: u32,
+    max: usize,
+) -> Result<Vec<Packet>> {
     let mut packets = Vec::new();
     let mut at = 0;
     loop {
@@ -79,7 +85,7 @@ pub fn take_packets(buffer: &mut Vec<u8>, ids64: &mut bool, ours: u32) -> Result
         let word = |i: usize| u32::from_le_bytes(buffer[at + i..at + i + 4].try_into().unwrap());
         let kind = word(0);
         let length = word(4) as usize;
-        if length > MAX_PACKET {
+        if length > max {
             bail!("usbredir packet of {length} bytes");
         }
         let id = if *ids64 {
@@ -155,12 +161,12 @@ mod tests {
         wire.extend(encode(packet::GET_CONFIGURATION, 7, true, &[]));
         let mut buffer = wire[..20].to_vec();
         assert!(
-            take_packets(&mut buffer, &mut ids64, OUR_CAPS)
+            take_packets(&mut buffer, &mut ids64, OUR_CAPS, MAX_PACKET)
                 .unwrap()
                 .is_empty()
         );
         buffer.extend_from_slice(&wire[20..]);
-        let packets = take_packets(&mut buffer, &mut ids64, OUR_CAPS).unwrap();
+        let packets = take_packets(&mut buffer, &mut ids64, OUR_CAPS, MAX_PACKET).unwrap();
         assert!(ids64);
         assert_eq!(packets.len(), 2);
         assert_eq!(

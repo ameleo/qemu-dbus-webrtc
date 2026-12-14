@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 
 use qdw_audio::OpusFrame;
 use qdw_protocol::{
-    CAMERA_CHANNEL, CLIPBOARD_CHANNEL, CONTROL_CHANNEL, INPUT_CHANNEL, POINTER_CHANNEL,
-    PRINTER_CHANNEL, USB_CHANNEL,
+    CAMERA_CHANNEL, CLIPBOARD_CHANNEL, CONTROL_CHANNEL, INPUT_CHANNEL, IPP_CHANNEL,
+    POINTER_CHANNEL, PRINTER_CHANNEL, USB_CHANNEL,
 };
 use qdw_screen::encode::{Codec, EncodedFrame};
 
@@ -62,10 +62,12 @@ pub enum Channel {
     Camera,
     /// The client's USB devices, both ways.
     Usb,
+    /// The client's IPP printers, both ways.
+    Ipp,
 }
 
 impl Channel {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Input,
         Self::Pointer,
         Self::Clipboard,
@@ -73,6 +75,7 @@ impl Channel {
         Self::Printer,
         Self::Camera,
         Self::Usb,
+        Self::Ipp,
     ];
 
     pub fn label(self) -> &'static str {
@@ -84,6 +87,7 @@ impl Channel {
             Self::Printer => PRINTER_CHANNEL,
             Self::Camera => CAMERA_CHANNEL,
             Self::Usb => USB_CHANNEL,
+            Self::Ipp => IPP_CHANNEL,
         }
     }
 }

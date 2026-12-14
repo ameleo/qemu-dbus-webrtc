@@ -4,10 +4,10 @@ This document defines how a client's printers reach the guest without an agent: 
 shows each one in the VM as an IPP-over-USB printer, and relays the guest's IPP requests to
 the real printer through the client.
 
-Status: contract only (the `ipp` data channel in
-[qdw.proto](../../crates/protocol/proto/qdw.proto)). The server side is not implemented; a
-mock-up validated the guest side (see [Measurements](#measurements)). The `printer` data
-channel (OXPS jobs to the agent's virtual printer) goes away once `ipp` is implemented.
+Status: the `ipp` data channel ([qdw.proto](../../crates/protocol/proto/qdw.proto)) and the
+server side ([server/src/guest/ippusb.rs](../../server/src/guest/ippusb.rs)) are implemented;
+a mock-up validated the guest side (see [Measurements](#measurements)). The `printer` data
+channel (OXPS jobs to the agent's virtual printer) goes away once clients use `ipp`.
 
 ## Overview
 
@@ -43,8 +43,8 @@ What the server plays, after the USB Print Interface Class IPP Protocol Specific
 
 - Device descriptor of class 0, vendor 0x46F4 (QEMU's), product 0x0101. The serial number
   string is derived from the printer's `printer-uuid`, so that the guest finds the same printer
-  in a later session; without a uuid, from the client's printer id (a new printer each
-  session).
+  in a later session; without a uuid, the device has no serial number, and the guest knows it
+  by the port it is on.
 - One configuration with two interfaces of class 7 (printer), subclass 1, protocol 4 (IPP
   over USB), each at alternate 0 with one bulk OUT and one bulk IN endpoint (3.2: at least two
   interfaces, all functionally equal).
