@@ -55,83 +55,35 @@ I write it with the help of AI coding assistants; commits say so with an `Assist
 I decide what goes in, test every change on real hardware, and answer for it. Feedback, reviews
 and contributions are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## Use cases
+
+- **Virtual desktops (Cloud PCs):** users reach their own VM from a browser or the native client,
+  with their security keys, smart cards, webcams and printers, several monitors and sound.
+- **Administration console:** the VM from power-on, for an OS installation, a stuck update or a
+  recovery, without any guest software.
+- **Closed networks:** VMs on segmented or isolated networks, used remotely without opening
+  those networks to their users.
+
 ## Features
 
-### Without guest software
+Without guest software:
 
-- **Hardware video encoding** with VA-API, in AV1, HEVC or VP9, without a media framework.
-  - Zero-copy from the DMA-BUF QEMU exports when the VM uses GL; from shared memory otherwise
-    (`gl=off`, 2D virtio-vga).
-  - One encoder per screen, shared by all viewers, up to 60 fps, driven by guest updates.
-  - Nothing is encoded without viewers, nor for screens the client does not display.
-  - Keyframe requests and bitrate changes apply on the next frame.
-  - 10-bit encoding (AV1, HEVC) for clients that support it, to avoid banding in gradients.
-- **Software fallback:** VP9 with libvpx, in 4:2:0 or 4:4:4 (`--software`). It is selected
-  automatically when the host has no hardware encoder.
-- **Congestion control:** the bitrate follows a Google Congestion Control (GCC) estimate, between
-  4 and 30 Mbit/s. On a constrained link, frames are dropped rather than queued.
-- **Through NATs and firewalls:** ICE with STUN, so most clients connect without any port
-  forwarding. TURN relays (coturn or a TURN service) cover the networks where no direct path
-  works.
-- **Multi-monitor:** one guest screen per client monitor, up to four, following the client's
-  layout. In Chrome and Edge (Window Management API), the page's "All monitors" button opens one
-  window per monitor, full screen after a click in it, or at once for the sites that Chrome's
-  `AutomaticFullscreenAllowedForUrls` policy lists. Other browsers display the first screen.
-- **Resolution** follows the client window.
-- **One user at a time:** a new client takes over the session.
-- **Reset** of a guest that no longer answers, from the toolbar, after confirmation, for allowed
-  users. It goes through the VM's adapter, or QEMU's QMP socket.
-- **Browsers:** Chrome and Firefox, with packet loss recovery (NACK/RTX). Clients are told when
-  they cannot decode the stream (Firefox does not support VP9 4:4:4).
-- **Input:** keyboard by scancode, so the guest applies its own layout. The client draws the
-  cursor, so it moves without the video's latency.
-- **Audio** (Opus), and the microphone while a guest application records.
-- **Pause:** a hidden client window receives no video and costs no encoding. Audio continues.
-- **HTTPS only.** Browsers also require HTTPS for clipboard, microphone and camera access.
-- **USB redirection** (native client): a client's USB device in the guest, with the guest's own
-  drivers, first of all security keys (FIDO2, smart card, OTP). The VM's definition decides how
-  many devices it takes, and which ([docs/guests.md](docs/guests.md#usb-devices)).
-- **Camera redirection:** client cameras in the guest as USB webcams (UVC 1.5), with their
-  controls (brightness, focus, zoom), without the guest agent. Each camera takes one of the VM's
-  USB slots. The guest gets the client's H.264, or NV12 when the host's GPU decodes H.264. A
-  camera streams only while a guest application uses it.
-- **Printer redirection** (native client): printers the client reaches over IPP appear in the
-  guest as IPP-over-USB printers, installed by the guest's own driverless support (Microsoft IPP
-  Class Driver on Windows, ipp-usb and CUPS on Linux). Each printer takes one of the VM's USB
-  slots ([docs/design/ipp-printers.md](docs/design/ipp-printers.md)).
-- **Metrics** for Prometheus, in the OpenMetrics text format: sessions, media paths, encoding,
-  network (`[metrics] listen`, off by default).
+- Hardware video encoding (VA-API: AV1, HEVC, VP9), up to 60 fps, with a CPU fallback (VP9).
+- Congestion control, and clients behind NATs and firewalls (ICE, STUN, TURN).
+- Up to four monitors, following the client's layout; the resolution follows the client window.
+- Keyboard by scancode, so the guest applies its own layout; audio and microphone.
+- USB devices (FIDO2, smart cards), cameras (UVC) and network printers (IPP over USB) in the
+  guest, with its own drivers; USB devices and printers from the native client.
+- Reset of a guest that no longer answers; metrics for Prometheus.
 
-### With the guest agent
+With the optional guest agent (Linux and Windows): clipboard, file copy and paste, session lock
+when the user leaves, and shadowing with the user's consent.
 
-The guest agent implements the
-[qdw-agent-protocol](https://github.com/ameleo/qdw-agent-protocol) D-Bus interface.
-
-- **Clipboard:** text and images, in both directions.
-- **File copy and paste** in both directions, with Explorer's progress dialog (native client).
-- **Session lock** when the user leaves: at once on a disconnect, or a minute after a lost
-  connection that the client did not restore.
-- **Shadowing with consent:** an allowed user can watch the session (`?shadow` in the URL), and
-  control it too, once the user signed in to the guest agrees on their own desktop. The agent
-  shows who watches, with a way to stop.
-
-Agents, both under the GPL version 3:
-
-- [qdw-agent-linux](https://github.com/ameleo/qdw-agent-linux) for Linux
-  guests;
-- [qdw-agent-win](https://github.com/ameleo/qdw-agent-win) for Windows
-  guests.
-
-### Clients
-
-- **The web page** served by the server. It speaks English or French, following the browser.
-  Its toolbar slides down from the top: microphone, camera, all monitors, full screen,
-  Ctrl+Alt+Del, connection details, disconnect. Files and folders dropped on it go to the guest's
-  clipboard. It reconnects by itself after a lost connection.
-- **A native client** based on libwebrtc, in development.
-
-The client protocol is defined in Protocol Buffers
+Clients: the web page the server serves (Chrome, Firefox, Edge), and a native client based on
+libwebrtc, in development. The client protocol is defined in Protocol Buffers
 ([qdw.proto](crates/protocol/proto/qdw.proto)), so other clients can be built from it.
+
+Details in [docs/features.md](docs/features.md).
 
 ## Tested with
 
@@ -151,123 +103,15 @@ library. The contract is in [docs/design/vm-adapters.md](docs/design/vm-adapters
 Rust crate ([crates/adapter](crates/adapter)) and libvirt's adapter as the reference
 ([adapters/libvirt](adapters/libvirt)).
 
-## Quick start
+## Getting started
 
-This quick start uses direct access: the host serves its own page and accounts. It is for
-trials and testing only; a deployment puts the hosts behind a connection broker
-([docs/configuration.md](docs/configuration.md#connection-broker)).
-
-### Requirements
-
-| | Packages |
-|---|---|
-| Runtime | libva with the GPU's VA driver (Intel `iHD`, or Mesa for AMD), libvpx, libopus; libvirt-dbus for libvirt's adapter |
-| Build | The same libraries' development files, and libclang for the generated bindings |
-
-**QEMU:** a stock QEMU works; no patch is required. The patches in
-[packaging/qemu](packaging/qemu) fix specific issues:
-
-| Patch | Needed for | Without it | Upstream |
-|---|---|---|---|
-| 0001 | A 2D virtio-vga with `blob=on` | The picture freezes | Yes, in QEMU 11.2 |
-| 0002 | A Windows guest with a GL virtio-gpu | QEMU aborts when the guest reloads its display driver | No |
-| 0003 | Windows with several monitors | Windows cannot tell the screens apart | No |
-| 0004 | Windows at 3840x2160 | Windows may drop the requested mode | No |
-| 0005 | Several monitors | The pointer reaches the first screen only | No |
-| 0006 | A guest that drives fewer outputs than it has (Windows' installer) | The pointer stops short of the screen's right edge | No |
-
-**libvirt:** to run the service under its own account rather than root, libvirt needs the patch
-in [packaging/libvirt](packaging/libvirt) and `dbus_allowed_users = [ "qemu-dbus-webrtc" ]` in
-`/etc/libvirt/qemu.conf`.
-
-### Prepare a VM
-
-The VM needs a D-Bus display. With libvirt, in the domain's `<devices>`:
-
-```xml
-<graphics type='dbus'>
-  <gl enable='yes' rendernode='/dev/dri/renderD128'/>
-  <audio id='1'/>
-</graphics>
-<audio id='1' type='dbus'>
-  <input mixingEngine='no'/>
-  <output mixingEngine='no'/>
-</audio>
-<sound model='ich9'>
-  <codec type='duplex'/>
-  <audio id='1'/>
-</sound>
-<video>
-  <model type='virtio' heads='1' primary='yes'>
-    <!-- 'yes' for a Linux guest (virgl); 'no' for Windows -->
-    <acceleration accel3d='yes'/>
-  </model>
-</video>
-<!-- Optional: the guest agent's channel -->
-<channel type='dbus'>
-  <source channel='fr.ameleo.agent.0'/>
-  <target type='virtio' name='fr.ameleo.agent.0'/>
-</channel>
-```
-
-A host without GL needs `gl` off: see [docs/guests.md](docs/guests.md#a-host-without-gl). For
-USB redirection, add `usb-redir` slots: see [docs/guests.md](docs/guests.md#usb-devices).
-
-### Build and run
-
-1. Build:
-
-   ```
-   cargo build --release
-   ```
-
-2. Get a certificate. The server only serves HTTPS. Use your own ACME client (certbot, step...)
-   for a public or private CA. For testing, a self-signed certificate works:
-
-   ```
-   openssl req -x509 -newkey rsa:2048 -nodes -days 365 -subj /CN=localhost -keyout key.pem -out cert.pem
-   ```
-
-3. Hash a password:
-
-   ```
-   $ target/release/qemu-dbus-webrtc hash-password
-   password:
-   again:
-   $argon2id$v=19$m=65536,t=3,p=4$FSOapFmxi8EikVc18No5Kg$ZGe9yEuQ77mKg9YW3pisGRd/FCe39f7jiXFbEi5Hmvg
-   ```
-
-4. Write a configuration file, `config.toml`. Replace the `password` value with the output of
-   step 3:
-
-   ```toml
-   [listen]
-   address = "0.0.0.0:8090"
-   certificate = "cert.pem"
-   key = "key.pem"
-
-   [[account]]
-   user = "alice"
-   password = "$argon2id$v=19$m=65536,t=3,p=4$FSOapFmxi8EikVc18No5Kg$ZGe9yEuQ77mKg9YW3pisGRd/FCe39f7jiXFbEi5Hmvg"
-   vms = ["*"]
-   ```
-
-5. Start the server, then libvirt's adapter, which tells it of the domains, both as root (the
-   packaged service runs each under an account of its own, see
-   [docs/deployment.md](docs/deployment.md)):
-
-   ```
-   mkdir -p /run/qemu-dbus-webrtc
-   target/release/qemu-dbus-webrtc --config config.toml
-   target/release/qdw-adapter-libvirt
-   ```
-
-6. Open `https://<host>:8090/vm/<name>/`, where `<name>` is the libvirt domain's name. The VM's
-   UUID works too (`virsh domuuid <name>` prints it). A domain that is off starts.
-
-One server handles all the VMs of its host. It finds them through the VM managers' adapters
-(libvirt's domains with `<graphics type='dbus'/>`, or another manager's VMs), or a static list
-(`[[vm]]`).
+Requirements: a host with a VA-API GPU (or the CPU fallback), libvirt or plain QEMU with
+`-display dbus`; a stock QEMU works, and optional patches fix specific issues. The steps to
+prepare a VM, build and run are in [docs/quick-start.md](docs/quick-start.md). They use direct
+access, where the host serves its own page and accounts: for trials and testing only. A
+deployment puts the hosts behind a connection broker
+([docs/configuration.md](docs/configuration.md#connection-broker)), and runs the packaged service
+([docs/deployment.md](docs/deployment.md)).
 
 ## Security
 
@@ -336,6 +180,8 @@ server process still does not get the host.
 
 | Document | Contents |
 |---|---|
+| [docs/features.md](docs/features.md) | Everything the server and its clients do, in detail |
+| [docs/quick-start.md](docs/quick-start.md) | Prepare a VM, build and run, for trials and testing |
 | [docs/configuration.md](docs/configuration.md) | Command-line options, accounts, network, TURN relay, connection broker, metrics, codecs |
 | [docs/deployment.md](docs/deployment.md) | The RPM and systemd service, certificates, TPM sealing, certbot renewal |
 | [docs/security-standards.md](docs/security-standards.md) | How the project stands against ANSSI and NIST recommendations, gaps included |
