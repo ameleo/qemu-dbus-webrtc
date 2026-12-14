@@ -272,10 +272,12 @@ impl Names<'_> {
 
     /// The printer's response, for the guest. The printer's URIs are one at the guest's: of
     /// `printer-uri-supported` and its parallel attributes (RFC 8011, 5.4.2 and 5.4.3, same
-    /// cardinality), the first value stays, without TLS.
+    /// cardinality), the first value stays, without TLS. `printer-strings-uri` goes: the
+    /// guest would fetch that file over the USB link, which carries only IPP requests.
     pub fn response_to_guest(&self, message: &mut Message) {
         rewrite(message, |v| self.to_guest(v));
         for group in message.groups.iter_mut().filter(|g| g.tag == tag::PRINTER) {
+            group.attributes.retain(|a| a.name != "printer-strings-uri");
             if !group
                 .attributes
                 .iter()
@@ -448,6 +450,10 @@ mod tests {
                     keywords("uri-security-supported", &["none", "tls"]),
                     keywords("uri-authentication-supported", &["none", "none"]),
                     uri("printer-icons", &["https://192.0.2.7/icon.png"]),
+                    uri(
+                        "printer-strings-uri",
+                        &["https://192.0.2.7/ipp/strings/dict/fr.txt"],
+                    ),
                 ],
             },
             Group {
