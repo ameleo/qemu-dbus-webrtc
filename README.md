@@ -32,7 +32,7 @@ or a native client.
 
 ## Why
 
-This is a personal project, developed in my spare time.
+This is a personal project.
 
 I wanted a console that shows the whole life of a virtual machine, from power-on: the firmware,
 the boot menu, the "Working on updates" screens. Remote desktops only connect once the guest OS
