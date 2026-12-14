@@ -11,8 +11,8 @@ use std::pin::Pin;
 use qdw_protocol::broker::v1::broker_client::BrokerClient;
 use qdw_protocol::broker::v1::broker_server::{Broker, BrokerServer};
 use qdw_protocol::broker::v1::{
-    BrokerMessage, Connect, Hello, HostMessage, Inventory, RelayMessage, User, Vm, broker_message,
-    host_message, relay_message,
+    BrokerMessage, Connect, Hello, HostMessage, Inventory, RelayMessage, User, Vm, VmState,
+    broker_message, host_message, relay_message,
 };
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
@@ -58,6 +58,7 @@ impl Broker for TestBroker {
             return Err(Status::invalid_argument("an inventory after the Hello"));
         };
         assert_eq!(hello.host_id, "host-1");
+        assert_eq!(inventory.vms[0].state(), VmState::Running);
         let vm = inventory.vms[0].uuid.clone();
         let (tx, rx) = mpsc::channel(4);
         tx.send(Ok(BrokerMessage {
@@ -141,6 +142,7 @@ async fn host_and_broker() {
                 names: vec!["win11".into()],
                 running: true,
                 startable: false,
+                state: VmState::Running.into(),
             }],
         }),
     ] {
