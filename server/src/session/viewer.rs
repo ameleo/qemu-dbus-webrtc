@@ -11,9 +11,9 @@ use qdw_protocol::fragment::{self, Reassembler};
 use qdw_protocol::v1::camera_message::Message as CameraIn;
 use qdw_protocol::v1::{
     BandwidthEstimate, CameraAdded, CameraControlValue, CameraMessage, CameraStart, CameraStop,
-    Control, ControlMessage, ControlRequest, EncodeLatency, Ended, Input, IppMessage, Microphone,
-    MonitorLayout, PointerMode, Power, PowerAction, PowerDone, SessionDescription, VideoPause,
-    Waiting, client_message, control_message, ended, server_message,
+    Control, ControlMessage, ControlRequest, DeviceMap, EncodeLatency, Ended, Input, IppMessage,
+    Microphone, MonitorLayout, PointerMode, Power, PowerAction, PowerDone, SessionDescription,
+    VideoPause, Waiting, client_message, control_message, ended, server_message,
 };
 
 use super::shared::{Request, Shared};
@@ -494,6 +494,24 @@ fn send_ipp(
     }
 }
 
+/// Send the client its device map if it changed since `sent`.
+fn send_device_map(
+    session: &Session,
+    usb: &ViewerUsb,
+    usb_slots: u32,
+    sent: &mut Option<DeviceMap>,
+) {
+    let map = usb.device_map(usb_slots);
+    if sent.as_ref() == Some(&map) {
+        return;
+    }
+    let message = ControlMessage {
+        message: Some(control_message::Message::DeviceMap(map.clone())),
+    };
+    session.send(Channel::Control, message.encode_to_vec());
+    *sent = Some(map);
+}
+
 fn send_all(session: &Session, channel: Channel, messages: Vec<Vec<u8>>) {
     for message in messages {
         session.send(channel, message);
@@ -550,6 +568,8 @@ async fn run(
     // Whether the guest records, for the user's client once its control channel is open.
     let mut mic_wanted = shared.mic.wanted();
     let mut control_open = false;
+    // The device map the user's client was sent last.
+    let mut map_sent: Option<DeviceMap> = None;
     let send_microphone = |wanted: bool| {
         let message = ControlMessage {
             message: Some(control_message::Message::Microphone(Microphone { wanted })),
@@ -752,6 +772,8 @@ async fn run(
                     send_pointer_mode(*follow.pointer_mode.borrow_and_update());
                     if user {
                         send_microphone(*mic_wanted.borrow_and_update());
+                        follow.usb.changes.borrow_and_update();
+                        send_device_map(session, usb, follow.usb_slots, &mut map_sent);
                     }
                 }
                 Some(Signal::Open(Channel::Input | Channel::Printer | Channel::Camera | Channel::Usb | Channel::Ipp)) => {}
@@ -814,6 +836,10 @@ async fn run(
             }
             Ok(()) = mic_wanted.changed(), if user && control_open => {
                 send_microphone(*mic_wanted.borrow_and_update());
+            }
+            Ok(()) = follow.usb.changes.changed(), if user && control_open => {
+                follow.usb.changes.borrow_and_update();
+                send_device_map(session, usb, follow.usb_slots, &mut map_sent);
             }
             Ok(()) = follow.clip.guest.changed(), if user => {
                 let guest = follow.clip.guest.borrow_and_update().clone();
