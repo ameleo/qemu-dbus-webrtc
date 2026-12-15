@@ -57,15 +57,16 @@ pub const USB_CHANNEL: &str = "usb";
 /// offer.
 pub const MAX_CAMERA_STREAMS: usize = 4;
 
-/// The most bytes of an IPP request's document the server sends before the client
-/// acknowledges them: 1 MiB.
+/// The most bytes of an IPP request's document or an eSCL request's body the server sends
+/// before the client acknowledges them, and of an eSCL response's body the client sends
+/// before the server does: 1 MiB.
 pub const IPP_WINDOW: u32 = 1024 * 1024;
 
 /// The largest encoded IPP message, put together from its [`v1::IppFragment`] pieces: 4 MiB.
 pub const MAX_IPP_MESSAGE: usize = 4 * 1024 * 1024;
 
-/// The largest data chunk of a [`v1::ClipboardData`], a [`v1::ClipboardFileData`] or a
-/// [`v1::UsbData`]: 60 KiB.
+/// The largest data chunk of a [`v1::ClipboardData`], a [`v1::ClipboardFileData`], a
+/// [`v1::UsbData`] or a [`v1::IppResponseData`]: 60 KiB.
 /// A data channel message is 64 KiB at most, whole, when the other side announces no larger
 /// limit in its SDP (RFC 8841, and the server announces none); libwebrtc does not send a
 /// larger one. The 4 KiB left are for the message's other fields.
