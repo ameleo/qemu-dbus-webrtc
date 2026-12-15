@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://ameleo.github.io/qemu-dbus-webrtc/sitemap.xml

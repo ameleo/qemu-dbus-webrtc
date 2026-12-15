@@ -1,0 +1,60 @@
+name: Site
+
+# The project's site (mkdocs.yml), built from the repository's Markdown: checked on pull requests,
+# published to GitHub Pages from main.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "**.md"
+      - "docs/**"
+      - "mkdocs.yml"
+      - ".mkdocs/**"
+      - ".github/workflows/pages.yml"
+  pull_request:
+    paths:
+      - "**.md"
+      - "docs/**"
+      - "mkdocs.yml"
+      - ".mkdocs/**"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: pip install -r .mkdocs/requirements.txt
+      # Strict: a broken link or a missing page fails the build.
+      - run: mkdocs build --strict --site-dir _site
+        env:
+          NO_MKDOCS_2_WARNING: "1"
+      - if: github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: _site
+
+  deploy:
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5
