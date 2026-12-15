@@ -3,6 +3,19 @@
 What each release brings. The packages are on the
 [releases page](https://github.com/ameleo/qemu-dbus-webrtc/releases).
 
+## Unreleased
+
+### Added
+
+- **Scanners without the guest agent:** a printer the client announces with its scanner's eSCL
+  root (Mopria eSCL) shows in the guest as a printer and a scanner, on the same IPP-over-USB
+  device and usb-redir slot. The server relays the guest's requests under `/eSCL` to the
+  scanner through the client (new `IppHttpRequest`, `IppResponseHead`, `IppResponseData`,
+  `IppResponseEnd` and `IppResponseAck` messages on the `ipp` channel), and streams the scanned
+  pages back at the guest's pace. Validated with the native client and a real HP printer from
+  a Windows 11 guest (Microsoft eSCL Class Driver) and a Fedora guest (ipp-usb, Skanpage)
+  ([docs/design/ipp-printers.md](docs/design/ipp-printers.md)).
+
 ## 0.7.0 — 2026-12-15
 
 Printers without the guest agent, and a map of the VM's USB slots for the client.

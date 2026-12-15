@@ -13,6 +13,11 @@
 //! else, as the Device Info descriptor says no "Any HTTP" (6.1). GET_DEVICE_ID, GET_PORT_STATUS
 //! and SOFT_RESET follow the USB Device Class Definition for Printing Devices 1.1.
 //!
+//! A printer announced with a scanner has the Scan capability too (4.3), and a third interface,
+//! one more than its functions (3): the guest's requests under /eSCL (Mopria eSCL) go to the
+//! client, which sends them to the scanner, and the scanner's responses stream back to the guest
+//! as the guest reads them.
+//!
 //! What the guest writes on an interface is read only as far as the client takes it: a
 //! document goes within [`IPP_WINDOW`] unacknowledged bytes, and the guest's bulk OUT transfers
 //! complete as they are read, so that the guest waits for a slow printer.
@@ -28,7 +33,7 @@ use tokio::net::UnixStream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tracing::{debug, info, warn};
 
-use super::ipp::{self, Files, Names, Uri};
+use super::ipp::{self, EsclRoot, Files, Names, Uri};
 use super::usbredir::{
     OUR_CAPS, Packet, encode, hello, packet, status, string_descriptor, take_packets,
 };
@@ -163,6 +168,21 @@ pub enum Event {
         uri: String,
         held: Held,
     },
+    /// An HTTP request to the printer's scanner: `path` and `query` under its eSCL root.
+    HttpRequest {
+        exchange: u32,
+        method: String,
+        path: String,
+        query: String,
+        content_type: String,
+        body: bool,
+        held: Held,
+    },
+    /// The guest read `bytes` more bytes of a scanner's response body.
+    ResponseAck {
+        exchange: u32,
+        bytes: u32,
+    },
 }
 
 /// What the client answers.
@@ -183,10 +203,46 @@ pub enum Command {
     Abort {
         exchange: u32,
     },
+    /// The head of a scanner's response.
+    ResponseHead {
+        exchange: u32,
+        http_status: u32,
+        content_type: String,
+        location: String,
+        length: Option<u64>,
+    },
+    /// The next piece of its body.
+    ResponseData {
+        exchange: u32,
+        data: Vec<u8>,
+    },
+    /// The body was sent whole.
+    ResponseEnd {
+        exchange: u32,
+    },
 }
 
-/// The two IPP USB interfaces: bulk OUT and IN endpoints of each.
-const INTERFACES: [(u8, u8); 2] = [(0x01, 0x81), (0x02, 0x82)];
+impl Command {
+    fn exchange(&self) -> u32 {
+        match self {
+            Command::Response { exchange, .. }
+            | Command::Ack { exchange, .. }
+            | Command::Abort { exchange }
+            | Command::ResponseHead { exchange, .. }
+            | Command::ResponseData { exchange, .. }
+            | Command::ResponseEnd { exchange } => *exchange,
+        }
+    }
+}
+
+/// The IPP USB interfaces: bulk OUT and IN endpoints of each. A printer has the first two, a
+/// printer with a scanner the three.
+const INTERFACES: [(u8, u8); 3] = [(0x01, 0x81), (0x02, 0x82), (0x03, 0x83)];
+
+/// The interfaces of a printer, with a scanner or not.
+fn interfaces(scanner: bool) -> &'static [(u8, u8)] {
+    &INTERFACES[..if scanner { 3 } else { 2 }]
+}
 
 fn device_descriptor(identity: &Identity) -> Vec<u8> {
     let mut d = vec![18, 1];
@@ -213,11 +269,13 @@ fn qualifier_descriptor() -> Vec<u8> {
 }
 
 /// The Device Info descriptor (4.3): release 1, one capabilities descriptor, the IPP Basic
-/// Capabilities: Print (bit 1, the least significant) only, no authentication; the IPP versions
-/// left to IPP (index 0), the printer's uuid in a string if known.
-fn device_info_descriptor(identity: &Identity) -> Vec<u8> {
+/// Capabilities: Print (bit 1, the least significant), and Scan (bit 2) with a scanner; no
+/// "Any HTTP" (bit 5), no authentication; the IPP versions left to IPP (index 0), the
+/// printer's uuid in a string if known.
+fn device_info_descriptor(identity: &Identity, scanner: bool) -> Vec<u8> {
     let mut d = vec![0x0A, 0x21, 0x01, 0x01, 0x00, 0x04];
-    d.extend_from_slice(&0x0001u16.to_le_bytes());
+    let capabilities: u16 = if scanner { 0x0003 } else { 0x0001 };
+    d.extend_from_slice(&capabilities.to_le_bytes());
     let uuid = if identity.uuid.is_empty() {
         0
     } else {
@@ -227,12 +285,13 @@ fn device_info_descriptor(identity: &Identity) -> Vec<u8> {
     d
 }
 
-fn configuration_descriptor(identity: &Identity) -> Vec<u8> {
+fn configuration_descriptor(identity: &Identity, scanner: bool) -> Vec<u8> {
+    let interfaces = interfaces(scanner);
     let mut body = Vec::new();
-    for (number, (out, inp)) in INTERFACES.iter().enumerate() {
+    for (number, (out, inp)) in interfaces.iter().enumerate() {
         // Interface: Print class, Printers subclass, protocol 4 (IPP USB), at alternate 0.
         body.extend_from_slice(&[9, 4, number as u8, 0, 2, 0x07, 0x01, 0x04, 0]);
-        body.extend(device_info_descriptor(identity));
+        body.extend(device_info_descriptor(identity, scanner));
         for endpoint in [*out, *inp] {
             body.extend_from_slice(&[7, 5, endpoint, 0x02]);
             body.extend_from_slice(&BULK_MAX_PACKET.to_le_bytes());
@@ -242,46 +301,47 @@ fn configuration_descriptor(identity: &Identity) -> Vec<u8> {
     let total = (9 + body.len()) as u16;
     let mut d = vec![9, 2];
     d.extend_from_slice(&total.to_le_bytes());
-    // Two interfaces, configuration 1, self-powered, 2 mA.
-    d.extend_from_slice(&[INTERFACES.len() as u8, 1, 0, 0xC0, 1]);
+    // The interfaces, configuration 1, self-powered, 2 mA.
+    d.extend_from_slice(&[interfaces.len() as u8, 1, 0, 0xC0, 1]);
     d.extend(body);
     d
 }
 
-fn ep_info() -> Vec<u8> {
+fn ep_info(scanner: bool) -> Vec<u8> {
     let mut types = [255u8; 32];
     let intervals = [0u8; 32];
-    let mut interfaces = [0u8; 32];
+    let mut owners = [0u8; 32];
     let mut max_packet = [0u16; 32];
     for control in [0, 16] {
         types[control] = 0;
         max_packet[control] = 64;
     }
-    for (number, (out, inp)) in INTERFACES.iter().enumerate() {
+    for (number, (out, inp)) in interfaces(scanner).iter().enumerate() {
         for endpoint in [*out, *inp] {
             let at = usize::from(endpoint & 0x0F) + if endpoint & 0x80 != 0 { 16 } else { 0 };
             types[at] = 2;
-            interfaces[at] = number as u8;
+            owners[at] = number as u8;
             max_packet[at] = BULK_MAX_PACKET;
         }
     }
     let mut body = Vec::with_capacity(160);
     body.extend_from_slice(&types);
     body.extend_from_slice(&intervals);
-    body.extend_from_slice(&interfaces);
+    body.extend_from_slice(&owners);
     for size in max_packet {
         body.extend_from_slice(&size.to_le_bytes());
     }
     body
 }
 
-fn interface_info() -> Vec<u8> {
-    let mut body = (INTERFACES.len() as u32).to_le_bytes().to_vec();
+fn interface_info(scanner: bool) -> Vec<u8> {
+    let count = interfaces(scanner).len();
+    let mut body = (count as u32).to_le_bytes().to_vec();
     let mut numbers = [0u8; 32];
     let mut classes = [0u8; 32];
     let mut subclasses = [0u8; 32];
     let mut protocols = [0u8; 32];
-    for number in 0..INTERFACES.len() {
+    for number in 0..count {
         numbers[number] = number as u8;
         classes[number] = 0x07;
         subclasses[number] = 0x01;
@@ -341,6 +401,10 @@ struct Request {
     exchange: Option<u32>,
     /// It fetches a file of the printer, not an IPP request.
     fetch: bool,
+    /// It goes to the printer's scanner (eSCL), not an IPP request.
+    escl: bool,
+    /// The scanner's response, once its head went to the guest.
+    stream: Option<Stream>,
     /// The body's IPP operation, as far as read.
     operation: Vec<u8>,
     /// Whether the client was sent the request: then it ends with a response or an abort.
@@ -361,6 +425,8 @@ impl Request {
             stage,
             exchange,
             fetch: false,
+            escl: false,
+            stream: None,
             operation: Vec::new(),
             sent: false,
             data_sent: 0,
@@ -377,9 +443,14 @@ impl Request {
         request
     }
 
-    /// Whether the client's answer is awaited.
+    /// Whether the client's answer is awaited: its response, or the rest of a scanner's.
     fn awaited(&self) -> bool {
-        self.sent && !self.answered && self.response.is_none()
+        self.sent && (self.streaming() || !self.answered && self.response.is_none())
+    }
+
+    /// Whether a scanner's response is going to the guest, its end still to come.
+    fn streaming(&self) -> bool {
+        self.stream.as_ref().is_some_and(|s| !s.ended)
     }
 
     /// Answer the guest `status` in IPP itself, and drop the rest of the body.
@@ -389,15 +460,27 @@ impl Request {
         self.stage = Stage::Discard;
     }
 
-    /// The printer did not answer: server-error-service-unavailable, or 503 to a fetch.
+    /// The printer did not answer: server-error-service-unavailable, or 503 to a fetch or a
+    /// scanner's request.
     fn unavailable(&mut self) {
-        if self.fetch {
+        if self.fetch || self.escl {
             self.response = Some(http_response(&self.host, 503, None));
             self.stage = Stage::Discard;
         } else {
             self.answer_ipp(ipp::SERVICE_UNAVAILABLE);
         }
     }
+}
+
+/// A scanner's response, its head gone to the guest, its body coming.
+#[derive(Debug)]
+struct Stream {
+    /// The body's bytes still to come, by its Content-Length; none when it goes chunked.
+    left: Option<u64>,
+    /// No body goes to the guest (a 204, a 304, a status not taken): what comes is dropped.
+    drop: bool,
+    /// The client sent its end.
+    ended: bool,
 }
 
 enum Phase {
@@ -429,18 +512,92 @@ enum BodyStop {
 
 const IPP_TYPE: &str = "application/ipp";
 
-/// An HTTP response: its status, and a body with its Content-Type.
-fn http_response(host: &str, status: u32, body: Option<(&str, &[u8])>) -> Vec<u8> {
-    let reason = match status {
+/// A status's reason phrase, empty for those not known (RFC 9112, 4: it may be).
+fn reason(status: u32) -> &'static str {
+    match status {
         200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        304 => "Not Modified",
         400 => "Bad Request",
         401 => "Unauthorized",
         404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
         501 => "Not Implemented",
+        502 => "Bad Gateway",
         503 => "Service Unavailable",
         505 => "HTTP Version Not Supported",
         _ => "",
+    }
+}
+
+/// A header field value given by the client, if it may go in a header: not empty, no control
+/// characters (RFC 9110, 5.5), so that it cannot end its line.
+fn field_value(value: &str) -> Option<&str> {
+    (!value.is_empty() && !value.chars().any(char::is_control)).then_some(value)
+}
+
+/// The head of a scanner's response for the guest at `host`, and how its body goes: with its
+/// Content-Length if the scanner gave one, chunked otherwise. Its `Location` names the guest's
+/// scanner ([`EsclRoot::location_to_guest`]). A status out of 200 to 599 is not taken (a 1xx is
+/// the client's own): 502, without body.
+fn escl_head(
+    host: &str,
+    root: &EsclRoot,
+    status: u32,
+    content_type: &str,
+    location: &str,
+    length: Option<u64>,
+) -> (Vec<u8>, Stream) {
+    let (status, taken) = if (200..=599).contains(&status) {
+        (status, true)
+    } else {
+        warn!(status, "a scanner's status not taken: 502");
+        (502, false)
     };
+    let mut head = format!("HTTP/1.1 {status} {}\r\nServer: {host}\r\n", reason(status));
+    if !taken {
+        head.push_str("Content-Length: 0\r\n\r\n");
+        let stream = Stream {
+            left: Some(0),
+            drop: true,
+            ended: false,
+        };
+        return (head.into_bytes(), stream);
+    }
+    if let Some(kind) = field_value(content_type) {
+        head.push_str(&format!("Content-Type: {kind}\r\n"));
+    }
+    if let Some(location) = field_value(location) {
+        let location = root.location_to_guest(host, location);
+        head.push_str(&format!("Location: {location}\r\n"));
+    }
+    // No body, nor its framing, to a 204 or a 304 (RFC 9110, 8.6, 15.3.5, 15.4.5).
+    let bodiless = status == 204 || status == 304;
+    let left = match length {
+        _ if bodiless => Some(0),
+        Some(length) => {
+            head.push_str(&format!("Content-Length: {length}\r\n"));
+            Some(length)
+        }
+        None => {
+            head.push_str("Transfer-Encoding: chunked\r\n");
+            None
+        }
+    };
+    head.push_str("\r\n");
+    let stream = Stream {
+        left,
+        drop: bodiless,
+        ended: false,
+    };
+    (head.into_bytes(), stream)
+}
+
+/// An HTTP response: its status, and a body with its Content-Type.
+fn http_response(host: &str, status: u32, body: Option<(&str, &[u8])>) -> Vec<u8> {
+    let reason = reason(status);
     let (kind, body) = match body {
         Some((kind, body)) => (format!("Content-Type: {kind}\r\n"), body),
         None => (String::new(), &[][..]),
@@ -553,6 +710,14 @@ struct Pipe {
     output: VecDeque<u8>,
     /// Bulk IN requests waiting for bytes: id, length.
     waiting: VecDeque<(u64, usize)>,
+    /// The output's bytes the guest has read since the pipe was made.
+    read: u64,
+    /// The pieces of a scanner's response in the output, until the guest read them: their
+    /// exchange, where they end counted as `read` counts, their body bytes.
+    acks: VecDeque<(u32, u64, u32)>,
+    /// The body bytes in `acks`, by exchange in the output's order: what `unread` sums
+    /// without going through every piece.
+    unread: VecDeque<(u32, u64)>,
 }
 
 /// What a pipe's parsing does besides its own state.
@@ -560,6 +725,8 @@ struct Cx<'a> {
     real: &'a Uri,
     /// The printer's files the guest may fetch.
     files: &'a Files,
+    /// The printer's scanner, if it has one.
+    escl: Option<&'a EsclRoot>,
     exchanges: &'a AtomicU32,
     events: &'a mut Vec<Event>,
     /// The printer's bytes waiting for the client's connection take this budget.
@@ -591,6 +758,9 @@ impl Pipe {
             phase: Phase::Head,
             output: VecDeque::new(),
             waiting: VecDeque::new(),
+            read: 0,
+            acks: VecDeque::new(),
+            unread: VecDeque::new(),
         }
     }
 
@@ -603,6 +773,8 @@ impl Pipe {
         self.input.clear();
         self.phase = Phase::Head;
         self.output.clear();
+        self.acks.clear();
+        self.unread.clear();
         self.pending_bytes = 0;
         self.pending.drain(..).map(|(id, _)| id).collect()
     }
@@ -616,10 +788,89 @@ impl Pipe {
     }
 
     fn request_mut(&mut self, exchange: u32) -> Option<&mut Request> {
-        match &mut self.phase {
-            Phase::Body(_, r) | Phase::Waiting(r) if r.exchange == Some(exchange) => Some(r),
-            _ => None,
+        current(&mut self.phase, exchange)
+    }
+
+    /// The guest read `n` bytes of the output: the pieces of a scanner's response it read whole
+    /// are acknowledged to the client.
+    fn read(&mut self, n: usize, events: &mut Vec<Event>) {
+        self.read += n as u64;
+        let mut read: Vec<(u32, u32)> = Vec::new();
+        while let Some(&(exchange, end, bytes)) = self.acks.front() {
+            if end > self.read {
+                break;
+            }
+            self.acks.pop_front();
+            if let Some(front) = self.unread.front_mut() {
+                front.1 -= u64::from(bytes);
+                if front.1 == 0 {
+                    self.unread.pop_front();
+                }
+            }
+            match read.last_mut() {
+                Some((last, sum)) if *last == exchange => *sum += bytes,
+                _ => read.push((exchange, bytes)),
+            }
         }
+        events.extend(
+            read.into_iter()
+                .map(|(exchange, bytes)| Event::ResponseAck { exchange, bytes }),
+        );
+    }
+
+    /// The body bytes of `exchange`'s response the guest has not read yet.
+    fn unread(&self, exchange: u32) -> u64 {
+        self.unread
+            .iter()
+            .filter(|run| run.0 == exchange)
+            .map(|run| run.1)
+            .sum()
+    }
+
+    /// A piece of the response streaming to the guest, for `stream`: false if it does not fit
+    /// its Content-Length or the window.
+    fn stream_data(&mut self, exchange: u32, stream: &mut Stream, data: &[u8]) -> bool {
+        if stream.drop || data.is_empty() {
+            return true;
+        }
+        let n = data.len() as u64;
+        if stream.left.is_some_and(|left| n > left)
+            || self.unread(exchange) + n > u64::from(IPP_WINDOW)
+        {
+            return false;
+        }
+        match &mut stream.left {
+            Some(left) => {
+                *left -= n;
+                self.output.extend(data);
+            }
+            None => {
+                self.output
+                    .extend(format!("{:x}\r\n", data.len()).as_bytes());
+                self.output.extend(data);
+                self.output.extend(b"\r\n");
+            }
+        }
+        let end = self.read + self.output.len() as u64;
+        self.acks.push_back((exchange, end, data.len() as u32));
+        match self.unread.back_mut() {
+            Some(run) if run.0 == exchange => run.1 += n,
+            _ => self.unread.push_back((exchange, n)),
+        }
+        true
+    }
+
+    /// The end of the response streaming to the guest: false if its body was short of its
+    /// Content-Length.
+    fn stream_end(&mut self, stream: &mut Stream) -> bool {
+        if stream.left.is_some_and(|left| left > 0) && !stream.drop {
+            return false;
+        }
+        if stream.left.is_none() {
+            self.output.extend(b"0\r\n\r\n");
+        }
+        stream.ended = true;
+        true
     }
 
     /// Read the transfers and parse what they bring, as far as the requests allow: the bulk
@@ -654,7 +905,22 @@ impl Pipe {
         if let Some(exchange) = request.filter(|r| r.awaited()).and_then(|r| r.exchange) {
             cx.events.push(Event::Abort { exchange });
         }
-        self.output.extend(http_response(host, 400, None));
+        // Not within a response gone in part.
+        if request.is_none_or(|r| r.stream.is_none()) {
+            self.output.extend(http_response(host, 400, None));
+        }
+        self.phase = Phase::Broken;
+    }
+
+    /// A scanner's response cannot go on: the guest has part of it, and what it writes is
+    /// dropped until it resets the interface.
+    fn cut(&mut self, exchange: u32) {
+        warn!(
+            exchange,
+            "a scanner's response cut short: dropped until the guest resets"
+        );
+        self.acks.retain(|piece| piece.0 != exchange);
+        self.unread.retain(|run| run.0 != exchange);
         self.phase = Phase::Broken;
     }
 
@@ -715,7 +981,8 @@ impl Pipe {
                 }
                 Phase::Waiting(mut request) => {
                     self.respond(&mut request);
-                    if !request.answered {
+                    // A scanner's response: until its end.
+                    if !request.answered || request.streaming() {
                         self.phase = Phase::Waiting(request);
                         return Stop::Held;
                     }
@@ -734,8 +1001,8 @@ impl Pipe {
             parts.next().unwrap_or_default(),
             parts.next().unwrap_or_default(),
         );
-        let (mut host, mut lengths, mut codings, mut continues) =
-            (String::new(), Vec::new(), Vec::new(), false);
+        let (mut host, mut lengths, mut codings, mut continues, mut content_type) =
+            (String::new(), Vec::new(), Vec::new(), false, "");
         for header in lines {
             let Some((key, value)) = header.split_once(':') else {
                 continue;
@@ -746,6 +1013,7 @@ impl Pipe {
                 "content-length" => lengths.push(value),
                 "transfer-encoding" => codings.push(value),
                 "expect" => continues = value.eq_ignore_ascii_case("100-continue"),
+                "content-type" => content_type = value,
                 _ => {}
             }
         }
@@ -801,6 +1069,49 @@ impl Pipe {
             });
             let mut request = Request::new(host, Stage::Discard, Some(exchange));
             request.fetch = true;
+            request.sent = true;
+            self.phase = Phase::Body(framing, request);
+            return;
+        }
+        if let Some(root) = cx.escl
+            && let Some(rest) = ipp::under_escl(&path)
+        {
+            if !matches!(method, "GET" | "POST" | "PUT" | "DELETE") {
+                debug!(method, path, "eSCL request: method not relayed");
+                self.phase = Phase::Body(framing, Request::local(host, 501));
+                return;
+            }
+            let (target, query) = rest.split_once('?').unwrap_or((rest, ""));
+            // Within START, which parse saw the budget had: the head is at most MAX_HEAD.
+            let Some(held) = cx.hold(rest.len() + content_type.len() + 64) else {
+                self.phase = Phase::Body(framing, Request::local(host, 503));
+                return;
+            };
+            let body = framing != Framing::Length(0);
+            let exchange = cx.exchanges.fetch_add(1, Ordering::Relaxed);
+            info!(
+                method,
+                path,
+                exchange,
+                scanner = root.authority,
+                "eSCL request"
+            );
+            cx.events.push(Event::HttpRequest {
+                exchange,
+                method: method.to_owned(),
+                path: target.to_owned(),
+                query: query.to_owned(),
+                content_type: content_type.to_owned(),
+                body,
+                held,
+            });
+            let stage = if body {
+                Stage::Document
+            } else {
+                Stage::Discard
+            };
+            let mut request = Request::new(host, stage, Some(exchange));
+            request.escl = true;
             request.sent = true;
             self.phase = Phase::Body(framing, request);
             return;
@@ -884,6 +1195,14 @@ impl Pipe {
                 }
             };
         }
+    }
+}
+
+/// The request of `exchange` in `phase`, if it is the one in progress.
+fn current(phase: &mut Phase, exchange: u32) -> Option<&mut Request> {
+    match phase {
+        Phase::Body(_, r) | Phase::Waiting(r) if r.exchange == Some(exchange) => Some(r),
+        _ => None,
     }
 }
 
@@ -1016,6 +1335,8 @@ fn finish(request: &mut Request, cx: &mut Cx) -> bool {
 struct Device {
     identity: Identity,
     real: Uri,
+    /// The printer's scanner, if it has one.
+    escl: Option<EsclRoot>,
     /// The printer's files its responses named.
     files: Files,
     exchanges: Arc<AtomicU32>,
@@ -1025,24 +1346,35 @@ struct Device {
     wanted: usize,
     ids64: bool,
     configuration: u8,
-    pipes: [Pipe; 2],
+    /// One per interface.
+    pipes: Vec<Pipe>,
     events: Vec<Event>,
     /// Packets for the guest besides the answer to the one handled.
     packets: Vec<Vec<u8>>,
 }
 
 impl Device {
-    fn new(identity: Identity, real: Uri, exchanges: Arc<AtomicU32>) -> Self {
+    fn new(
+        identity: Identity,
+        real: Uri,
+        escl: Option<EsclRoot>,
+        exchanges: Arc<AtomicU32>,
+    ) -> Self {
+        let pipes = interfaces(escl.is_some())
+            .iter()
+            .map(|_| Pipe::new())
+            .collect();
         Self {
             identity,
             real,
+            escl,
             files: Files::default(),
             exchanges,
             budget: Arc::new(Semaphore::new(BUDGET)),
             wanted: 0,
             ids64: false,
             configuration: 0,
-            pipes: [Pipe::new(), Pipe::new()],
+            pipes,
             events: Vec::new(),
             packets: Vec::new(),
         }
@@ -1057,16 +1389,20 @@ impl Device {
         encode(kind, id, self.ids64, body)
     }
 
+    fn scanner(&self) -> bool {
+        self.escl.is_some()
+    }
+
     fn describe(&self) -> Vec<Vec<u8>> {
         vec![
-            self.out(packet::EP_INFO, 0, &ep_info()),
-            self.out(packet::INTERFACE_INFO, 0, &interface_info()),
+            self.out(packet::EP_INFO, 0, &ep_info(self.scanner())),
+            self.out(packet::INTERFACE_INFO, 0, &interface_info(self.scanner())),
             self.out(packet::DEVICE_CONNECT, 0, &device_connect()),
         ]
     }
 
-    fn pipe_of(endpoint: u8) -> Option<usize> {
-        INTERFACES
+    fn pipe_of(&self, endpoint: u8) -> Option<usize> {
+        interfaces(self.scanner())
             .iter()
             .position(|(out, inp)| *out == endpoint || *inp == endpoint)
     }
@@ -1091,6 +1427,7 @@ impl Device {
         let mut cx = Cx {
             real: &self.real,
             files: &self.files,
+            escl: self.escl.as_ref(),
             exchanges: &self.exchanges,
             events: &mut self.events,
             budget: &self.budget,
@@ -1107,12 +1444,10 @@ impl Device {
         out
     }
 
-    /// The budget has the bytes wanted: both pipes go on.
+    /// The budget has the bytes wanted: every pipe goes on.
     fn budget_freed(&mut self) -> Vec<Vec<u8>> {
         self.wanted = 0;
-        let mut out = self.pump(0);
-        out.extend(self.pump(1));
-        out
+        (0..self.pipes.len()).flat_map(|n| self.pump(n)).collect()
     }
 
     fn packet(&mut self, packet: Packet) -> Result<Vec<Vec<u8>>> {
@@ -1145,7 +1480,7 @@ impl Device {
             )],
             packet::SET_ALT_SETTING => {
                 let (interface, alt) = (byte(0), byte(1));
-                let ok = usize::from(interface) < INTERFACES.len() && alt == 0;
+                let ok = usize::from(interface) < self.pipes.len() && alt == 0;
                 if ok {
                     self.reset(Some(usize::from(interface)));
                 }
@@ -1172,7 +1507,7 @@ impl Device {
             }
             packet::CANCEL_DATA_PACKET => {
                 let mut out = Vec::new();
-                for (n, (out_ep, in_ep)) in INTERFACES.iter().enumerate() {
+                for (n, (out_ep, in_ep)) in interfaces(self.scanner()).iter().enumerate() {
                     let pipe = &mut self.pipes[n];
                     if let Some(at) = pipe.waiting.iter().position(|(w, _)| *w == id) {
                         pipe.waiting.remove(at);
@@ -1196,7 +1531,7 @@ impl Device {
                 let endpoint = body[0];
                 let length = usize::from(u16::from_le_bytes([body[2], body[3]]))
                     | usize::from(u16::from_le_bytes([body[8], body[9]])) << 16;
-                let Some(n) = Self::pipe_of(endpoint).filter(|_| self.configuration == 1) else {
+                let Some(n) = self.pipe_of(endpoint).filter(|_| self.configuration == 1) else {
                     return Ok(vec![self.bulk(endpoint, id, status::STALL, &[])]);
                 };
                 let pipe = &mut self.pipes[n];
@@ -1222,11 +1557,7 @@ impl Device {
 
     /// A command of the client: the packets it makes for the guest.
     fn command(&mut self, command: Command) -> Result<Vec<Vec<u8>>> {
-        let exchange = match &command {
-            Command::Response { exchange, .. }
-            | Command::Ack { exchange, .. }
-            | Command::Abort { exchange } => *exchange,
-        };
+        let exchange = command.exchange();
         let Some(n) = self
             .pipes
             .iter_mut()
@@ -1238,6 +1569,10 @@ impl Device {
         let Some(request) = self.pipes[n].request_mut(exchange) else {
             return Ok(Vec::new());
         };
+        if request.escl && !matches!(command, Command::Ack { .. }) {
+            self.escl_command(n, command);
+            return Ok(self.pump(n));
+        }
         match command {
             Command::Ack { bytes, .. } => {
                 request.data_acked = (request.data_acked + u64::from(bytes)).min(request.data_sent)
@@ -1305,8 +1640,107 @@ impl Device {
                 info!(exchange, "IPP request aborted by the client");
                 request.unavailable();
             }
+            Command::ResponseHead { .. }
+            | Command::ResponseData { .. }
+            | Command::ResponseEnd { .. } => {
+                debug!(exchange, "a scanner's response to an IPP request: dropped");
+            }
         }
         Ok(self.pump(n))
+    }
+
+    /// A command of the client for the scanner's request `exchange`, the request in progress
+    /// of pipe `n`.
+    fn escl_command(&mut self, n: usize, command: Command) {
+        let exchange = command.exchange();
+        let Some(root) = self.escl.as_ref() else {
+            return;
+        };
+        let pipe = &mut self.pipes[n];
+        let Some(request) = current(&mut pipe.phase, exchange) else {
+            return;
+        };
+        let mut stream = request.stream.take();
+        let host = request.host.clone();
+        let before = request.response.is_some() || request.answered;
+        // The client gives up the exchange (Some(false)), or breaks it (Some(true)): then the
+        // client is told it ended.
+        let mut ended = None;
+        match (command, stream.as_mut()) {
+            (
+                Command::ResponseHead {
+                    http_status,
+                    content_type,
+                    location,
+                    length,
+                    ..
+                },
+                None,
+            ) if !before => {
+                info!(exchange, http_status, length, "eSCL response");
+                let (head, started) =
+                    escl_head(&host, root, http_status, &content_type, &location, length);
+                pipe.output.extend(head);
+                stream = Some(started);
+            }
+            (Command::ResponseData { data, .. }, Some(open)) if !open.ended => {
+                if open.drop && !data.is_empty() {
+                    // The guest gets none of it: acknowledged at once, so that the client
+                    // gets to the end within its window.
+                    self.events.push(Event::ResponseAck {
+                        exchange,
+                        bytes: data.len() as u32,
+                    });
+                }
+                if !pipe.stream_data(exchange, open, &data) {
+                    warn!(
+                        exchange,
+                        "a scanner's response past its length or the window"
+                    );
+                    ended = Some(true);
+                }
+            }
+            (Command::ResponseEnd { .. }, Some(open)) if !open.ended => {
+                if !pipe.stream_end(open) {
+                    warn!(exchange, "a scanner's response short of its length");
+                    ended = Some(false);
+                }
+            }
+            (Command::Abort { .. }, Some(open)) if !open.ended => {
+                info!(exchange, "eSCL response aborted by the client");
+                ended = Some(false);
+            }
+            (Command::Abort { .. }, None) if !before => {
+                info!(exchange, "eSCL request aborted by the client");
+                ended = Some(false);
+            }
+            (Command::Response { .. }, None) if !before => {
+                warn!(exchange, "an IPP response to an eSCL request");
+                ended = Some(true);
+            }
+            _ => debug!(exchange, "eSCL answer out of turn: dropped"),
+        }
+        if ended == Some(true) {
+            self.events.push(Event::Abort { exchange });
+        }
+        if ended.is_some() && stream.is_some() {
+            // Its head gone, the guest has part of the response.
+            pipe.cut(exchange);
+            return;
+        }
+        let Some(request) = current(&mut pipe.phase, exchange) else {
+            return;
+        };
+        match stream {
+            Some(stream) => {
+                request.answered = true;
+                request.stage = Stage::Discard;
+                request.stream = Some(stream);
+            }
+            // No response from the scanner: 503.
+            None if ended.is_some() => request.unavailable(),
+            None => {}
+        }
     }
 
     /// Answer the waiting bulk IN requests of pipe `n` with the bytes it has to send.
@@ -1319,6 +1753,7 @@ impl Device {
             };
             let take = length.min(self.pipes[n].output.len());
             let data: Vec<u8> = self.pipes[n].output.drain(..take).collect();
+            self.pipes[n].read(take, &mut self.events);
             out.push(self.bulk(endpoint, id, status::SUCCESS, &data));
         }
         out
@@ -1401,7 +1836,7 @@ impl Device {
                 let [kind, which] = value.to_be_bytes();
                 let descriptor = match kind {
                     1 => Some(device_descriptor(identity)),
-                    2 => Some(configuration_descriptor(identity)),
+                    2 => Some(configuration_descriptor(identity, self.scanner())),
                     3 => match which {
                         0 => Some(vec![4, 3, 0x09, 0x04]),
                         STRING_MANUFACTURER => Some(string_descriptor(&identity.manufacturer)),
@@ -1413,7 +1848,7 @@ impl Device {
                         _ => None,
                     },
                     6 => Some(qualifier_descriptor()),
-                    0x21 => Some(device_info_descriptor(identity)),
+                    0x21 => Some(device_info_descriptor(identity, self.scanner())),
                     _ => None,
                 };
                 if descriptor.is_none() {
@@ -1423,7 +1858,7 @@ impl Device {
             }
             // Printer class, GET_DEVICE_ID: the 1284 device id after its length, big endian,
             // the length's two bytes included. wIndex: the interface in its high byte.
-            (0xA1, 0) if usize::from(index >> 8) < INTERFACES.len() => {
+            (0xA1, 0) if usize::from(index >> 8) < self.pipes.len() => {
                 let id = identity.device_id.as_bytes();
                 let mut d = ((id.len() + 2) as u16).to_be_bytes().to_vec();
                 d.extend_from_slice(id);
@@ -1443,7 +1878,7 @@ impl Device {
             // interface (0x21), or other (0x23) as Linux's usblp sends it.
             (0x21 | 0x23, 2) => {
                 let interface = usize::from(index as u8);
-                if interface < INTERFACES.len() {
+                if interface < self.pipes.len() {
                     self.reset(Some(interface));
                 }
                 true
@@ -1469,11 +1904,12 @@ pub async fn run(
     mut stream: UnixStream,
     identity: Identity,
     real: Uri,
+    escl: Option<EsclRoot>,
     exchanges: Arc<AtomicU32>,
     mut commands: mpsc::UnboundedReceiver<Command>,
     events: impl Fn(Event),
 ) -> Result<()> {
-    let mut device = Device::new(identity, real, exchanges);
+    let mut device = Device::new(identity, real, escl, exchanges);
     let budget = device.budget.clone();
     stream.write_all(&hello()).await?;
     let mut buffer = Vec::new();
@@ -1547,6 +1983,7 @@ mod tests {
         pipe: Pipe,
         real: Uri,
         files: Files,
+        escl: Option<EsclRoot>,
         exchanges: AtomicU32,
         events: Vec<Event>,
         completed: Vec<(u64, usize)>,
@@ -1560,6 +1997,7 @@ mod tests {
                 pipe: Pipe::new(),
                 real: Uri::parse("ipps://printer.local:443/ipp/print").unwrap(),
                 files: Files::default(),
+                escl: None,
                 exchanges: AtomicU32::new(1),
                 events: Vec::new(),
                 completed: Vec::new(),
@@ -1578,6 +2016,7 @@ mod tests {
             let mut cx = Cx {
                 real: &self.real,
                 files: &self.files,
+                escl: self.escl.as_ref(),
                 exchanges: &self.exchanges,
                 events: &mut self.events,
                 budget: &self.budget,
@@ -1922,7 +2361,7 @@ mod tests {
     fn the_printer_s_files_are_fetched() {
         let identity = Identity::new("MFG:Brother;MDL:DCP;", "").unwrap();
         let real = Uri::parse("ipps://10.0.0.5:443/ipp/print").unwrap();
-        let mut device = Device::new(identity, real, Arc::new(AtomicU32::new(1)));
+        let mut device = Device::new(identity, real, None, Arc::new(AtomicU32::new(1)));
         device.configuration = 1;
         let send = |device: &mut Device, wire: &[u8]| {
             device.pipes[0].pending.push_back((0, wire.to_vec()));
@@ -2010,7 +2449,7 @@ mod tests {
     fn a_slow_client_holds_the_guest_back() {
         let identity = Identity::new("MFG:HP;MDL:X;", "").unwrap();
         let real = Uri::parse("ipp://printer.local/ipp/print").unwrap();
-        let mut device = Device::new(identity, real, Arc::new(AtomicU32::new(1)));
+        let mut device = Device::new(identity, real, None, Arc::new(AtomicU32::new(1)));
         device.configuration = 1;
         let document = 40usize << 20;
         let ipp = request(0x0002, b"");
@@ -2051,7 +2490,7 @@ mod tests {
     fn a_slow_connection_holds_the_guest_back() {
         let identity = Identity::new("MFG:HP;MDL:X;", "").unwrap();
         let real = Uri::parse("ipp://printer.local/ipp/print").unwrap();
-        let mut device = Device::new(identity, real, Arc::new(AtomicU32::new(1)));
+        let mut device = Device::new(identity, real, None, Arc::new(AtomicU32::new(1)));
         device.configuration = 1;
         let sent = |device: &Device| -> usize {
             device
@@ -2179,5 +2618,336 @@ mod tests {
         assert_eq!(id.device_id, "MFG:HP;MDL:OfficeJet Pro 9010 series;");
         assert_eq!(Identity::new("MFG:HP;MDL:X;", "").unwrap().serial, None);
         assert!(Identity::new("MDL:X;", "").is_err());
+    }
+
+    /// A printer with a scanner, configured.
+    fn scanner() -> Device {
+        let identity = Identity::new("MFG:HP;MDL:OfficeJet Pro 9010;", "").unwrap();
+        let real = Uri::parse("ipp://10.0.0.5/ipp/print").unwrap();
+        let escl = EsclRoot::parse("http://10.0.0.5:80/eSCL").unwrap();
+        let mut device = Device::new(identity, real, Some(escl), Arc::new(AtomicU32::new(1)));
+        device.configuration = 1;
+        device
+    }
+
+    /// The guest writes `wire` on interface `n`.
+    fn send(device: &mut Device, n: usize, wire: &[u8]) {
+        device.pipes[n].pending.push_back((0, wire.to_vec()));
+        device.pipes[n].pending_bytes += wire.len();
+        device.pump(n);
+    }
+
+    /// The guest reads up to `length` bytes on interface `n`, as a bulk IN transfer.
+    fn receive(device: &mut Device, n: usize, length: usize) -> String {
+        device.pipes[n].waiting.push_back((9, length));
+        let packets = device.pump(n);
+        let mut out = String::new();
+        for packet in packets {
+            // The usbredir header (16 bytes, 64-bit ids off: 12), then the bulk header (10).
+            out.push_str(&String::from_utf8_lossy(&packet[12 + 10..]));
+        }
+        out
+    }
+
+    fn head(
+        exchange: u32,
+        status: u32,
+        kind: &str,
+        location: &str,
+        length: Option<u64>,
+    ) -> Command {
+        Command::ResponseHead {
+            exchange,
+            http_status: status,
+            content_type: kind.into(),
+            location: location.into(),
+            length,
+        }
+    }
+
+    fn data(exchange: u32, bytes: &[u8]) -> Command {
+        Command::ResponseData {
+            exchange,
+            data: bytes.to_vec(),
+        }
+    }
+
+    /// The scanner shows in the descriptors: Scan besides Print, three interfaces; a printer
+    /// alone keeps Print and two.
+    #[test]
+    fn a_scanner_shows_in_the_descriptors() {
+        let identity = Identity::new("MFG:HP;MDL:X;", "").unwrap();
+        assert_eq!(device_info_descriptor(&identity, true)[6..8], [0x03, 0x00]);
+        assert_eq!(device_info_descriptor(&identity, false)[6..8], [0x01, 0x00]);
+        let with = configuration_descriptor(&identity, true);
+        let without = configuration_descriptor(&identity, false);
+        assert_eq!((with[4], without[4]), (3, 2));
+        assert_eq!(
+            usize::from(u16::from_le_bytes([with[2], with[3]])),
+            with.len()
+        );
+        assert_eq!(with.len(), 9 + 3 * (9 + 10 + 2 * 7));
+        assert_eq!(interface_info(true)[0], 3);
+        assert_eq!(scanner().pipes.len(), 3);
+    }
+
+    /// A GET under /eSCL goes to the client; the response streams to the guest, its Location
+    /// at the guest's host, and is acknowledged as the guest reads it.
+    #[test]
+    fn a_scan_request_goes_to_the_scanner() {
+        let mut device = scanner();
+        send(
+            &mut device,
+            2,
+            b"GET /eSCL/ScanJobs/a1/NextDocument?x=1 HTTP/1.1\r\nHost: localhost:60000\r\n\r\n",
+        );
+        assert_eq!(
+            std::mem::take(&mut device.events),
+            [Event::HttpRequest {
+                exchange: 1,
+                method: "GET".into(),
+                path: "/ScanJobs/a1/NextDocument".into(),
+                query: "x=1".into(),
+                content_type: String::new(),
+                body: false,
+                held: Held::default(),
+            }]
+        );
+        device
+            .command(head(
+                1,
+                201,
+                "image/jpeg",
+                "http://10.0.0.5:80/eSCL/ScanJobs/a1",
+                Some(6),
+            ))
+            .unwrap();
+        device.command(data(1, b"abc")).unwrap();
+        assert_eq!(
+            receive(&mut device, 2, 4096),
+            "HTTP/1.1 201 Created\r\nServer: localhost:60000\r\nContent-Type: image/jpeg\r\nLocation: http://localhost:60000/eSCL/ScanJobs/a1\r\nContent-Length: 6\r\n\r\nabc"
+        );
+        assert_eq!(
+            std::mem::take(&mut device.events),
+            [Event::ResponseAck {
+                exchange: 1,
+                bytes: 3
+            }]
+        );
+        device.command(data(1, b"def")).unwrap();
+        device
+            .command(Command::ResponseEnd { exchange: 1 })
+            .unwrap();
+        // Read in part: acknowledged once read whole.
+        assert_eq!(receive(&mut device, 2, 2), "de");
+        assert!(device.events.is_empty());
+        assert_eq!(receive(&mut device, 2, 2), "f");
+        assert_eq!(
+            std::mem::take(&mut device.events),
+            [Event::ResponseAck {
+                exchange: 1,
+                bytes: 3
+            }]
+        );
+        assert!(matches!(device.pipes[2].phase, Phase::Head));
+    }
+
+    /// A POST's body goes within the window; a response without length goes chunked; the next
+    /// request waits for its end.
+    #[test]
+    fn a_scan_job_is_posted() {
+        let mut device = scanner();
+        let settings = "<scan:ScanSettings/>";
+        let mut wire = format!(
+            "POST /eSCL/ScanJobs HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/xml\r\nContent-Length: {}\r\n\r\n{settings}",
+            settings.len()
+        )
+        .into_bytes();
+        wire.extend(b"GET /eSCL/ScannerStatus HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        send(&mut device, 0, &wire);
+        let events = std::mem::take(&mut device.events);
+        assert_eq!(
+            events,
+            [
+                Event::HttpRequest {
+                    exchange: 1,
+                    method: "POST".into(),
+                    path: "/ScanJobs".into(),
+                    query: String::new(),
+                    content_type: "text/xml".into(),
+                    body: true,
+                    held: Held::default(),
+                },
+                Event::Data {
+                    exchange: 1,
+                    data: settings.as_bytes().to_vec(),
+                    held: Held::default(),
+                },
+                Event::End { exchange: 1 },
+            ]
+        );
+        device.command(head(1, 200, "text/xml", "", None)).unwrap();
+        device.command(data(1, b"<a/>")).unwrap();
+        // The next request is not read yet.
+        assert!(device.events.is_empty());
+        device
+            .command(Command::ResponseEnd { exchange: 1 })
+            .unwrap();
+        assert!(matches!(
+            device.events.as_slice(),
+            [Event::HttpRequest { exchange: 2, .. }]
+        ));
+        assert_eq!(
+            receive(&mut device, 0, 4096),
+            "HTTP/1.1 200 OK\r\nServer: localhost\r\nContent-Type: text/xml\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n<a/>\r\n0\r\n\r\n"
+        );
+    }
+
+    /// The client's header values cannot end their line; a status out of range is 502.
+    #[test]
+    fn a_scanner_s_head_is_checked() {
+        let root = EsclRoot::parse("http://scanner/eSCL").unwrap();
+        let (head, stream) = escl_head(
+            "localhost",
+            &root,
+            200,
+            "text/xml\r\nX: y",
+            "/eSCL/1\r\nX: y",
+            Some(0),
+        );
+        assert_eq!(
+            String::from_utf8(head).unwrap(),
+            "HTTP/1.1 200 OK\r\nServer: localhost\r\nContent-Length: 0\r\n\r\n"
+        );
+        assert_eq!(stream.left, Some(0));
+        for status in [100, 600, 0] {
+            let (head, stream) = escl_head("localhost", &root, status, "", "", Some(5));
+            assert!(head.starts_with(b"HTTP/1.1 502 Bad Gateway\r\n"));
+            assert!(stream.drop);
+        }
+        let (head, stream) = escl_head("localhost", &root, 204, "", "", None);
+        assert_eq!(
+            String::from_utf8(head).unwrap(),
+            "HTTP/1.1 204 No Content\r\nServer: localhost\r\n\r\n"
+        );
+        assert!(stream.drop);
+    }
+
+    /// The client gives up before the head: 503; past the window or the length: the client is
+    /// told, and the guest's interface is cut until it resets.
+    #[test]
+    fn a_scanner_s_response_ends_early() {
+        let mut device = scanner();
+        let get = b"GET /eSCL/ScannerStatus HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        send(&mut device, 0, get);
+        device.command(Command::Abort { exchange: 1 }).unwrap();
+        assert!(receive(&mut device, 0, 4096).starts_with("HTTP/1.1 503 Service Unavailable\r\n"));
+        device.events.clear();
+
+        send(&mut device, 0, get);
+        device.events.clear();
+        device.command(head(2, 200, "", "", Some(4))).unwrap();
+        device.command(data(2, b"12345")).unwrap();
+        assert_eq!(device.events, [Event::Abort { exchange: 2 }]);
+        assert!(matches!(device.pipes[0].phase, Phase::Broken));
+        device.reset(Some(0));
+        device.events.clear();
+
+        send(&mut device, 0, get);
+        device.events.clear();
+        device.command(head(3, 200, "", "", None)).unwrap();
+        let piece = vec![0; MAX_CHUNK];
+        let pieces = IPP_WINDOW as usize / MAX_CHUNK;
+        for _ in 0..pieces {
+            device.command(data(3, &piece)).unwrap();
+        }
+        assert!(device.events.is_empty());
+        device.command(data(3, &piece)).unwrap();
+        assert_eq!(device.events, [Event::Abort { exchange: 3 }]);
+        device.reset(Some(0));
+        device.events.clear();
+
+        // Short of its length: the client ended it, nothing to tell it.
+        send(&mut device, 0, get);
+        device.events.clear();
+        device.command(head(4, 200, "", "", Some(4))).unwrap();
+        device
+            .command(Command::ResponseEnd { exchange: 4 })
+            .unwrap();
+        assert!(device.events.is_empty());
+        assert!(matches!(device.pipes[0].phase, Phase::Broken));
+    }
+
+    /// A response without body to the guest: what the client sends of one is dropped.
+    #[test]
+    fn a_bodiless_response_drops_its_body() {
+        let mut device = scanner();
+        send(
+            &mut device,
+            0,
+            b"DELETE /eSCL/ScanJobs/a1 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        device.events.clear();
+        device
+            .command(head(1, 100, "", "", Some(2 * u64::from(IPP_WINDOW))))
+            .unwrap();
+        // Past the window: acknowledged as it comes, the guest reading nothing of it.
+        let piece = vec![0; MAX_CHUNK];
+        let pieces = 2 * IPP_WINDOW as usize / MAX_CHUNK;
+        for _ in 0..pieces {
+            device.command(data(1, &piece)).unwrap();
+        }
+        device
+            .command(Command::ResponseEnd { exchange: 1 })
+            .unwrap();
+        assert_eq!(device.events.len(), pieces);
+        assert!(device.events.iter().all(|event| *event
+            == Event::ResponseAck {
+                exchange: 1,
+                bytes: MAX_CHUNK as u32
+            }));
+        assert_eq!(
+            receive(&mut device, 0, 4096),
+            "HTTP/1.1 502 Bad Gateway\r\nServer: localhost\r\nContent-Length: 0\r\n\r\n"
+        );
+        assert!(matches!(device.pipes[0].phase, Phase::Head));
+    }
+
+    /// The guest resets its interface during a response: the client is told.
+    #[test]
+    fn a_reset_ends_a_scanner_s_response() {
+        let mut device = scanner();
+        send(
+            &mut device,
+            1,
+            b"GET /eSCL/ScannerStatus HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        device.command(head(1, 200, "", "", None)).unwrap();
+        device.events.clear();
+        device.reset(Some(1));
+        assert_eq!(device.events, [Event::Abort { exchange: 1 }]);
+    }
+
+    /// No scanner: /eSCL is not found; a method eSCL has not: 501.
+    #[test]
+    fn escl_requests_without_scanner_or_method() {
+        let identity = Identity::new("MFG:HP;MDL:X;", "").unwrap();
+        let real = Uri::parse("ipp://10.0.0.5/ipp/print").unwrap();
+        let mut device = Device::new(identity, real, None, Arc::new(AtomicU32::new(1)));
+        device.configuration = 1;
+        send(
+            &mut device,
+            0,
+            b"GET /eSCL/ScannerStatus HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert!(receive(&mut device, 0, 4096).starts_with("HTTP/1.1 404 Not Found\r\n"));
+        let mut device = scanner();
+        send(
+            &mut device,
+            0,
+            b"PATCH /eSCL/ScanJobs/1 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert!(receive(&mut device, 0, 4096).starts_with("HTTP/1.1 501 Not Implemented\r\n"));
+        assert!(device.events.is_empty());
     }
 }

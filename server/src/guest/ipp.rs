@@ -2,7 +2,8 @@
 
 //! IPP messages (RFC 8010, the encoding) as far as the relay of a client's printer needs them:
 //! read and written back attribute by attribute, values left as bytes, so that the URIs naming
-//! the printer can be rewritten between the guest's view of it and its real address.
+//! the printer can be rewritten between the guest's view of it and its real address. And the
+//! eSCL root of its scanner, whose `Location` headers are rewritten the same way.
 
 use std::collections::HashMap;
 
@@ -443,6 +444,78 @@ impl Files {
     /// The real URL of the file at `path`, if any.
     pub fn url(&self, path: &str) -> Option<&str> {
         self.by_path.get(path).map(String::as_str)
+    }
+}
+
+/// The guest's eSCL root (Mopria eSCL): the scanner's resources under it.
+pub const GUEST_ESCL: &str = "/eSCL";
+
+/// What follows the guest's eSCL root in a request's path, query included, if the path is the
+/// root or under it.
+pub fn under_escl(target: &str) -> Option<&str> {
+    let rest = target.strip_prefix(GUEST_ESCL)?;
+    (rest.is_empty() || rest.starts_with(['/', '?'])).then_some(rest)
+}
+
+/// A scanner's eSCL root: an `http://` or `https://` URL, without query nor fragment.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EsclRoot {
+    pub scheme: String,
+    pub authority: String,
+    /// Without its trailing `/`: empty for a root at `/`.
+    pub path: String,
+}
+
+impl EsclRoot {
+    /// The root `text`, if it is an `http` or `https` URL with an authority, without query nor
+    /// fragment.
+    pub fn parse(text: &str) -> Option<Self> {
+        let (scheme, rest) = text.split_once("://")?;
+        let scheme = scheme.to_ascii_lowercase();
+        if scheme != "http" && scheme != "https" {
+            return None;
+        }
+        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let (authority, rest) = rest.split_at(end);
+        if authority.is_empty()
+            || !rest.is_empty() && !rest.starts_with('/')
+            || rest.contains(['?', '#'])
+        {
+            return None;
+        }
+        Some(Self {
+            scheme,
+            authority: authority.to_owned(),
+            path: rest.trim_end_matches('/').to_owned(),
+        })
+    }
+
+    /// A `Location` of the scanner's response, for the guest (the USB specification, 6.2): a
+    /// URL under the root's path, absolute at whatever address the scanner gives (it may name
+    /// itself by another) or path-absolute, goes under the guest's eSCL root at the guest's
+    /// host, in `http` (the USB link has no TLS). Any other stays as it is: a relative
+    /// reference resolves the same against the guest's request, whose path is the scanner's
+    /// under another root.
+    pub fn location_to_guest(&self, host: &str, location: &str) -> String {
+        let reference = location.split('#').next().unwrap_or_default();
+        let path = if reference.starts_with('/') && !reference.starts_with("//") {
+            Some(reference)
+        } else {
+            reference.split_once("://").and_then(|(scheme, rest)| {
+                let http =
+                    scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https");
+                let at = rest.find(['/', '?']).unwrap_or(rest.len());
+                (http && at > 0).then(|| &rest[at..])
+            })
+        };
+        let rest = path.and_then(|path| {
+            let rest = path.strip_prefix(&self.path)?;
+            (rest.is_empty() || rest.starts_with(['/', '?'])).then_some(rest)
+        });
+        match rest {
+            Some(rest) => format!("http://{host}{GUEST_ESCL}{rest}"),
+            None => location.to_owned(),
+        }
     }
 }
 
@@ -887,6 +960,72 @@ mod tests {
             Some("OfficeJet Pro 9010 series")
         );
         assert_eq!(device_id_field(id, &["DES"]), None);
+    }
+
+    #[test]
+    fn escl_roots() {
+        let root = EsclRoot::parse("HTTP://192.168.1.78:80/eSCL/").unwrap();
+        assert_eq!(
+            (
+                root.scheme.as_str(),
+                root.authority.as_str(),
+                root.path.as_str()
+            ),
+            ("http", "192.168.1.78:80", "/eSCL")
+        );
+        assert_eq!(EsclRoot::parse("https://scanner").unwrap().path, "");
+        assert_eq!(EsclRoot::parse("ipp://scanner/eSCL"), None);
+        assert_eq!(EsclRoot::parse("http:///eSCL"), None);
+        assert_eq!(EsclRoot::parse("http://scanner?eSCL"), None);
+        assert_eq!(EsclRoot::parse("http://scanner/scan/eSCL#device"), None);
+        assert_eq!(EsclRoot::parse("http://scanner/eSCL?x=1"), None);
+    }
+
+    #[test]
+    fn escl_targets() {
+        assert_eq!(under_escl("/eSCL/ScanJobs"), Some("/ScanJobs"));
+        assert_eq!(under_escl("/eSCL"), Some(""));
+        assert_eq!(under_escl("/eSCL?x=1"), Some("?x=1"));
+        assert_eq!(under_escl("/eSCLx"), None);
+        assert_eq!(under_escl("/escl/ScanJobs"), None);
+    }
+
+    #[test]
+    fn locations_name_the_guest_s_scanner() {
+        let root = EsclRoot::parse("https://scanner.local:443/eSCL").unwrap();
+        let guest = |location| root.location_to_guest("localhost:60000", location);
+        // As the HP measured writes it, and at another name of the scanner.
+        assert_eq!(
+            guest("http://192.168.1.78:80/eSCL/ScanJobs/a1b2"),
+            "http://localhost:60000/eSCL/ScanJobs/a1b2"
+        );
+        assert_eq!(
+            guest("https://scanner.local/eSCL/ScanJobs/a1b2#x"),
+            "http://localhost:60000/eSCL/ScanJobs/a1b2"
+        );
+        assert_eq!(
+            guest("/eSCL/ScanJobs/a1b2"),
+            "http://localhost:60000/eSCL/ScanJobs/a1b2"
+        );
+        // Elsewhere, or relative: as it is.
+        assert_eq!(
+            guest("http://scanner.local/other/1"),
+            "http://scanner.local/other/1"
+        );
+        assert_eq!(guest("/eSCLx/1"), "/eSCLx/1");
+        assert_eq!(guest("ScanJobs/a1b2"), "ScanJobs/a1b2");
+        assert_eq!(guest("//scanner.local/eSCL/1"), "//scanner.local/eSCL/1");
+        // A root under another path, and one at /.
+        let root = EsclRoot::parse("http://scanner/scan/eSCL").unwrap();
+        assert_eq!(
+            root.location_to_guest("localhost", "/scan/eSCL/ScanJobs/1"),
+            "http://localhost/eSCL/ScanJobs/1"
+        );
+        let root = EsclRoot::parse("http://scanner/").unwrap();
+        assert_eq!(
+            root.location_to_guest("localhost", "http://scanner/ScanJobs/1"),
+            "http://localhost/eSCL/ScanJobs/1"
+        );
     }
 
     #[test]

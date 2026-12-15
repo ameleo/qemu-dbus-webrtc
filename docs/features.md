@@ -41,10 +41,11 @@ overview.
   controls (brightness, focus, zoom), without the guest agent. Each camera takes one of the VM's
   USB slots. The guest gets the client's H.264, or NV12 when the host's GPU decodes H.264. A
   camera streams only while a guest application uses it.
-- **Printer redirection** (native client): printers the client reaches over IPP appear in the
-  guest as IPP-over-USB printers, installed by the guest's own driverless support (Microsoft IPP
-  Class Driver on Windows, ipp-usb and CUPS on Linux). Each printer takes one of the VM's USB
-  slots ([design/ipp-printers.md](design/ipp-printers.md)).
+- **Printer and scanner redirection** (native client): printers the client reaches over IPP
+  appear in the guest as IPP-over-USB printers, installed by the guest's own driverless support
+  (Microsoft IPP Class Driver on Windows, ipp-usb and CUPS on Linux). A printer's eSCL scanner
+  comes with it, on the same device (Microsoft eSCL Class Driver on Windows). Each printer takes
+  one of the VM's USB slots ([design/ipp-printers.md](design/ipp-printers.md)).
 - **Metrics** for Prometheus, in the OpenMetrics text format: sessions, media paths, encoding,
   network (`[metrics] listen`, off by default).
 
