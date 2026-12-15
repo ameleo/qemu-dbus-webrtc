@@ -274,9 +274,11 @@ client                                       server
 - **Discovery.** DNS-SD browsing of `_uscan._tcp` and `_uscans._tcp`; a scanner is the
   printer's when its UUID TXT key matches the printer's `printer-uuid`, or failing that when
   it is on the same host (the TXT keys to check against the Mopria eSCL specification).
-- **Choice.** The scanner is offered apart from the printer, and off by default: once
-  offered, the guest starts scans whenever it likes, of whatever lies on the glass or in the
-  feeder, with nobody at the device. The user turns it on for the printers they choose.
+- **Choice.** The scanner comes with its printer, in the same choice, as a multifunction
+  printer plugged in by USB brings both: the client shows such a device as a printer and
+  scanner, so that the user knows what goes to the session. Once there, the guest may start
+  a scan whenever it likes, of whatever lies on the glass or in the feeder; a deployment that
+  wants no scanning in its sessions sets it by policy, not each user.
 - **Relay.** For each `IppHttpRequest`: an HTTP/1.1 request to the eSCL root joined with the
   path, with the method, Content-Type and body; TLS for an `https://` root, with the trust of
   the printer. The response's status, Content-Type, Location and body go back as they come.
