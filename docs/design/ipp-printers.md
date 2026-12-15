@@ -225,6 +225,10 @@ With the native client, relaying to real printers on the client's network:
 - **Windows 11 guest**, HP printer with its scanner: Windows adds the scanner on the Microsoft
   eSCL Class Driver, and a scan goes through: `POST /eSCL/ScanJobs` 201 with its `Location`
   rewritten, `NextDocument` 200 with the page, then 404 once the job has no more pages.
+- **Fedora guest**, the same printer: ipp-usb publishes the scanner, which SANE lists both
+  through sane-airscan and through HP's hpaio; KDE's Skanpage scans, every request under
+  `/eSCL` (`ScannerCapabilities`, `ScannerStatus`, `ScanJobs`, `NextDocument`, `DELETE` of
+  the job).
 
 Earlier, a mock-up (branch `ipp-usb-mock`, not merged): the server played a USB IPP printer answering a
 real HP OfficeJet Pro 9010's saved Get-Printer-Attributes response, and wrote the jobs to
@@ -243,7 +247,7 @@ files.
 - Windows asks for the 0x21 descriptor with GET_DESCRIPTOR; the mock-up did not answer it and
   nothing broke. The server will answer it.
 
-UNTESTED: a test page or a scan from a Linux guest through the relay; `ipps://` printers; several exchanges at once; Windows Server guests (no Print Support App from the
+UNTESTED: a test page from a Linux guest through the relay; `ipps://` printers; several exchanges at once; Windows Server guests (no Print Support App from the
 Store there; the IPP class driver alone prints).
 
 ## Limits

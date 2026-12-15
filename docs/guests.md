@@ -132,7 +132,7 @@ installs the scanner with its own driverless support too:
 - **Windows** 11: the Microsoft eSCL Class Driver, built in, adds the scanner.
 - **Linux**: ipp-usb publishes the scanner, which SANE reaches through sane-airscan.
 
-Validated with a real HP printer: a Windows 11 guest scans. Not yet tested: Linux guests.
+Validated with a real HP printer: a Windows 11 guest and a Fedora guest (KDE's Skanpage) scan.
 
 ## The pointer
 

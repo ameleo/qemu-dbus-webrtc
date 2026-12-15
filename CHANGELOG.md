@@ -13,7 +13,7 @@ What each release brings. The packages are on the
   scanner through the client (new `IppHttpRequest`, `IppResponseHead`, `IppResponseData`,
   `IppResponseEnd` and `IppResponseAck` messages on the `ipp` channel), and streams the scanned
   pages back at the guest's pace. Validated with the native client and a real HP printer from
-  a Windows 11 guest (Microsoft eSCL Class Driver); not yet with Linux guests
+  a Windows 11 guest (Microsoft eSCL Class Driver) and a Fedora guest (ipp-usb, Skanpage)
   ([docs/design/ipp-printers.md](docs/design/ipp-printers.md)).
 
 ## 0.7.0 — 2026-12-15
