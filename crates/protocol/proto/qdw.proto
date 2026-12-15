@@ -623,7 +623,8 @@ message Monitor {
 // unacknowledged, so that a page, tens of MB raw, goes at the guest's pace. No time limit on
 // the server's side: the scanner answers a page's request once the page is scanned. IppAbort
 // ends an exchange early either way; before IppResponseHead, the server answers the guest
-// 503 Service Unavailable.
+// 503 Service Unavailable. As for IPP, IppResponseHead may come before the request's body is
+// sent whole: the server sends no more of it.
 //
 // A message larger than a data channel takes (a response with a printer's attributes: some
 // 200 KB) goes as IppFragment messages: its encoded bytes in pieces of MAX_CHUNK at most, sent
@@ -756,7 +757,8 @@ message IppResponse {
 // with `path`, and `?query` when not empty, as HTTP/1.1, with the Content-Type when not empty;
 // for an `https://` root, with the trust the client gives the printer. The server chooses the
 // exchange id. `path` is what the guest asked under `/eSCL`, starting with `/`
-// (`/ScannerCapabilities`, `/ScanJobs/<job>/NextDocument`); `query` without its `?`. A body
+// (`/ScannerCapabilities`, `/ScanJobs/<job>/NextDocument`), empty for `/eSCL` itself; `query`
+// without its `?`. A body
 // follows if `body` is set, in IppRequestData pieces then IppRequestEnd, acknowledged with
 // IppAck: send it chunked, or buffered with its length.
 message IppHttpRequest {

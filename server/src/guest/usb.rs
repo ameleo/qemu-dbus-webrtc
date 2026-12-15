@@ -26,9 +26,9 @@ use anyhow::Result;
 use qdw_protocol::v1::guest_device::Device as Kind;
 use qdw_protocol::v1::{
     DeviceMap, GuestCamera, GuestDevice, GuestPrinter, GuestUsbDevice, IppAbort, IppFetch,
-    IppMessage, IppPrinterAdded, IppPrinterAnnounce, IppRequest, IppRequestData, IppRequestEnd,
-    UsbAttach, UsbAttached, UsbClientMessage, UsbData, UsbDetached, UsbRefused, UsbServerMessage,
-    ipp_message, usb_client_message, usb_server_message,
+    IppHttpRequest, IppMessage, IppPrinterAdded, IppPrinterAnnounce, IppRequest, IppRequestData,
+    IppRequestEnd, IppResponseAck, UsbAttach, UsbAttached, UsbClientMessage, UsbData, UsbDetached,
+    UsbRefused, UsbServerMessage, ipp_message, usb_client_message, usb_server_message,
 };
 use qdw_protocol::{MAX_CHUNK, Message as _};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -921,6 +921,37 @@ impl ViewerUsb {
                 };
                 (printer, command)
             }),
+            Some(ipp_message::Message::ResponseHead(h)) => {
+                self.routes.get(&h.exchange).map(|&printer| {
+                    let command = Command::ResponseHead {
+                        exchange: h.exchange,
+                        http_status: h.http_status,
+                        content_type: h.content_type,
+                        location: h.location,
+                        length: h.length,
+                    };
+                    (printer, command)
+                })
+            }
+            Some(ipp_message::Message::ResponseData(d)) => {
+                self.routes.get(&d.exchange).map(|&printer| {
+                    let command = Command::ResponseData {
+                        exchange: d.exchange,
+                        data: d.data,
+                    };
+                    (printer, command)
+                })
+            }
+            Some(ipp_message::Message::ResponseEnd(e)) => {
+                self.routes.remove(&e.exchange).map(|printer| {
+                    (
+                        printer,
+                        Command::ResponseEnd {
+                            exchange: e.exchange,
+                        },
+                    )
+                })
+            }
             Some(ipp_message::Message::Abort(a)) => {
                 self.routes.remove(&a.exchange).map(|printer| {
                     (
@@ -948,8 +979,13 @@ impl ViewerUsb {
     /// Show the client's printer in the guest as an IPP-over-USB printer, in a free slot.
     async fn ipp_printer(&mut self, announce: IppPrinterAnnounce) -> Result<(), String> {
         let id = announce.id;
+        let kind = if announce.escl.is_empty() {
+            "IPP printer"
+        } else {
+            "IPP printer and scanner"
+        };
         let described = format!(
-            "{:04x}:{:04x} {} (IPP printer)",
+            "{:04x}:{:04x} {} ({kind})",
             ippusb::VENDOR,
             ippusb::PRODUCT,
             announce.name
@@ -968,6 +1004,13 @@ impl ViewerUsb {
         }
         let real = super::ipp::Uri::parse(&announce.uri)
             .ok_or("the printer's URI is no ipp:// or ipps:// URI")?;
+        let escl = match announce.escl.as_str() {
+            "" => None,
+            root => Some(
+                super::ipp::EsclRoot::parse(root)
+                    .ok_or("the scanner's eSCL root is no http:// or https:// URL")?,
+            ),
+        };
         let identity = ippusb::Identity::new(&announce.device_id, &announce.uuid)?;
         let (taken, stream) = match self.usb.plug().await {
             Ok(Some(plugged)) => plugged,
@@ -989,6 +1032,7 @@ impl ViewerUsb {
             printer = described,
             slot,
             uri = announce.uri,
+            escl = announce.escl,
             make = identity.manufacturer,
             model = identity.model,
             "IPP printer plugged"
@@ -1005,7 +1049,8 @@ impl ViewerUsb {
                     event: Some(event),
                 });
             };
-            if let Err(e) = ippusb::run(stream, identity, real, exchanges, commands_rx, emit).await
+            if let Err(e) =
+                ippusb::run(stream, identity, real, escl, exchanges, commands_rx, emit).await
             {
                 warn!(printer = id, error = %format!("{e:#}"), "IPP printer stopped");
             }
@@ -1138,6 +1183,34 @@ impl ViewerUsb {
                 };
                 (ipp_message::Message::Fetch(fetch), held.into_permit())
             }
+            Event::HttpRequest {
+                exchange,
+                method,
+                path,
+                query,
+                content_type,
+                body,
+                held,
+            } => {
+                self.routes.insert(exchange, printer);
+                let request = IppHttpRequest {
+                    exchange,
+                    printer_id: printer,
+                    method,
+                    path,
+                    query,
+                    content_type,
+                    body,
+                };
+                (
+                    ipp_message::Message::HttpRequest(request),
+                    held.into_permit(),
+                )
+            }
+            Event::ResponseAck { exchange, bytes } => (
+                ipp_message::Message::ResponseAck(IppResponseAck { exchange, bytes }),
+                None,
+            ),
         };
         vec![(ipp(message), held)]
     }
