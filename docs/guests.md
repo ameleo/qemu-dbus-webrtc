@@ -123,6 +123,17 @@ Server guests, where the Store does not add the Print Support App and the class 
 alone. See
 [IPP printers](design/ipp-printers.md) for how the server plays the printer.
 
+### Scanners
+
+A printer that also scans, chosen with its scanner in the native client, reaches the guest as
+one USB device that prints and scans (eSCL over IPP over USB), in the same slot. The guest
+installs the scanner with its own driverless support too:
+
+- **Windows** 11: the Microsoft eSCL Class Driver, built in, adds the scanner.
+- **Linux**: ipp-usb publishes the scanner, which SANE reaches through sane-airscan.
+
+Validated with a real HP printer: a Windows 11 guest scans. Not yet tested: Linux guests.
+
 ## The pointer
 
 The pointer goes through QEMU's tablet, not the guest agent: the agent is not always there

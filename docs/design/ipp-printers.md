@@ -1,8 +1,8 @@
 # IPP printers
 
-This document defines how a client's printers reach the guest without an agent: the server
-shows each one in the VM as an IPP-over-USB printer, and relays the guest's IPP requests to
-the real printer through the client.
+This document defines how a client's printers, and their scanners, reach the guest without
+an agent: the server shows each one in the VM as an IPP-over-USB printer, and relays the
+guest's IPP and eSCL requests to the real printer through the client.
 
 Status: the `ipp` data channel ([qdw.proto](../../crates/protocol/proto/qdw.proto)) and the
 server side ([server/src/guest/ippusb.rs](../../server/src/guest/ippusb.rs)) are implemented,
@@ -47,12 +47,13 @@ What the server plays, after the USB Print Interface Class IPP Protocol Specific
   in a later session; without a uuid, the device has no serial number, and the guest knows it
   by the port it is on.
 - One configuration with two interfaces of class 7 (printer), subclass 1, protocol 4 (IPP
-  over USB), each at alternate 0 with one bulk OUT and one bulk IN endpoint (3.2: at least two
-  interfaces, all functionally equal).
-- The Device Info class-specific descriptor (4.3, type 0x21), with the Print capability only:
-  not "Any HTTP/1.1 over USB" (6.1), so the server serves `/ipp/print` (6.3) and the files
-  the printer names (below), and answers 404 to any other path; there is no `/icon.png`
-  (6.5).
+  over USB), three for a printer with a scanner, one more than its functions; each at
+  alternate 0 with one bulk OUT and one bulk IN endpoint (3.2: at least two interfaces, all
+  functionally equal).
+- The Device Info class-specific descriptor (4.3, type 0x21), with the Print capability, and
+  Scan for a printer with a scanner: not "Any HTTP/1.1 over USB" (6.1), so the server serves
+  `/ipp/print` (6.3), the files the printer names (below) and, with a scanner, `/eSCL`; it
+  answers 404 to any other path; there is no `/icon.png` (6.5).
 - The USB printer class requests (Universal Serial Bus Device Class Definition for Printing
   Devices 1.1): GET_DEVICE_ID answers the printer's IEEE 1284 device id, without its serial
   number keys; GET_PORT_STATUS answers "selected, no error, paper not empty"; SOFT_RESET.
@@ -83,6 +84,13 @@ host, `printer-icons` values go and `printer-strings-uri` becomes no-value: the 
 nothing but the printer. Windows fetches the strings file before showing the printer's preferences, and its
 Print Support App waited on it while it was answered 404. Other URIs (`printer-more-info`,
 `printer-supply-info-uri`) pass unchanged.
+
+The scanner, when there is one, is at `/eSCL` (Mopria eSCL). The server relays `GET`, `POST`,
+`PUT` and `DELETE` there and answers 501 to other methods. A response's body goes to the guest
+with its Content-Length, chunked without one, with none for a 204 or a 304; a status outside
+200 to 599 becomes 502. A `Location` under the scanner's eSCL root becomes
+`http://<Host>/eSCL/...` (6.2): Windows follows it to fetch the pages of a job. Header values
+with control characters are dropped.
 
 ## The `ipp` data channel
 
@@ -148,11 +156,40 @@ client                                    server
   `client-error-request-entity-too-large` by the server; document pieces are cut so that each
   `IppRequestData` fits in one data channel message.
 
+### Scans
+
+One exchange per HTTP request the guest sends under `/eSCL`, for a printer announced with its
+scanner's eSCL root (`IppPrinterAnnounce.escl`). Unlike IPP, the response is streamed: a page
+is tens of MB raw.
+
+```
+client                                        server
+  │◄─ IppHttpRequest{exchange, printer_id, ─────│  the guest's request, the path under /eSCL
+  │     method, path, query, body: true}        │
+  │◄─ IppRequestData / IppRequestEnd ───────────│  its body, acknowledged with IppAck
+  │── IppResponseHead{exchange, status, ...} ──►│  the scanner's head, Location as it wrote it
+  │── IppResponseData{exchange, data} ─────────►│  the body, up to IPP_WINDOW unacknowledged
+  │◄─ IppResponseAck{exchange, bytes} ──────────│  what the guest has read
+  │── IppResponseEnd{exchange} ────────────────►│
+```
+
+- `IppResponseHead.length` is the scanner's Content-Length if it gave one: the client then
+  sends exactly that many bytes. A response that goes past its length or the window, or ends
+  short of its length, is cut: the guest resets the interface.
+- The scanner answers a page's request once the page is scanned: no time limit on the
+  server's side. `IppAbort` ends an exchange early either way; before the head, the guest gets
+  503 Service Unavailable.
+- As for IPP, the head may come before the request's body is sent whole: the server sends no
+  more of it.
+
 ## Client duties
 
 - **Discovery.** DNS-SD browsing of `_ipp._tcp` and `_ipps._tcp` (the client is the one on the
   printers' network); printers the user types in are fine too. The printer URI is built from
-  the service's host and port and its TXT record's `rp` key.
+  the service's host and port and its TXT record's `rp` key. A printer's scanner is its
+  `_uscan._tcp` or `_uscans._tcp` service, the eSCL root built likewise (`rs` key, `eSCL` when
+  absent). An `https://` root works only if the client trusts the scanner's certificate; a
+  printer's own certificate is often self-signed, where the `_uscan._tcp` (HTTP) root does.
 - **Identity.** Before announcing a printer, a Get-Printer-Attributes request for
   `printer-device-id`, `printer-uuid` and `printer-name` (or `printer-make-and-model`). A
   printer without `printer-device-id` cannot be shown as a USB printer: the guest's IPP class
@@ -164,6 +201,8 @@ client                                    server
   TLS for `ipps://` URIs. The response's status and body go back in `IppResponse`, untouched.
   For each `IppFetch`: an HTTP/1.1 GET of `uri`, with the same TLS trust of the printer; the
   status, body and Content-Type go back in `IppResponse`.
+  For each `IppHttpRequest`: the method to the eSCL root joined with the path and query, the
+  body chunked or with its length, and the response streamed back as above.
 - The client parses no IPP: the server does the rewriting.
 
 ## Server duties
@@ -183,6 +222,9 @@ With the native client, relaying to real printers on the client's network:
   Validate-Job, Create-Job, Send-Document, then Get-Job-Attributes until the job completes.
 - **Fedora guest**, HP and Sharp printers: ipp-usb and CUPS add both, and fetch their strings
   files through the USB link (200).
+- **Windows 11 guest**, HP printer with its scanner: Windows adds the scanner on the Microsoft
+  eSCL Class Driver, and a scan goes through: `POST /eSCL/ScanJobs` 201 with its `Location`
+  rewritten, `NextDocument` 200 with the page, then 404 once the job has no more pages.
 
 Earlier, a mock-up (branch `ipp-usb-mock`, not merged): the server played a USB IPP printer answering a
 real HP OfficeJet Pro 9010's saved Get-Printer-Attributes response, and wrote the jobs to
@@ -201,7 +243,7 @@ files.
 - Windows asks for the 0x21 descriptor with GET_DESCRIPTOR; the mock-up did not answer it and
   nothing broke. The server will answer it.
 
-UNTESTED: a test page from a Linux guest through the relay; `ipps://` printers; several exchanges at once; Windows Server guests (no Print Support App from the
+UNTESTED: a test page or a scan from a Linux guest through the relay; `ipps://` printers; several exchanges at once; Windows Server guests (no Print Support App from the
 Store there; the IPP class driver alone prints).
 
 ## Limits
@@ -223,4 +265,4 @@ Store there; the IPP class driver alone prints).
   the client reaches it at (a printer naming itself by another name) are not offered.
 - A guest can send IPP requests, any operation, to each printer the client announces: the
   client announces only those the user chose.
-- Scanning and faxing (eSCL, `/ipp/faxout`) are not relayed.
+- Faxing (`/ipp/faxout`) is not relayed.
