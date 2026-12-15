@@ -204,6 +204,103 @@ files.
 UNTESTED: a test page from a Linux guest through the relay; `ipps://` printers; several exchanges at once; Windows Server guests (no Print Support App from the
 Store there; the IPP class driver alone prints).
 
+## Scanning (eSCL)
+
+Status: design. A mock-up measured the guest side (see its measurements below); the channel
+messages, the client and the server are not implemented.
+
+A multifunction printer's scanner reaches the guest on the same USB printer, in the same
+usb-redir slot: no slot more. The USB Print Interface Class IPP Protocol Specification 1.0
+gives the device a Scan capability (bit 2 of `wBasicCapabilities`, 4.3) and leaves the scan
+protocol to "IPP or other HTTP based protocols" (3). The protocol guests use is eSCL
+(Mopria), under `/eSCL`: Microsoft names it the only scan protocol over IPP over USB
+("only eSCL for Scan", in its end of servicing plan for third-party printer drivers), and
+Linux's ipp-usb probes `/eSCL` on an IPP-over-USB printer (measured with the mock-up above).
+
+### The guest side
+
+- The Device Info descriptor sets Scan (bit 2) besides Print, for a printer the client
+  announced with a scanner only. "Any HTTP/1.1 over USB" (bit 5) stays off: the device serves
+  `/ipp/print`, the printer's files, and `/eSCL` and below; any other path is answered 404.
+- Three IPP-over-USB interfaces instead of two when the printer has a scanner: a device with
+  several functions SHOULD have one interface more than functions (3), so that a long scan
+  does not hold the guest's print and status requests.
+- Each HTTP request under `/eSCL` becomes an exchange, whatever its method (eSCL uses GET,
+  POST, PUT and DELETE): its method, path and query, Content-Type and body go to the client,
+  which sends them to the scanner.
+- Self-referencing absolute URLs use the request's Host (6.2). A scan job's `Location`
+  (`201 Created` to `POST /eSCL/ScanJobs`) names the job at the scanner's address: the server
+  rewrites a URL under the scanner's eSCL root to `http://<Host>/eSCL/...`; the guest fetches
+  the job's pages by that URL. The XML bodies pass unchanged: the HP measured names its jobs
+  by path (`/eSCL/ScanJobs/...`) there; a scanner that writes absolute URLs in them would need
+  the same rewriting (UNTESTED, none at hand).
+- A page comes as the response to `GET /eSCL/ScanJobs/<job>/NextDocument`, once scanned (9 s
+  for the measured page); 404 there ends the job. A page is large: an A4 page at 300 dpi in
+  RGB is about 26 MB uncompressed (`application/octet-stream`), a few MB in JPEG; a PDF from
+  the document feeder holds every page. It goes to the guest as the client receives it, with
+  the scanner's Content-Length when it gave one, chunked otherwise.
+
+### The channel
+
+`IppPrinterAnnounce` gains the scanner's eSCL root, a URL (`http://` or `https://`, host,
+port, and the `rs` key of its DNS-SD record, `eSCL` by default); empty: no scanner. An
+exchange under `/eSCL`:
+
+```
+client                                       server
+  │◄─ IppHttpRequest{exchange, printer_id, ────│  method, path under the eSCL root, query,
+  │     method, path, content_type, body: true}│  Content-Type
+  │◄─ IppRequestData{exchange, data} ──────────│  the body, if any (IPP_WINDOW, IppAck)
+  │◄─ IppRequestEnd{exchange} ─────────────────│
+  │── IppResponseHead{exchange, status, ──────►│  the scanner's status, Content-Type,
+  │     content_type, location, length}        │  Location, Content-Length if known
+  │── IppResponseData{exchange, data} ────────►│  the body, in pieces
+  │◄─ IppResponseAck{exchange, bytes} ─────────│  what the guest read
+  │── IppResponseEnd{exchange} ───────────────►│
+```
+
+- The response streams, unlike `IppResponse`, which holds a whole body of at most
+  `MAX_IPP_MESSAGE`: the client keeps at most a window of a response unacknowledged, and the
+  server acknowledges what the guest has read from the USB link, so a slow guest slows the
+  client's reading of the scanner instead of filling memory.
+- `IppAbort` ends an exchange either way, as for IPP: the guest reset its interface, the
+  scanner stopped answering. The server answers the guest 503 if it was waiting for the
+  response head.
+- No time limit on the server's side: the scanner answers `NextDocument` once the page is
+  scanned. The client's limit, if any, must allow a slow feeder.
+
+### The client
+
+- **Discovery.** DNS-SD browsing of `_uscan._tcp` and `_uscans._tcp`; a scanner is the
+  printer's when its UUID TXT key matches the printer's `printer-uuid`, or failing that when
+  it is on the same host (the TXT keys to check against the Mopria eSCL specification).
+- **Choice.** The scanner is offered apart from the printer, and off by default: once
+  offered, the guest starts scans whenever it likes, of whatever lies on the glass or in the
+  feeder, with nobody at the device. The user turns it on for the printers they choose.
+- **Relay.** For each `IppHttpRequest`: an HTTP/1.1 request to the eSCL root joined with the
+  path, with the method, Content-Type and body; TLS for an `https://` root, with the trust of
+  the printer. The response's status, Content-Type, Location and body go back as they come.
+
+### Measurements
+
+A mock-up (branch `escl-mock`, not pushed): the server played the HP OfficeJet Pro 9010 of the
+mock-up above with the Scan capability, and relayed `/eSCL` and below to the real printer on
+the host's network.
+
+- The HP answers eSCL 2.63 over HTTP and HTTPS: platen and feeder, 75 to 600 dpi (1200 on the
+  platen), black and white, grayscale and RGB, JPEG, PDF and raw.
+- **Windows 11 guest** (build 26100): with the Scan capability, Windows asks
+  `/eSCL/ScannerStatus` and `/eSCL/ScannerCapabilities` and creates an imaging device
+  `SWD\ESCLUSB\{...}` named after the printer, on the inbox **Microsoft eSCL Class Driver**
+  (`escl.inf`), next to the print queue on the IPP Class Driver: no Store, no manufacturer
+  driver. WIA lists it as a scanner. A scan from the guest: `POST /eSCL/ScanJobs` (843 bytes
+  of settings), `201 Created` with the rewritten `Location`, `GET .../NextDocument` answered
+  `image/jpeg` (16 KB) after 9 s, then 404, the end of the job. The page reached the guest.
+
+UNTESTED: a Linux guest (ipp-usb publishing the scanner, sane-airscan); a large page; the
+document feeder; an `https://` eSCL root; three interfaces; a scanner without a printer
+(eSCL alone, no IPP).
+
 ## Limits
 
 - Printers without IPP (older network printers, printers plugged into the client by USB) are
@@ -223,4 +320,5 @@ Store there; the IPP class driver alone prints).
   the client reaches it at (a printer naming itself by another name) are not offered.
 - A guest can send IPP requests, any operation, to each printer the client announces: the
   client announces only those the user chose.
-- Scanning and faxing (eSCL, `/ipp/faxout`) are not relayed.
+- Scanning is designed ([Scanning](#scanning-escl)) and not implemented yet. Faxing
+  (`/ipp/faxout`) is not relayed.
