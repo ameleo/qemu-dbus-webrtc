@@ -3,7 +3,9 @@
 What each release brings. The packages are on the
 [releases page](https://github.com/ameleo/qemu-dbus-webrtc/releases).
 
-## Unreleased
+## 0.8.0 — 2026-12-15
+
+Scanners without the guest agent, and the user's input and the video ahead of transfers.
 
 ### Added
 
@@ -15,6 +17,28 @@ What each release brings. The packages are on the
   pages back at the guest's pace. Validated with the native client and a real HP printer from
   a Windows 11 guest (Microsoft eSCL Class Driver) and a Fedora guest (ipp-usb, Skanpage)
   ([docs/design/ipp-printers.md](docs/design/ipp-printers.md)).
+
+### Changed
+
+- **Data channel priority:** the data channels share one SCTP association, which the bandwidth
+  estimate does not count. The pointer, control, input and camera channels now go first; the
+  clipboard, printer and USB channels follow in turn, within a budget of what the estimate
+  leaves once the video and the sound took theirs (1 Mbit/s at least), and only while the
+  association holds less than 64 KiB. The clipboard's own messages (a copy, a paste request)
+  go ahead of its data. During a large clipboard copy, pointer updates waited up to 341 ms and
+  the estimate fell to its floor; they now wait at most about 12 ms and the estimate holds. A
+  transfer goes no faster than what the estimate leaves it
+  ([ARCHITECTURE.md](ARCHITECTURE.md#transport-and-bitrate)).
+- **Web client bitrate:** the details panel's bitrate counts all the page receives (every
+  screen, the sound and the data channels), to compare with the bandwidth estimate; the video
+  of the screen shown moves to the technical rows.
+
+### Fixed
+
+- **Guest with its screens off:** a guest that turned its screens off when idle sent no frame,
+  and a client waits for one before it takes input, so nothing woke it. When the user's session
+  starts and no screen shows, the server presses and releases Shift, as one would at a physical
+  PC. A shadow client leaves the guest as it is.
 
 ## 0.7.0 — 2026-12-15
 

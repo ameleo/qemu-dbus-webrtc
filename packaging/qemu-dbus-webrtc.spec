@@ -4,7 +4,7 @@
 # the CI's container has the network. The tarball's top directory is %{name}-%{version}.
 
 Name:           qemu-dbus-webrtc
-Version:        0.7.0
+Version:        0.8.0
 Release:        1%{?dist}
 Summary:        WebRTC console for QEMU virtual machines
 License:        MPL-2.0
@@ -156,6 +156,12 @@ install -D -m 0644 packaging/selinux/qemu-dbus-webrtc.if %{buildroot}%{_datadir}
 %{_datadir}/selinux/devel/include/distributed/qemu-dbus-webrtc.if
 
 %changelog
+* Tue Dec 15 2026 Mickaël Bourneuf <mickael.bourneuf@ameleo.fr> - 0.8.0-1
+- Printer scanners (eSCL) relayed to the guest, without the guest agent
+- User input and the video ahead of data channel transfers
+- Web client bitrate counts all the page receives
+- Guest with its screens off woken when its user connects
+
 * Tue Dec 15 2026 Mickaël Bourneuf <mickael.bourneuf@ameleo.fr> - 0.7.0-1
 - Client IPP printers as IPP-over-USB printers, without the guest agent
 - Map of the VM's USB slots sent to the user's client
