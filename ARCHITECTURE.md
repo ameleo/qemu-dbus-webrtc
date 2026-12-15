@@ -400,6 +400,9 @@ video's bandwidth:
 - the `clipboard`, `ipp` and `usb` channels follow in turn, only while the association holds
   less than 64 KiB, and within a budget: 90 % of the estimate less what the video and the sound
   sent over the last second, 1 Mbit/s at least, in bursts of 10 ms at most.
+- the clipboard's own messages (a copy, a paste request, a lock) go ahead of the data queued
+  on its channel, outside the budget, after the user's channels: a paste request the guest
+  waits on does not wait behind a large copy.
 
 A transfer therefore goes no faster than the estimate leaves it, and, as the 64 KiB include
 what is not yet acknowledged, at most 64 KiB per round trip.
