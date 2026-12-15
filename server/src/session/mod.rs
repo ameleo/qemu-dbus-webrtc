@@ -10,6 +10,7 @@ pub mod layout;
 pub mod peer;
 pub mod placement;
 pub mod pointer;
+pub mod priority;
 pub mod shared;
 pub mod signalling;
 pub mod transport;

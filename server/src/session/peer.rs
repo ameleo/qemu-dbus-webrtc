@@ -40,6 +40,7 @@ use qdw_screen::encode::{Codec, HevcFmtp};
 use crate::network::mux::{Datagram, Registration};
 use crate::network::stun;
 use crate::session::audio::Mic;
+use crate::session::priority::{self, Budget};
 use crate::session::transport::{
     Bitrates, Channel, MAX_SCREENS, Path, Signal, SoundViewers, Start, VideoViewers, Viewer, leave,
 };
@@ -348,6 +349,8 @@ impl Peer {
             channels,
             open: HashMap::new(),
             outgoing: HashMap::new(),
+            budget: Budget::new(Instant::now()),
+            next_bulk: 0,
             signals: signals.clone(),
             keyframe: Box::new(keyframe),
             paused: paused.clone(),
@@ -638,6 +641,9 @@ struct State {
     /// The messages for each channel, in order, until it takes them, with what each holds
     /// until then.
     outgoing: HashMap<Channel, VecDeque<Outgoing>>,
+    /// The transfers' budget (`priority`), and the bulk channel to try first next, in turn.
+    budget: Budget,
+    next_bulk: usize,
     signals: mpsc::UnboundedSender<Signal>,
     keyframe: Box<dyn Fn(usize) + Send + Sync>,
     paused: Arc<AtomicBool>,
@@ -666,6 +672,13 @@ struct State {
     feedback: HashMap<Mid, (u64, u64)>,
 }
 
+/// What the association holds for sending, all channels together.
+fn buffered(rtc: &mut Rtc, open: &HashMap<Channel, ChannelId>) -> usize {
+    open.values()
+        .filter_map(|&id| rtc.channel(id).map(|mut handle| handle.buffered_amount()))
+        .sum()
+}
+
 /// A data channel message waiting for its channel, with what it holds until then.
 type Outgoing = (Vec<u8>, Option<OwnedSemaphorePermit>);
 
@@ -680,6 +693,9 @@ async fn run(
         let mut deadline = state.drain()?;
         while state.write_outgoing()? {
             deadline = state.drain()?;
+        }
+        if let Some(at) = state.bulk_wakes_at() {
+            deadline = deadline.min(at);
         }
         if !state.rtc.is_alive() {
             info!("the peer connection closed");
@@ -783,6 +799,7 @@ impl State {
                 let Some(&mid) = self.screen_mids.get(screen) else {
                     return Ok(());
                 };
+                self.budget.media(Instant::now(), data.len());
                 let elapsed = at.saturating_duration_since(self.start);
                 let time = MediaTime::from_90khz((elapsed.as_micros() * 9 / 100) as u64);
                 if let Some(writer) = self.rtc.writer(mid)
@@ -797,6 +814,7 @@ impl State {
                 }
             }
             Command::Audio { at, pts, data } => {
+                self.budget.media(Instant::now(), data.len());
                 let time = MediaTime::new(
                     (pts.as_nanos() * 48_000 / 1_000_000_000) as u64,
                     Frequency::FORTY_EIGHT_KHZ,
@@ -851,21 +869,62 @@ impl State {
         Ok(())
     }
 
-    /// Give a data channel one message waiting for it, if one has room: true if one went.
+    /// Give a data channel one message waiting for it, if one has room: true if one went. The
+    /// user's channels first, as the association takes them; the bulk ones in turn, within
+    /// their budget and while the association holds little (`priority`).
     fn write_outgoing(&mut self) -> Result<bool> {
-        for (channel, queue) in &mut self.outgoing {
-            let (Some(&id), Some((message, _))) = (self.open.get(channel), queue.front()) else {
+        let now = Instant::now();
+        let estimate = self.estimate.unwrap_or(self.bitrates.start);
+        self.budget.fill(now, estimate);
+        let bulk = priority::BULK;
+        let turn = (0..bulk.len()).map(|i| bulk[(self.next_bulk + i) % bulk.len()]);
+        let mut held = None;
+        for channel in priority::USERS.into_iter().chain(turn) {
+            let (Some(&id), Some(queue)) =
+                (self.open.get(&channel), self.outgoing.get_mut(&channel))
+            else {
                 continue;
             };
+            let Some((message, _)) = queue.front() else {
+                continue;
+            };
+            let is_bulk = priority::bulk(channel);
+            if is_bulk {
+                if !self.budget.open() {
+                    break;
+                }
+                let held = *held.get_or_insert_with(|| buffered(&mut self.rtc, &self.open));
+                if held >= priority::BULK_BUFFERED {
+                    break;
+                }
+            }
             let Some(mut handle) = self.rtc.channel(id) else {
                 continue;
             };
+            let length = message.len();
             if handle.write(true, message)? {
                 queue.pop_front();
+                if is_bulk {
+                    self.budget.take(length);
+                    let at = bulk.iter().position(|&c| c == channel).unwrap_or(0);
+                    self.next_bulk = (at + 1) % bulk.len();
+                }
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+
+    /// When a bulk message waiting for its budget may go, if one does.
+    fn bulk_wakes_at(&mut self) -> Option<Instant> {
+        let waiting = self.outgoing.iter().any(|(&channel, queue)| {
+            priority::bulk(channel) && !queue.is_empty() && self.open.contains_key(&channel)
+        });
+        if !waiting {
+            return None;
+        }
+        let estimate = self.estimate.unwrap_or(self.bitrates.start);
+        self.budget.opens_at(Instant::now(), estimate)
     }
 
     fn camera_keyframe(&mut self, mid: &str) {

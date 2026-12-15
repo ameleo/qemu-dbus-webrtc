@@ -391,6 +391,19 @@ The bitrate is shared by all viewers. When an encoder runs ahead of its bitrate,
 frame dropper skips frames rather than letting the sender's queue grow. Bitrate changes apply on
 the next frame, without a keyframe.
 
+The data channels share one SCTP association, which GCC does not count and str0m does not pace
+(`session/priority.rs`). So that a transfer neither delays the user's input nor takes the
+video's bandwidth:
+
+- the `pointer`, `control`, `input` and `camera` channels go first, as soon as the association
+  takes them;
+- the `clipboard`, `ipp` and `usb` channels follow in turn, only while the association holds
+  less than 64 KiB, and within a budget: 90 % of the estimate less what the video and the sound
+  sent over the last second, 1 Mbit/s at least, in bursts of 10 ms at most.
+
+A transfer therefore goes no faster than the estimate leaves it, and, as the 64 KiB include
+what is not yet acknowledged, at most 64 KiB per round trip.
+
 Each client receives on the `control` channel:
 
 - its own bandwidth estimate;
