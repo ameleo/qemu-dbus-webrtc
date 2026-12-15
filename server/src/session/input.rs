@@ -30,6 +30,8 @@ const MAX_WHEEL: i32 = 20 * NOTCH;
 const CAPS_LOCK_KEY: u32 = 0x3A;
 const NUM_LOCK_KEY: u32 = 0x45;
 const SCROLL_LOCK_KEY: u32 = 0x46;
+/// The scancode of the left Shift key: what wakes a guest whose screens are off.
+const SHIFT_KEY: u32 = 0x2A;
 
 /// QEMU's number for Pause, which PC keyboards send as E1 1D 45.
 const PAUSE: u32 = 0xC6;
@@ -282,6 +284,25 @@ impl ViewerInput {
 
     /// Release whatever the viewer left pressed: everything, a failure on one key not leaving
     /// the next ones pressed; the first failure, if any.
+    /// Wake the guest if it shows nothing, as a user would at a physical PC. A guest turns its
+    /// screens off when idle; a client then shows nothing, as no frame comes, and takes no input
+    /// until it does. A Shift press and release, which a desktop takes as activity and does
+    /// nothing with on its own. Not a pointer move: in a Linux guest, a position the tablet
+    /// already had makes no event.
+    pub async fn wake(&self) {
+        if self.sizes.borrow().iter().any(|&size| size != (0, 0)) {
+            return;
+        }
+        info!("the guest shows no screen: woken");
+        let wake = async {
+            self.qemu.key(SHIFT_KEY, true).await?;
+            self.qemu.key(SHIFT_KEY, false).await
+        };
+        if let Err(e) = wake.await {
+            debug!(error = %format!("{e:#}"), "the guest not woken");
+        }
+    }
+
     pub async fn release_all(&mut self) -> Result<()> {
         // What fails to be released stays held, for the next try (the session's end).
         let mut first = Ok(());
