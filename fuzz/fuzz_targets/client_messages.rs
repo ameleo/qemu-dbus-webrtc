@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! Every message a client sends, decoded as the server decodes it: the signalling (before the
-//! client is authenticated), then the data channels' input, control, clipboard, camera, printer
+//! client is authenticated), then the data channels' input, control, clipboard, camera, IPP
 //! and USB messages. Whatever the bytes, decoding must not panic; a message that decodes
 //! comes back the same once encoded and decoded again.
 //!
@@ -15,7 +15,7 @@ use libfuzzer_sys::fuzz_target;
 use qdw_protocol::Message;
 use qdw_protocol::v1::{
     CameraMessage, ClientMessage, ClipboardFileList, ClipboardMessage, ControlMessage, Input,
-    PrinterMessage, UsbClientMessage,
+    IppMessage, UsbClientMessage,
 };
 
 /// `bytes` decoded as an `M`; when it decodes, its encoding decodes to the same message.
@@ -39,7 +39,7 @@ fuzz_target!(|data: &[u8]| {
         3 => check::<ClipboardMessage>(bytes),
         4 => check::<ClipboardFileList>(bytes),
         5 => check::<CameraMessage>(bytes),
-        6 => check::<PrinterMessage>(bytes),
+        6 => check::<IppMessage>(bytes),
         _ => check::<UsbClientMessage>(bytes),
     }
 });

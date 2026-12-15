@@ -3,6 +3,15 @@
 What each release brings. The packages are on the
 [releases page](https://github.com/ameleo/qemu-dbus-webrtc/releases).
 
+## Unreleased
+
+### Removed
+
+- **Printers through the guest agent:** the `printer` data channel (OpenXPS jobs to a virtual
+  printer of the guest agent) and the server's side of `fr.ameleo.Agent.Printer1` and
+  `fr.ameleo.Host.Printer1` are gone. Printers reach the guest without the agent, on the `ipp`
+  data channel, as IPP-over-USB printers ([docs/design/ipp-printers.md](docs/design/ipp-printers.md)).
+
 ## 0.6.0 — 2026-12-14
 
 VM managers through adapters, cameras and a pointer on every screen without the guest agent, the

@@ -13,7 +13,6 @@ use qdw_screen::encode::Codec;
 use std::sync::Arc;
 
 use crate::guest::clipboard::Clipboard;
-use crate::guest::printers::Printers;
 use crate::session::audio::Mic;
 use crate::session::layout::Layout;
 use crate::session::pointer::Pointer;
@@ -58,7 +57,6 @@ pub struct Shared {
     /// the mean and the longest, `None` for a screen not encoded then (see `EncodeLatency`).
     pub encode_latency: watch::Receiver<Vec<Option<(std::time::Duration, std::time::Duration)>>>,
     pub clipboard: Arc<Clipboard>,
-    pub printers: Arc<Printers>,
     /// The VM's usb-redir slots, for the user's USB devices.
     pub usb: Arc<crate::guest::usb::Usb>,
     /// Where the tablet's pointer lands on the guest's screens, as learned: the guest's layout,

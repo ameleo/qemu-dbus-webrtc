@@ -20,7 +20,6 @@ use super::shared::{Request, Shared};
 use super::signalling::{Rights, Socket, close, receive, refuse, report_path, send};
 use crate::guest::clipboard::{ViewerClipboard, ViewerFollow};
 use crate::guest::consent::{Granted, Kind, Refused};
-use crate::guest::printers::{PrintersFollow, ViewerPrinters};
 use crate::guest::usb::{UsbFollow, ViewerUsb};
 use crate::guest::uvc;
 use crate::session::input::ViewerInput;
@@ -195,7 +194,6 @@ pub(crate) async fn viewer(
         .usb
         .viewer(usb_allowed, account, session_audit.devices());
     let (clipboard, clip) = shared.clipboard.viewer();
-    let (printers, printers_follow) = shared.printers.viewer();
     let mut state = ViewerState {
         input: ViewerInput::new(
             shared.input.clone(),
@@ -205,7 +203,6 @@ pub(crate) async fn viewer(
             shared.placement.clone(),
         ),
         clipboard,
-        printers,
         usb,
     };
     let (user_id, taken_over) = user.unzip();
@@ -224,7 +221,6 @@ pub(crate) async fn viewer(
                 pointer_mode: shared.pointer_mode.clone(),
                 encode_latency: shared.encode_latency.clone(),
                 clip,
-                printers: printers_follow,
                 usb: usb_follow,
                 usb_slots,
                 taken_over,
@@ -295,7 +291,6 @@ pub(crate) async fn viewer(
             if let Err(e) = state.clipboard.release().await {
                 debug!(error = %format!("{e:#}"), "clipboard not released");
             }
-            state.printers.release().await;
         };
         if tokio::time::timeout(RELEASE_TIME, release).await.is_err() {
             debug!("the guest did not answer: the session's keys and devices not all released");
@@ -411,8 +406,7 @@ const STOP_SEEN_TIME: std::time::Duration = std::time::Duration::from_secs(2);
 /// How long a `Leave` may come after the peer connection closed.
 const LEAVE_TIME: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// How long the guest has to release what a session that ends held: keys, the clipboard,
-/// printers.
+/// How long the guest has to release what a session that ends held: keys and the clipboard.
 const RELEASE_TIME: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The client hears of the bandwidth estimate at most this often.
@@ -432,12 +426,11 @@ fn video_bitrate(estimate: u32) -> u32 {
     ((f64::from(estimate.saturating_sub(AUDIO_BITRATE)) * VIDEO_SHARE) as u32).max(1)
 }
 
-/// What a viewer has of the guest: its keyboard and pointer, the clipboard, its printers,
-/// cameras and USB devices.
+/// What a viewer has of the guest: its keyboard and pointer, the clipboard, its cameras, USB
+/// devices and IPP printers.
 struct ViewerState {
     input: ViewerInput,
     clipboard: ViewerClipboard,
-    printers: ViewerPrinters,
     usb: ViewerUsb,
 }
 
@@ -447,7 +440,6 @@ struct Follow {
     pointer_mode: watch::Receiver<bool>,
     encode_latency: watch::Receiver<Vec<Option<(std::time::Duration, std::time::Duration)>>>,
     clip: ViewerFollow,
-    printers: PrintersFollow,
     usb: UsbFollow,
     /// How many USB devices the client may attach at once, as its offer says.
     usb_slots: u32,
@@ -560,7 +552,6 @@ async fn run(
     let ViewerState {
         input,
         clipboard,
-        printers,
         usb,
     } = state;
     // Pointer updates wait for the pointer channel to open.
@@ -677,7 +668,7 @@ async fn run(
                 Some(Signal::Message(Channel::Input, _))
                     if !user && !controlling.as_ref().is_some_and(|control| !control.is_over()) => {}
                 Some(Signal::Message(
-                    Channel::Clipboard | Channel::Printer | Channel::Ipp | Channel::Camera | Channel::Usb,
+                    Channel::Clipboard | Channel::Ipp | Channel::Camera | Channel::Usb,
                     _,
                 )) if !user => {}
                 // The client's cameras, shown in the guest as UVC devices in usb-redir slots.
@@ -736,11 +727,6 @@ async fn run(
                     Ok(_) => {}
                     Err(e) => warn!(error = %e, "undecodable control message"),
                 },
-                Some(Signal::Message(Channel::Printer, bytes)) => {
-                    if let Err(e) = printers.message(&bytes).await {
-                        warn!(error = %format!("{e:#}"), "printer");
-                    }
-                }
                 // The client's IPP printers, shown in the guest as IPP-over-USB printers in
                 // usb-redir slots; refused to a shadow client.
                 Some(Signal::Message(Channel::Ipp, bytes)) => match ipp_in.push(&bytes) {
@@ -776,7 +762,7 @@ async fn run(
                         send_device_map(session, usb, follow.usb_slots, &mut map_sent);
                     }
                 }
-                Some(Signal::Open(Channel::Input | Channel::Printer | Channel::Camera | Channel::Usb | Channel::Ipp)) => {}
+                Some(Signal::Open(Channel::Input | Channel::Camera | Channel::Usb | Channel::Ipp)) => {}
                 Some(Signal::Path(path)) => report_path(socket, path).await?,
                 Some(Signal::Estimate(estimate)) => {
                     // The user's bandwidth sets the bitrate of the video, which all viewers
@@ -849,8 +835,6 @@ async fn run(
                 send_all(session, Channel::Clipboard, clipboard.host_call(call));
             }
             Some(message) = follow.clip.outgoing.recv() => session.send(Channel::Clipboard, message),
-            Some(call) = follow.printers.calls.recv() => send_all(session, Channel::Printer, printers.call(call)),
-            Some(message) = follow.printers.outgoing.recv() => session.send(Channel::Printer, message),
             // What the guest asks of the client's cameras.
             Some((id, call)) = follow.usb.camera_calls.recv() => match call {
                 uvc::Call::Start(format) => {

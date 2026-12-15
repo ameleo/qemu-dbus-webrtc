@@ -62,7 +62,7 @@ The server's modules:
 |---|---|
 | `vms` | VM managers' adapters, the static list, attaching to a VM, the display loop |
 | `session` | HTTPS server and signaling, each viewer's peer connection, input, screen layout, sound |
-| `guest` | Features that go through the guest agent: clipboard, printers, consent; and USB devices and cameras, through QEMU |
+| `guest` | Features that go through the guest agent: clipboard, consent; and USB devices, cameras and printers, through QEMU |
 | `network` | STUN, TURN credentials, the shared UDP port |
 | `host` | Accounts, the server's certificate, the connection broker and the host's attested certificate |
 | `metrics` | The metrics and their `/metrics` endpoint |
@@ -557,7 +557,7 @@ window. A new client takes over the session, and the previous one is ended with 
 ### When the user leaves
 
 When the user leaves, the server tells the guest agent (`Agent1.Reset`). The agent releases what
-the client brought (clipboard, printers) and locks the guest's session if a user
+the client brought (the clipboard) and locks the guest's session if a user
 is logged on. Whether and how to lock is the agent's decision, not the server's. Without an
 agent, nothing happens.
 
@@ -663,16 +663,15 @@ not use MS-RDPEI, which has a listed patent.
 | Cursor shape | project format | `pointer` | yes | yes |
 | Monitor layout, resize | project format, modeled on MS-RDPEDISP | `control` | one monitor | several |
 | Clipboard | project format, modeled on MS-RDPECLIP | `clipboard` | text, images | full, files included |
-| Printers | project format, modeled on MS-RDPEPC and MS-RDPEXPS | `printer` | no | full |
 | Cameras | project format, modeled on MS-RDPECAM; video on WebRTC tracks | `camera` | yes | full |
 | USB | usbredir, to QEMU's `usb-redir` | `usb` | no | yes |
+| Printers | IPP, relayed to an IPP-over-USB printer in a `usb-redir` slot | `ipp` | no | yes |
 
 There is no drive redirection: a client drive open to every guest application would let malware
 spread too easily between the client and the guest.
 
-Clipboard and printers need the optional guest agent, which provides what QEMU alone cannot:
-these devices as native Windows devices. It speaks D-Bus over a QEMU character
-device, and its contract is defined in
+The clipboard needs the optional guest agent, which provides what QEMU alone cannot. It speaks
+D-Bus over a QEMU character device, and its contract is defined in
 [qdw-agent-protocol](https://github.com/ameleo/qdw-agent-protocol).
 
 ### Keyboard and mouse
@@ -693,21 +692,6 @@ formats it holds. The data move only on paste. In the guest, the guest agent own
 A browser page cannot watch the local clipboard. It reads it when it gains focus, and offers it
 to the guest if it changed. Browsers only expose the clipboard to pages served over HTTPS, which
 the server always uses.
-
-### Printers
-
-Printer redirection follows RDP's Easy Print:
-
-1. The client announces its printers, with their driver's PrintCapabilities and default
-   PrintTicket (Print Schema XML, as Windows' PrintTicket API returns them).
-2. The guest agent creates a matching virtual printer in its Print Support App, on Windows' inbox
-   driver.
-3. A guest print job goes to the client as it prints, as OpenXPS with its PrintTicket, for the
-   client's own driver. Up to 1 MiB may be in flight ahead of the client's acknowledgments.
-4. The guest is told whether the client could print the job.
-
-The driver's settings dialog opens on the client, and the guest keeps the user's choices.
-Capabilities, tickets and job data are split into data channel messages of at most 60 KiB.
 
 ### Cameras
 
@@ -775,6 +759,16 @@ device out and tells the client (`UsbDetached`).
 The vendor and product ids in `UsbAttach` are the client's word, kept in the audit trail
 (`USER_DEVICE`, `op=usb-attach` and `op=usb-detach`) and the logs. What the guest may take is
 decided by QEMU's usb-redir filter, which reads the device's own descriptors.
+
+### Printers
+
+Printers do not go through the guest agent either. The server shows each printer the client
+chose as an IPP-over-USB printer (USB Print Interface Class IPP Protocol Specification 1.0) in
+one of the VM's `usb-redir` slots, and relays the guest's IPP requests to the real printer
+through the client. The guest installs it with its own driverless support: Windows' Microsoft
+IPP Class Driver, Linux's ipp-usb and CUPS. Jobs reach the printer in a format the guest chose
+among those the printer lists, untouched. See
+[IPP printers](docs/design/ipp-printers.md).
 
 ## Metrics
 

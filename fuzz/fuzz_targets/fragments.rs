@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! The reassembly of the printer messages a client sends in fragments: any sequence
+//! The reassembly of the IPP messages a client sends in fragments: any sequence
 //! of data channel messages must not panic, nor hold more than the message type's maximum
 //! (the reassembler drops what goes past it). A message cut in fragments by
 //! `fragment::encode` comes back whole.
@@ -13,7 +13,7 @@
 
 use libfuzzer_sys::fuzz_target;
 use qdw_protocol::fragment::{Fragmented, Reassembler, encode};
-use qdw_protocol::v1::PrinterMessage;
+use qdw_protocol::v1::IppMessage;
 
 /// The data channel messages of `data`: each behind a little-endian 16-bit length.
 fn messages(mut data: &[u8]) -> Vec<&[u8]> {
@@ -49,5 +49,5 @@ fn check<M: Fragmented + Clone + PartialEq + std::fmt::Debug>(data: &[u8]) {
 }
 
 fuzz_target!(|data: &[u8]| {
-    check::<PrinterMessage>(data);
+    check::<IppMessage>(data);
 });
