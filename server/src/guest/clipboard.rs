@@ -891,10 +891,6 @@ mod tests {
             HostFileClipboard::name().as_str(),
             iface::HOST_FILE_CLIPBOARD
         );
-        assert_eq!(
-            crate::guest::printers::HostPrinter::name().as_str(),
-            iface::HOST_PRINTER
-        );
     }
 
     #[test]

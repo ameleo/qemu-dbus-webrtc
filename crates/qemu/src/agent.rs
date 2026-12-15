@@ -17,15 +17,15 @@ use anyhow::{Context, Result};
 use futures_util::StreamExt;
 
 pub use qdw_agent_protocol::{
-    AgentProxy, ClipboardProxy, ConsentProxy, FileClipboardProxy, HOST_PATH, PORT_NAME,
-    PrinterProxy, consent, file_contents, iface, mime, printer,
+    AgentProxy, ClipboardProxy, ConsentProxy, FileClipboardProxy, HOST_PATH, PORT_NAME, consent,
+    file_contents, iface, mime,
 };
 
 /// How long the agent has to answer the D-Bus handshake, once the guest opened its port.
 const HANDSHAKE_TIME: std::time::Duration = std::time::Duration::from_secs(30);
 /// The longest a call to the agent may take: a stuck agent, its port still open, never answers,
-/// and the call would hold its caller (a viewer's loop) for ever. Generous: installing a printer
-/// in the guest takes seconds.
+/// and the call would hold its caller (a viewer's loop) for ever. Generous: a slow guest must
+/// not be taken for a stuck one.
 const CALL_TIME: std::time::Duration = std::time::Duration::from_secs(60);
 /// How often the port's state is read again while waiting for it to change: QEMU tells the
 /// changes, but a change it does not tell (its D-Bus properties go out in batches, and one

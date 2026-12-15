@@ -7,8 +7,8 @@ the real printer through the client.
 Status: the `ipp` data channel ([qdw.proto](../../crates/protocol/proto/qdw.proto)) and the
 server side ([server/src/guest/ippusb.rs](../../server/src/guest/ippusb.rs)) are implemented,
 and validated end to end with the native client and real printers (see
-[Measurements](#measurements)); the web page does not offer printers. The `printer` data
-channel (OXPS jobs to the agent's virtual printer) goes away once clients use `ipp`.
+[Measurements](#measurements)); the web page does not offer printers. It replaced the
+`printer` data channel, which sent OXPS jobs to a virtual printer of the guest agent.
 
 ## Overview
 

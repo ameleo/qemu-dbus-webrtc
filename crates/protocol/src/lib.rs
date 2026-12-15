@@ -7,7 +7,6 @@
 //! decode them.
 
 pub mod fragment;
-pub mod printer;
 
 pub use prost::Message;
 
@@ -43,9 +42,6 @@ pub const CLIPBOARD_CHANNEL: &str = "clipboard";
 /// The data channel of what the client wants of its session: [`v1::ControlMessage`] messages.
 pub const CONTROL_CHANNEL: &str = "control";
 
-/// The data channel of the client's printers, both ways: [`v1::PrinterMessage`] messages.
-pub const PRINTER_CHANNEL: &str = "printer";
-
 /// The data channel of the client's cameras, both ways: [`v1::CameraMessage`] messages.
 pub const CAMERA_CHANNEL: &str = "camera";
 
@@ -60,10 +56,6 @@ pub const USB_CHANNEL: &str = "usb";
 /// The most a client's cameras stream at once, on as many receive-only H.264 tracks of the
 /// offer.
 pub const MAX_CAMERA_STREAMS: usize = 4;
-
-/// The most bytes of a print job the server sends before the client acknowledges them:
-/// 1 MiB.
-pub const PRINTER_WINDOW: u32 = 1024 * 1024;
 
 /// The most bytes of an IPP request's document the server sends before the client
 /// acknowledges them: 1 MiB.
