@@ -87,20 +87,41 @@ whose character device is on the D-Bus display, named `org.qemu.usbredir`:
 A slot nobody uses is not on the guest's USB bus. Slots may also be added to a running VM
 (`virsh attach-device --live`): the server looks them up each time a device comes.
 
-The client's cameras take these slots too, one per camera, as USB webcams (UVC) that the server
-emulates: give the VM a slot for each camera a user may bring, besides their USB devices.
+The client's cameras and printers take these slots too, one each: cameras as USB webcams (UVC),
+printers as IPP-over-USB printers, both emulated by the server. Give the VM a slot for each
+camera and printer a user may bring, besides their USB devices.
 
 To restrict what the guest may take, add a `<redirfilter>`: QEMU checks each device against it,
-from the device's own descriptors. For example, YubiKeys and the client's cameras only (the
-filter checks each interface of a composite device, and a camera's are video, class `0x0e`):
+from the device's own descriptors. For example, YubiKeys, the client's cameras and its printers
+only (the filter checks each interface of a composite device: a camera's are video, class
+`0x0e`, a printer's are printer, class `0x07`):
 
 ```xml
 <redirfilter>
   <usbdev vendor='0x1050' allow='yes'/>
   <usbdev class='0x0e' allow='yes'/>
+  <usbdev class='0x07' allow='yes'/>
   <usbdev allow='no'/>
 </redirfilter>
 ```
+
+### Printers
+
+The printers a user chooses in the native client reach the guest as USB printers that speak IPP
+(IPP over USB), with the real printer's name, identity and options. The guest installs them
+with its own driverless printing, nothing to add to the guest image:
+
+- **Windows** 10 21H2 and later, Windows 11: the Microsoft IPP Class Driver creates the queue
+  when the printer is plugged in. The Microsoft Store may add the manufacturer's Print Support
+  App, as for the same printer plugged in by USB.
+- **Linux**: ipp-usb (package `ipp-usb`) publishes the printer to CUPS, which creates a
+  driverless queue.
+
+Validated with real printers: a Windows 11 guest prints; a Fedora guest adds the printers and
+reads their attributes, a test page through it not yet tried. Not yet tested either: Windows
+Server guests, where the Store does not add the Print Support App and the class driver prints
+alone. See
+[IPP printers](design/ipp-printers.md) for how the server plays the printer.
 
 ## The pointer
 
