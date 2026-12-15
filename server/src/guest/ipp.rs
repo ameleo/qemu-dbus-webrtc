@@ -467,7 +467,8 @@ pub struct EsclRoot {
 }
 
 impl EsclRoot {
-    /// The root `text`, if it is an `http` or `https` URL with an authority.
+    /// The root `text`, if it is an `http` or `https` URL with an authority, without query nor
+    /// fragment.
     pub fn parse(text: &str) -> Option<Self> {
         let (scheme, rest) = text.split_once("://")?;
         let scheme = scheme.to_ascii_lowercase();
@@ -476,7 +477,10 @@ impl EsclRoot {
         }
         let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
         let (authority, rest) = rest.split_at(end);
-        if authority.is_empty() || !rest.is_empty() && !rest.starts_with('/') {
+        if authority.is_empty()
+            || !rest.is_empty() && !rest.starts_with('/')
+            || rest.contains(['?', '#'])
+        {
             return None;
         }
         Some(Self {
@@ -973,6 +977,8 @@ mod tests {
         assert_eq!(EsclRoot::parse("ipp://scanner/eSCL"), None);
         assert_eq!(EsclRoot::parse("http:///eSCL"), None);
         assert_eq!(EsclRoot::parse("http://scanner?eSCL"), None);
+        assert_eq!(EsclRoot::parse("http://scanner/scan/eSCL#device"), None);
+        assert_eq!(EsclRoot::parse("http://scanner/eSCL?x=1"), None);
     }
 
     #[test]

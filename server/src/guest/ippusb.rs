@@ -710,9 +710,14 @@ struct Pipe {
     output: VecDeque<u8>,
     /// Bulk IN requests waiting for bytes: id, length.
     waiting: VecDeque<(u64, usize)>,
+    /// The output's bytes the guest has read since the pipe was made.
+    read: u64,
     /// The pieces of a scanner's response in the output, until the guest read them: their
-    /// exchange, where they end from the output's front, their body bytes.
-    acks: VecDeque<(u32, usize, u32)>,
+    /// exchange, where they end counted as `read` counts, their body bytes.
+    acks: VecDeque<(u32, u64, u32)>,
+    /// The body bytes in `acks`, by exchange in the output's order: what `unread` sums
+    /// without going through every piece.
+    unread: VecDeque<(u32, u64)>,
 }
 
 /// What a pipe's parsing does besides its own state.
@@ -753,7 +758,9 @@ impl Pipe {
             phase: Phase::Head,
             output: VecDeque::new(),
             waiting: VecDeque::new(),
+            read: 0,
             acks: VecDeque::new(),
+            unread: VecDeque::new(),
         }
     }
 
@@ -767,6 +774,7 @@ impl Pipe {
         self.phase = Phase::Head;
         self.output.clear();
         self.acks.clear();
+        self.unread.clear();
         self.pending_bytes = 0;
         self.pending.drain(..).map(|(id, _)| id).collect()
     }
@@ -786,12 +794,19 @@ impl Pipe {
     /// The guest read `n` bytes of the output: the pieces of a scanner's response it read whole
     /// are acknowledged to the client.
     fn read(&mut self, n: usize, events: &mut Vec<Event>) {
-        for piece in &mut self.acks {
-            piece.1 = piece.1.saturating_sub(n);
-        }
+        self.read += n as u64;
         let mut read: Vec<(u32, u32)> = Vec::new();
-        while let Some(&(exchange, 0, bytes)) = self.acks.front() {
+        while let Some(&(exchange, end, bytes)) = self.acks.front() {
+            if end > self.read {
+                break;
+            }
             self.acks.pop_front();
+            if let Some(front) = self.unread.front_mut() {
+                front.1 -= u64::from(bytes);
+                if front.1 == 0 {
+                    self.unread.pop_front();
+                }
+            }
             match read.last_mut() {
                 Some((last, sum)) if *last == exchange => *sum += bytes,
                 _ => read.push((exchange, bytes)),
@@ -805,10 +820,10 @@ impl Pipe {
 
     /// The body bytes of `exchange`'s response the guest has not read yet.
     fn unread(&self, exchange: u32) -> u64 {
-        self.acks
+        self.unread
             .iter()
-            .filter(|piece| piece.0 == exchange)
-            .map(|piece| u64::from(piece.2))
+            .filter(|run| run.0 == exchange)
+            .map(|run| run.1)
             .sum()
     }
 
@@ -836,8 +851,12 @@ impl Pipe {
                 self.output.extend(b"\r\n");
             }
         }
-        self.acks
-            .push_back((exchange, self.output.len(), data.len() as u32));
+        let end = self.read + self.output.len() as u64;
+        self.acks.push_back((exchange, end, data.len() as u32));
+        match self.unread.back_mut() {
+            Some(run) if run.0 == exchange => run.1 += n,
+            _ => self.unread.push_back((exchange, n)),
+        }
         true
     }
 
@@ -901,6 +920,7 @@ impl Pipe {
             "a scanner's response cut short: dropped until the guest resets"
         );
         self.acks.retain(|piece| piece.0 != exchange);
+        self.unread.retain(|run| run.0 != exchange);
         self.phase = Phase::Broken;
     }
 
@@ -1664,6 +1684,14 @@ impl Device {
                 stream = Some(started);
             }
             (Command::ResponseData { data, .. }, Some(open)) if !open.ended => {
+                if open.drop && !data.is_empty() {
+                    // The guest gets none of it: acknowledged at once, so that the client
+                    // gets to the end within its window.
+                    self.events.push(Event::ResponseAck {
+                        exchange,
+                        bytes: data.len() as u32,
+                    });
+                }
                 if !pipe.stream_data(exchange, open, &data) {
                     warn!(
                         exchange,
@@ -2860,12 +2888,24 @@ mod tests {
             b"DELETE /eSCL/ScanJobs/a1 HTTP/1.1\r\nHost: localhost\r\n\r\n",
         );
         device.events.clear();
-        device.command(head(1, 100, "", "", Some(3))).unwrap();
-        device.command(data(1, b"abc")).unwrap();
+        device
+            .command(head(1, 100, "", "", Some(2 * u64::from(IPP_WINDOW))))
+            .unwrap();
+        // Past the window: acknowledged as it comes, the guest reading nothing of it.
+        let piece = vec![0; MAX_CHUNK];
+        let pieces = 2 * IPP_WINDOW as usize / MAX_CHUNK;
+        for _ in 0..pieces {
+            device.command(data(1, &piece)).unwrap();
+        }
         device
             .command(Command::ResponseEnd { exchange: 1 })
             .unwrap();
-        assert!(device.events.is_empty());
+        assert_eq!(device.events.len(), pieces);
+        assert!(device.events.iter().all(|event| *event
+            == Event::ResponseAck {
+                exchange: 1,
+                bytes: MAX_CHUNK as u32
+            }));
         assert_eq!(
             receive(&mut device, 0, 4096),
             "HTTP/1.1 502 Bad Gateway\r\nServer: localhost\r\nContent-Length: 0\r\n\r\n"
