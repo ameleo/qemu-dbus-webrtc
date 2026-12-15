@@ -205,6 +205,11 @@ pub(crate) async fn viewer(
         clipboard,
         usb,
     };
+    // The user finds the guest's screens on, as at a physical PC; a shadow client leaves the
+    // guest as it is.
+    if !shadow {
+        state.input.wake().await;
+    }
     let (user_id, taken_over) = user.unzip();
     // The session waits on calls to the VM: when the VM stops, one may only fail when its bus
     // goes, seconds later. The session ends as soon as the display loop sees the VM stop,
