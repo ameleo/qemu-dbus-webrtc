@@ -681,7 +681,7 @@ not use MS-RDPEI, which has a listed patent.
 | Clipboard | project format, modeled on MS-RDPECLIP | `clipboard` | text, images | full, files included |
 | Cameras | project format, modeled on MS-RDPECAM; video on WebRTC tracks | `camera` | yes | full |
 | USB | usbredir, to QEMU's `usb-redir` | `usb` | no | yes |
-| Printers | IPP, relayed to an IPP-over-USB printer in a `usb-redir` slot | `ipp` | no | yes |
+| Printers, scanners | IPP and eSCL, relayed to an IPP-over-USB printer and scanner in a `usb-redir` slot | `ipp` | no | yes |
 
 There is no drive redirection: a client drive open to every guest application would let malware
 spread too easily between the client and the guest.
@@ -776,14 +776,17 @@ The vendor and product ids in `UsbAttach` are the client's word, kept in the aud
 (`USER_DEVICE`, `op=usb-attach` and `op=usb-detach`) and the logs. What the guest may take is
 decided by QEMU's usb-redir filter, which reads the device's own descriptors.
 
-### Printers
+### Printers and scanners
 
 Printers do not go through the guest agent either. The server shows each printer the client
 chose as an IPP-over-USB printer (USB Print Interface Class IPP Protocol Specification 1.0) in
 one of the VM's `usb-redir` slots, and relays the guest's IPP requests to the real printer
 through the client. The guest installs it with its own driverless support: Windows' Microsoft
 IPP Class Driver, Linux's ipp-usb and CUPS. Jobs reach the printer in a format the guest chose
-among those the printer lists, untouched. See
+among those the printer lists, untouched. A printer announced with its scanner also shows as a
+scanner on the same device: the server relays the guest's eSCL requests to the scanner through
+the client, and streams the pages back at the guest's pace. Windows adds it with its Microsoft
+eSCL Class Driver, Linux with ipp-usb and SANE. See
 [IPP printers](docs/design/ipp-printers.md).
 
 ## Metrics
