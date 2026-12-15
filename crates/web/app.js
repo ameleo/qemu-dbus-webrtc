@@ -106,6 +106,7 @@ const WORDS = {
     rows: {
       codec: "Codec", decoder: "Decoder", hardware: "hardware", size: "Resolution", fps: "Frame rate",
       bitrate: "Bitrate", estimate: "Bandwidth estimate", latency: "Latency", breakdown: "Of which",
+      shownVideo: "Video of the screen shown",
       breakdownValue: (server, network, here) => `server ${server}, network ${network}, browser ${here}`,
       lost: "Lost", lostValue: (p, pli, f) => `packets ${p} · keyframe requests ${pli} · freezes ${f}`,
       jitter: "Jitter", sound: "Sound",
@@ -214,6 +215,7 @@ const WORDS = {
     rows: {
       codec: "Codec", decoder: "Décodeur", hardware: "matériel", size: "Résolution", fps: "Images/s",
       bitrate: "Débit", estimate: "Bande passante estimée", latency: "Latence", breakdown: "Dont",
+      shownVideo: "Vidéo de l'écran affiché",
       breakdownValue: (server, network, here) => `serveur ${server}, réseau ${network}, navigateur ${here}`,
       lost: "Pertes", lostValue: (p, pli, f) => `paquets ${p} · images clés demandées ${pli} · gels ${f}`,
       jitter: "Gigue", sound: "Son",
@@ -1554,9 +1556,9 @@ function diagnose({ total, lost, network, server, buffered, decoding, estimate }
 const CODEC_NAMES = { AV1: "AV1", VP9: "VP9", VP8: "VP8", H264: "H.264", H265: "HEVC (H.265)" };
 
 const quality = {
-  last: null, lastAudio: null,
+  last: null, lastAudio: null, lastPair: null,
   reset() {
-    this.last = this.lastAudio = null;
+    this.last = this.lastAudio = this.lastPair = null;
     $("quality").className = "";
     $("latency").textContent = "";
   },
@@ -1603,6 +1605,13 @@ const quality = {
     const last = this.last;
     const codec = codecs.get(inbound.codecId);
     const kbps = last ? (8 * (inbound.bytesReceived - last.bytesReceived)) / (inbound.timestamp - last.timestamp) : 0;
+    // All the page receives, over the last second: every screen, the sound and the data
+    // channels (clipboard, USB, printers), on the connection's pair. A new pair (the path
+    // changed) starts its own count: nothing to compare it with yet.
+    const lastPair = this.lastPair;
+    const totalKbps = pair && lastPair && lastPair.id === pair.id
+      ? (8 * (pair.bytesReceived - lastPair.bytesReceived)) / (pair.timestamp - lastPair.timestamp) : null;
+    this.lastPair = pair;
     // From the guest's drawing to the decoded picture, over the last second, in ms: the
     // server's share, half the round trip, then here from the first packet of a frame to its
     // decoding (the jitter buffer within it). The display is not counted.
@@ -1666,7 +1675,7 @@ const quality = {
     this.rows("panel-rows", [
       [i.responsiveness, total == null ? "?" : `${Math.round(total)} ms`],
       [i.picture, i.pictureValue(inbound.frameWidth || 0, inbound.frameHeight || 0, (inbound.framesPerSecond || 0).toFixed(0))],
-      [i.bitrate, i.bitrateValue(num(kbps / 1000), estimate)],
+      [i.bitrate, totalKbps == null ? "?" : i.bitrateValue(num(totalKbps / 1000), estimate)],
       [i.sound, sound],
       [i.video, [name ? CODEC_NAMES[name] ?? name : "?", decoder].filter(Boolean).join(", ")],
     ]);
@@ -1676,6 +1685,7 @@ const quality = {
       [r.codec, codec ? name + (codec.sdpFmtpLine ? ` (${codec.sdpFmtpLine})` : "") : "?"],
       [r.decoder, `${inbound.decoderImplementation || "?"}${inbound.powerEfficientDecoder ? ` (${r.hardware})` : ""}`],
       [r.estimate, estimate == null ? "?" : `${estimate} Mbit/s`],
+      [r.shownVideo, `${num(kbps / 1000)} Mbit/s`],
       [r.latency, ms(total)],
       [r.breakdown, r.breakdownValue(ms(server?.mean), ms(network), ms(processing == null ? null : processing * 1000))],
       // The browser's share, over the last second: from a frame's first packet to its last
