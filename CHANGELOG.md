@@ -3,7 +3,38 @@
 What each release brings. The packages are on the
 [releases page](https://github.com/ameleo/qemu-dbus-webrtc/releases).
 
-## Unreleased
+## 0.7.0 — 2026-12-15
+
+Printers without the guest agent, and a map of the VM's USB slots for the client.
+
+### Added
+
+- **Printers without the guest agent:** each printer the client chose is an IPP-over-USB printer
+  (USB Print Interface Class IPP Protocol Specification 1.0) that the server plays in one of the
+  VM's `usb-redir` slots, on the new `ipp` data channel. The server relays the guest's IPP
+  requests to the real printer through the client, and rewrites only the URIs that name the
+  printer. The guest installs it with its own driverless support: Windows' Microsoft IPP Class
+  Driver, Linux's ipp-usb and CUPS. Jobs reach the printer in a format the guest chose among
+  those it lists, untouched. A VM needs a slot per printer, and a `<redirfilter>` must let in
+  the printer class (`0x07`). Validated with the native client and real printers from Windows
+  11 and Fedora guests; not yet with `ipps://` printers or Windows Server guests
+  ([docs/design/ipp-printers.md](docs/design/ipp-printers.md)). The `qdw_ipp_printers` metric
+  counts them.
+- **Device map:** the user's client gets the VM's `usb-redir` slots and what holds each one
+  (`DeviceMap` on the control channel: USB devices, cameras, IPP printers, and cameras kept for
+  a client that comes back), when the channel opens and whenever it changes. The client can
+  show how many slots are free before it announces a device.
+
+### Changed
+
+- **`qdw-agent-protocol` 0.8.0**, without the printer, file transfer and display interfaces,
+  none of which the server used.
+
+### Fixed
+
+- **Web client NumLock:** a guest sign-in or desktop switch that changed NumLock while the page
+  kept focus left the keypad typing arrows instead of digits, or the reverse. The page now
+  sends its lock state again before a keypad key, at most every 500 ms.
 
 ### Removed
 
