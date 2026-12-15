@@ -40,6 +40,7 @@ use qdw_screen::encode::{Codec, HevcFmtp};
 use crate::network::mux::{Datagram, Registration};
 use crate::network::stun;
 use crate::session::audio::Mic;
+use crate::session::priority::{self, Budget};
 use crate::session::transport::{
     Bitrates, Channel, MAX_SCREENS, Path, Signal, SoundViewers, Start, VideoViewers, Viewer, leave,
 };
@@ -93,6 +94,8 @@ enum Command {
     },
     /// A data channel message, with what it holds until the channel takes it.
     Send(Channel, Vec<u8>, Option<OwnedSemaphorePermit>),
+    /// A small message of a bulk channel that goes ahead of its payload (`priority`).
+    SendAhead(Channel, Vec<u8>),
     Answer(String),
     Candidate(String),
     CameraKeyframe(String),
@@ -348,6 +351,9 @@ impl Peer {
             channels,
             open: HashMap::new(),
             outgoing: HashMap::new(),
+            ahead: HashMap::new(),
+            budget: Budget::new(Instant::now()),
+            next_bulk: 0,
             signals: signals.clone(),
             keyframe: Box::new(keyframe),
             paused: paused.clone(),
@@ -430,6 +436,13 @@ impl Peer {
     /// Send a message on a data channel: it waits for the channel to open, and for room.
     pub fn send(&self, channel: Channel, message: Vec<u8>) {
         let _ = self.commands.send(Command::Send(channel, message, None));
+    }
+
+    /// Send a small message on a bulk channel ahead of the payload queued on it, outside the
+    /// transfers' budget: a request whose answer is awaited, a notice (`priority`). The
+    /// messages sent ahead keep their order among themselves.
+    pub fn send_ahead(&self, channel: Channel, message: Vec<u8>) {
+        let _ = self.commands.send(Command::SendAhead(channel, message));
     }
 
     /// Send a message on a data channel, holding `held` until the channel takes it: until it is
@@ -638,6 +651,11 @@ struct State {
     /// The messages for each channel, in order, until it takes them, with what each holds
     /// until then.
     outgoing: HashMap<Channel, VecDeque<Outgoing>>,
+    /// The bulk channels' messages that go ahead of their payload, outside the budget.
+    ahead: HashMap<Channel, VecDeque<Vec<u8>>>,
+    /// The transfers' budget (`priority`), and the bulk channel to try first next, in turn.
+    budget: Budget,
+    next_bulk: usize,
     signals: mpsc::UnboundedSender<Signal>,
     keyframe: Box<dyn Fn(usize) + Send + Sync>,
     paused: Arc<AtomicBool>,
@@ -666,8 +684,39 @@ struct State {
     feedback: HashMap<Mid, (u64, u64)>,
 }
 
+/// What the association holds for sending, all channels together.
+fn buffered(rtc: &mut Rtc, open: &HashMap<Channel, ChannelId>) -> usize {
+    open.values()
+        .filter_map(|&id| rtc.channel(id).map(|mut handle| handle.buffered_amount()))
+        .sum()
+}
+
 /// A data channel message waiting for its channel, with what it holds until then.
 type Outgoing = (Vec<u8>, Option<OwnedSemaphorePermit>);
+
+/// Write the front message of `channel`'s `queue` if the channel is open and has room: its
+/// length if it went.
+fn write_front<T>(
+    rtc: &mut Rtc,
+    open: &HashMap<Channel, ChannelId>,
+    channel: Channel,
+    queue: &mut VecDeque<T>,
+    bytes: impl Fn(&T) -> &Vec<u8>,
+) -> Result<Option<usize>> {
+    let (Some(&id), Some(message)) = (open.get(&channel), queue.front()) else {
+        return Ok(None);
+    };
+    let Some(mut handle) = rtc.channel(id) else {
+        return Ok(None);
+    };
+    let message = bytes(message);
+    if !handle.write(true, message)? {
+        return Ok(None);
+    }
+    let length = message.len();
+    queue.pop_front();
+    Ok(Some(length))
+}
 
 async fn run(
     mut state: State,
@@ -680,6 +729,9 @@ async fn run(
         let mut deadline = state.drain()?;
         while state.write_outgoing()? {
             deadline = state.drain()?;
+        }
+        if let Some(at) = state.bulk_wakes_at() {
+            deadline = deadline.min(at);
         }
         if !state.rtc.is_alive() {
             info!("the peer connection closed");
@@ -783,6 +835,7 @@ impl State {
                 let Some(&mid) = self.screen_mids.get(screen) else {
                     return Ok(());
                 };
+                self.budget.media(Instant::now(), data.len());
                 let elapsed = at.saturating_duration_since(self.start);
                 let time = MediaTime::from_90khz((elapsed.as_micros() * 9 / 100) as u64);
                 if let Some(writer) = self.rtc.writer(mid)
@@ -797,6 +850,7 @@ impl State {
                 }
             }
             Command::Audio { at, pts, data } => {
+                self.budget.media(Instant::now(), data.len());
                 let time = MediaTime::new(
                     (pts.as_nanos() * 48_000 / 1_000_000_000) as u64,
                     Frequency::FORTY_EIGHT_KHZ,
@@ -820,6 +874,9 @@ impl State {
                         .or_default()
                         .push_back((message, held));
                 }
+            }
+            Command::SendAhead(channel, message) => {
+                self.ahead.entry(channel).or_default().push_back(message);
             }
             Command::Answer(sdp) => {
                 // The candidates in it, by address, to name the path the media take.
@@ -851,21 +908,67 @@ impl State {
         Ok(())
     }
 
-    /// Give a data channel one message waiting for it, if one has room: true if one went.
+    /// Give a data channel one message waiting for it, if one has room: true if one went. The
+    /// user's channels first, as the association takes them, then what the bulk ones send
+    /// ahead; their payload last, in turn, within the budget and while the association holds
+    /// little (`priority`).
     fn write_outgoing(&mut self) -> Result<bool> {
-        for (channel, queue) in &mut self.outgoing {
-            let (Some(&id), Some((message, _))) = (self.open.get(channel), queue.front()) else {
+        for channel in priority::USERS {
+            let Some(queue) = self.outgoing.get_mut(&channel) else {
                 continue;
             };
-            let Some(mut handle) = self.rtc.channel(id) else {
+            if write_front(&mut self.rtc, &self.open, channel, queue, |m| &m.0)?.is_some() {
+                return Ok(true);
+            }
+        }
+        for channel in priority::BULK {
+            let Some(queue) = self.ahead.get_mut(&channel) else {
                 continue;
             };
-            if handle.write(true, message)? {
-                queue.pop_front();
+            if write_front(&mut self.rtc, &self.open, channel, queue, |m| m)?.is_some() {
+                return Ok(true);
+            }
+        }
+        let now = Instant::now();
+        let estimate = self.estimate.unwrap_or(self.bitrates.start);
+        self.budget.fill(now, estimate);
+        let bulk = priority::BULK;
+        let mut held = None;
+        for i in 0..bulk.len() {
+            let channel = bulk[(self.next_bulk + i) % bulk.len()];
+            let Some(queue) = self.outgoing.get_mut(&channel) else {
+                continue;
+            };
+            if queue.is_empty() || !self.open.contains_key(&channel) {
+                continue;
+            }
+            if !self.budget.open() {
+                break;
+            }
+            let held = *held.get_or_insert_with(|| buffered(&mut self.rtc, &self.open));
+            if held >= priority::BULK_BUFFERED {
+                break;
+            }
+            if let Some(length) = write_front(&mut self.rtc, &self.open, channel, queue, |m| &m.0)?
+            {
+                self.budget.take(length);
+                self.next_bulk = (self.next_bulk + i + 1) % bulk.len();
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+
+    /// When a bulk message waiting for its budget may go, if one does.
+    fn bulk_wakes_at(&mut self) -> Option<Instant> {
+        let waiting = self.outgoing.iter().any(|(&channel, queue)| {
+            priority::bulk(channel) && !queue.is_empty() && self.open.contains_key(&channel)
+        });
+        if !waiting {
+            return None;
+        }
+        let estimate = self.estimate.unwrap_or(self.bitrates.start);
+        self.budget.opens_at(Instant::now(), estimate)
     }
 
     fn camera_keyframe(&mut self, mid: &str) {
@@ -1208,7 +1311,7 @@ mod tests {
     }
 
     /// A client that is another str0m peer, on this host: the offer it takes, the connection,
-    /// the data channels both ways, the video and the sound it receives, the keyframe the
+    /// the data channels both ways (a message sent ahead before the payload queued first), the video and the sound it receives, the keyframe the
     /// session asks for at the start, the bandwidth estimate, the path the media take.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_client_connects() {
@@ -1296,6 +1399,7 @@ mod tests {
         let mut opened = Vec::new();
         let mut echoed = false;
         let mut sent_to_client = false;
+        let mut payloads = 0;
         let mut estimated = false;
         let mut path = None;
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -1315,8 +1419,14 @@ mod tests {
                     },
                     Output::Event(Event::ChannelOpen(id, label)) => opened.push((id, label)),
                     Output::Event(Event::ChannelData(data)) => {
-                        assert_eq!(data.data, b"to the client");
-                        sent_to_client = true;
+                        if data.data == b"to the client" {
+                            // Ahead of the payload queued before it, which the budget paces.
+                            assert!(payloads < 3, "after {payloads} payload messages");
+                            sent_to_client = true;
+                        } else {
+                            assert_eq!(data.data.len(), 60_000);
+                            payloads += 1;
+                        }
                     }
                     Output::Event(_) => {}
                 }
@@ -1334,7 +1444,10 @@ mod tests {
                         .write(true, b"from the client")
                         .unwrap()
                 );
-                peer.send(Channel::Clipboard, b"to the client".to_vec());
+                for _ in 0..3 {
+                    peer.send(Channel::Clipboard, vec![1; 60_000]);
+                }
+                peer.send_ahead(Channel::Clipboard, b"to the client".to_vec());
                 echoed = true;
                 continue;
             }

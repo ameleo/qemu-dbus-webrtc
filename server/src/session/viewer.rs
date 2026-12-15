@@ -515,6 +515,15 @@ fn send_all(session: &Session, channel: Channel, messages: Vec<Vec<u8>>) {
     }
 }
 
+/// The clipboard's own messages (a copy, a paste request, a lock, an answer to the client): small,
+/// ahead of the data queued on the channel, which the transfers' budget paces. A paste request
+/// behind a large copy would otherwise wait past its answer's timeout.
+fn send_clipboard(session: &Session, messages: Vec<Vec<u8>>) {
+    for message in messages {
+        session.send_ahead(Channel::Clipboard, message);
+    }
+}
+
 async fn run(
     socket: &mut Socket,
     session: &Session,
@@ -708,7 +717,7 @@ async fn run(
                     Err(e) => warn!(error = %e, "undecodable input"),
                 },
                 Some(Signal::Message(Channel::Clipboard, bytes)) => match clipboard.message(&bytes).await {
-                    Ok(messages) => send_all(session, Channel::Clipboard, messages),
+                    Ok(messages) => send_clipboard(session, messages),
                     Err(e) => warn!(error = %format!("{e:#}"), "clipboard"),
                 },
                 Some(Signal::Message(Channel::Control, bytes)) => match ControlMessage::decode(bytes.as_slice()) {
@@ -756,7 +765,7 @@ async fn run(
                 Some(Signal::Open(Channel::Clipboard)) if !user => {}
                 Some(Signal::Open(Channel::Clipboard)) => {
                     let guest = follow.clip.guest.borrow_and_update().clone();
-                    send_all(session, Channel::Clipboard, clipboard.opened(guest));
+                    send_clipboard(session, clipboard.opened(guest));
                 }
                 Some(Signal::Open(Channel::Control)) => {
                     control_open = true;
@@ -834,10 +843,10 @@ async fn run(
             }
             Ok(()) = follow.clip.guest.changed(), if user => {
                 let guest = follow.clip.guest.borrow_and_update().clone();
-                send_all(session, Channel::Clipboard, clipboard.guest_changed(guest));
+                send_clipboard(session, clipboard.guest_changed(guest));
             }
             Some(call) = follow.clip.calls.recv() => {
-                send_all(session, Channel::Clipboard, clipboard.host_call(call));
+                send_clipboard(session, clipboard.host_call(call));
             }
             Some(message) = follow.clip.outgoing.recv() => session.send(Channel::Clipboard, message),
             // What the guest asks of the client's cameras.
