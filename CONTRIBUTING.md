@@ -25,6 +25,10 @@ files start with the SPDX identifier:
 // SPDX-License-Identifier: MPL-2.0
 ```
 
+The exception is [crates/agent-protocol](crates/agent-protocol), the guest agent's D-Bus
+contract: its contributions are accepted under the MIT or Apache 2.0 license, at the user's
+option, and its files start with `// SPDX-License-Identifier: MIT OR Apache-2.0`.
+
 ## Commits and pull requests
 
 - Write code comments, commit messages and pull request descriptions in English.

@@ -2254,7 +2254,6 @@ dependencies = [
 [[package]]
 name = "qdw-agent-protocol"
 version = "0.8.0"
-source = "git+https://github.com/ameleo/qdw-agent-protocol?tag=v0.8.0#49a37dfdd2d83892eb0b6c5668b0645456ae8c56"
 dependencies = [
  "zbus",
 ]
@@ -4196,6 +4195,9 @@ checksum = "ce6a55d4f521760475a30f7b96779508fe8c40dc834478709454dd1d5f0ebc72"
 dependencies = [
  "futures-core",
  "futures-io",
+ "rustix",
+ "socket2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
