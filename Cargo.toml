@@ -81,3 +81,11 @@ opt-level = 3
 
 [profile.dev.package.blake2]
 opt-level = 3
+
+# str0m with a floor for the bandwidth estimate (Bwe::set_min_estimate), from our fork until it
+# is released upstream. The three crates come from the same commit, or str0m-rust-crypto would
+# build against the released str0m-proto, a different crate to the compiler.
+[patch.crates-io]
+str0m = { git = "https://github.com/ameleo/str0m", rev = "cbb89eacc4fba4edc12adbb8f394a76589e9bbd9" }
+str0m-proto = { git = "https://github.com/ameleo/str0m", rev = "cbb89eacc4fba4edc12adbb8f394a76589e9bbd9" }
+str0m-rust-crypto = { git = "https://github.com/ameleo/str0m", rev = "cbb89eacc4fba4edc12adbb8f394a76589e9bbd9" }

@@ -15,6 +15,15 @@ What each release brings. The packages are on the
   for the client to come back. The web client shows that the access was withdrawn and offers no
   reconnection.
 
+### Fixed
+
+- **A narrow link no longer makes the picture sluggish when it starts moving:** on overuse,
+  str0m's bandwidth estimate fell far below the lowest bitrate the encoder sends (to about 100
+  kbit/s under a 4 Mbit/s floor), and its pacer, which follows the estimate, held the frames
+  back until it climbed again. The estimate now stops at `[bitrate] min` (4000 kbit/s by
+  default), from str0m with `Bwe::set_min_estimate` (our fork until it is released). A still
+  desktop is not padded up to it.
+
 ## 0.8.1 — 2026-12-16
 
 The guest agent's protocol crate in this repository, for the agents to pin on a release.
