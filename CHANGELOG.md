@@ -15,6 +15,12 @@ What each release brings. The packages are on the
   for the client to come back. The web client shows that the access was withdrawn and offers no
   reconnection.
 
+### Changed
+
+- **The web client's connection quality holds still:** its figures cover the last 5 seconds
+  instead of the last one, a better level shows only once it has held for 5 seconds (a worse
+  one at once), and a second with no frame decoded no longer blanks the dot and the latency. A
+  picture with no frame decoded for 2 seconds shows as poor, the picture stalled.
 ### Fixed
 
 - **A narrow link no longer makes the picture sluggish when it starts moving:** on overuse,

@@ -96,7 +96,7 @@ const WORDS = {
       causes: {
         losses: "data lost on the network", slowNetwork: "slow network",
         unsteadyNetwork: "unsteady network", slowDecoding: "this computer decodes slowly",
-        busyServer: "busy server", lowBandwidth: "low bandwidth",
+        busyServer: "busy server", lowBandwidth: "low bandwidth", stalled: "the picture is stalled",
       },
       responsiveness: "Responsiveness", picture: "Picture",
       pictureValue: (w, h, fps) => `${w} × ${h}, ${fps} frames/s`,
@@ -207,7 +207,7 @@ const WORDS = {
       causes: {
         losses: "pertes sur le réseau", slowNetwork: "réseau lent",
         unsteadyNetwork: "réseau irrégulier", slowDecoding: "décodage lent sur ce poste",
-        busyServer: "serveur chargé", lowBandwidth: "bande passante faible",
+        busyServer: "serveur chargé", lowBandwidth: "bande passante faible", stalled: "image bloquée",
       },
       responsiveness: "Réactivité", picture: "Image",
       pictureValue: (w, h, fps) => `${w} × ${h}, ${fps} images/s`,
@@ -1531,20 +1531,32 @@ control.layout = function () {
 window.addEventListener("resize", () => { if (!screens.monitors) control.layout(); });
 
 // Once a second: what is decoded, and how well, for the screen shown here: the latency and a
-// coloured dot in the toolbar, the rest in the details panel.
+// coloured dot in the toolbar, the rest in the details panel. The figures cover the last
+// `WINDOW_MS`, not the last second alone: over a network that varies, a second's figures jump
+// at every sample and are missing for any second with no frame decoded.
+const WINDOW_MS = 5000;
+// A worse level shows at once; a better one only once it has held this long, so that the dot
+// does not blink between two levels.
+const RECOVERY_MS = 5000;
+// With no frame decoded for this long the picture is stalled: poor, whatever the figures say.
+// A still desktop is still sent at 4 frames a second (the server's static floor).
+const STALL_MS = 2000;
+const LEVELS = ["good", "fair", "poor"];
 const perUnit = (now, before, total, count) => {
   if (!before) return null;
   const n = now[count] - before[count];
   return n > 0 ? (now[total] - before[total]) / n : null;
 };
-// How the session goes over the last second, for the user: "good", "fair" or "poor", and what
-// holds it back the most, if anything. `total` is the latency in ms; `lost` counts packets lost;
+// How the session goes over the window, for the user: "good", "fair" or "poor", and what holds
+// it back the most, if anything. `stalled` when no frame was decoded for `STALL_MS`. `total` is
+// the latency in ms; `lost` counts packets lost;
 // `network` (half the round trip), `server`, `buffered` (the jitter buffer) and `decoding` are
 // the shares of the latency, in ms; `estimate` in kbit/s. The browser's frozen frames do not
 // count: it counts a freeze for an interval between two frames of at least the larger of 3
 // times and 150 ms more than the mean of the last 30 (webrtc-stats, freezeCount), and a
 // desktop that stops moving, sent then at 4 frames a second, makes one with no picture held up.
-function diagnose({ total, lost, network, server, buffered, decoding, estimate }) {
+function diagnose({ stalled, total, lost, network, server, buffered, decoding, estimate }) {
+  if (stalled) return { level: "poor", cause: "stalled" };
   if (total == null) return { level: null, cause: null };
   const level = total > 150 ? "poor" : total > 60 || lost > 0 ? "fair" : "good";
   if (level === "good") return { level, cause: null };
@@ -1565,11 +1577,34 @@ function diagnose({ total, lost, network, server, buffered, decoding, estimate }
 const CODEC_NAMES = { AV1: "AV1", VP9: "VP9", VP8: "VP8", H264: "H.264", H265: "HEVC (H.265)" };
 
 const quality = {
-  last: null, lastAudio: null, lastPair: null,
+  // The samples of the window, oldest first: { at, inbound, audio, pair, server, rtt }.
+  history: [],
+  // The level and cause shown, and since when a better level has held (see `RECOVERY_MS`).
+  level: null, cause: null, betterSince: null,
+  // The frames decoded at the last count that changed, and when (see `STALL_MS`).
+  frames: null, decodedAt: null,
   reset() {
-    this.last = this.lastAudio = this.lastPair = null;
+    this.history = [];
+    this.level = this.cause = this.betterSince = this.frames = this.decodedAt = null;
     $("quality").className = "";
     $("latency").textContent = "";
+  },
+  // The level to show: a worse one at once, a better one once it has held for `RECOVERY_MS`.
+  // None (not measured) keeps the one shown.
+  steady(level, cause, now) {
+    if (level == null) return;
+    if (this.level == null || LEVELS.indexOf(level) >= LEVELS.indexOf(this.level)) {
+      this.level = level;
+      this.cause = cause;
+      this.betterSince = null;
+      return;
+    }
+    this.betterSince ??= now;
+    if (now - this.betterSince >= RECOVERY_MS) {
+      this.level = level;
+      this.cause = cause;
+      this.betterSince = null;
+    }
   },
   // A list of the details panel, `id`: [label, value] rows; a value may be an element.
   rows(id, rows) {
@@ -1611,21 +1646,44 @@ const quality = {
       this.showMeasurements(false);
       return;
     }
-    const last = this.last;
+    const now = performance.now();
+    // Another screen shown starts its own window: its counters are not the same.
+    if (this.history.at(-1)?.inbound.trackIdentifier !== inbound.trackIdentifier) {
+      this.history = [];
+      this.frames = null;
+    }
+    this.history.push({
+      at: now, inbound, audio, pair,
+      server: control.latency[0]?.mean, rtt: pair?.currentRoundTripTime,
+    });
+    while (now - this.history[0].at > WINDOW_MS) this.history.shift();
+    // The figures compare with the oldest sample of the window.
+    const first = this.history.length > 1 ? this.history[0] : null;
+    const last = first?.inbound;
+    if (this.frames !== inbound.framesDecoded) {
+      this.frames = inbound.framesDecoded;
+      this.decodedAt = now;
+    }
+    const stalled = now - this.decodedAt >= STALL_MS;
     const codec = codecs.get(inbound.codecId);
     const kbps = last ? (8 * (inbound.bytesReceived - last.bytesReceived)) / (inbound.timestamp - last.timestamp) : 0;
-    // All the page receives, over the last second: every screen, the sound and the data
-    // channels (clipboard, USB, printers), on the connection's pair. A new pair (the path
-    // changed) starts its own count: nothing to compare it with yet.
-    const lastPair = this.lastPair;
-    const totalKbps = pair && lastPair && lastPair.id === pair.id
+    // All the page receives, over the window: every screen, the sound and the data channels
+    // (clipboard, USB, printers), on the connection's pair. A new pair (the path changed)
+    // starts its own count, from its oldest sample.
+    const lastPair = this.history.find((h) => h !== this.history.at(-1) && h.pair?.id === pair?.id)?.pair;
+    const totalKbps = pair && lastPair
       ? (8 * (pair.bytesReceived - lastPair.bytesReceived)) / (pair.timestamp - lastPair.timestamp) : null;
-    this.lastPair = pair;
-    // From the guest's drawing to the decoded picture, over the last second, in ms: the
-    // server's share, half the round trip, then here from the first packet of a frame to its
-    // decoding (the jitter buffer within it). The display is not counted.
-    const server = control.latency[0];
-    const network = pair?.currentRoundTripTime != null ? (pair.currentRoundTripTime * 1000) / 2 : null;
+    // From the guest's drawing to the decoded picture, over the window, in ms: the server's
+    // share, half the round trip, then here from the first packet of a frame to its decoding
+    // (the jitter buffer within it). The display is not counted.
+    const mean = (key) => {
+      const values = this.history.map((h) => h[key]).filter((v) => v != null);
+      return values.length ? values.reduce((a, b) => a + b, 0) / values.length : null;
+    };
+    const serverMean = mean("server");
+    const server = serverMean == null ? null : { mean: serverMean };
+    const rtt = mean("rtt");
+    const network = rtt != null ? (rtt * 1000) / 2 : null;
     const processing = perUnit(inbound, last, "totalProcessingDelay", "framesDecoded");
     const buffered = perUnit(inbound, last, "jitterBufferDelay", "jitterBufferEmittedCount");
     const decoding = perUnit(inbound, last, "totalDecodeTime", "framesDecoded");
@@ -1633,21 +1691,23 @@ const quality = {
     const total = server && network != null && processing != null ? server.mean + network + processing * 1000 : null;
     const ms = (v) => (v == null ? "?" : `${num(v)} ms`);
     const lost = last ? (inbound.packetsLost || 0) - (last.packetsLost || 0) : 0;
-    const { level, cause } = diagnose({
-      total, lost, network, server: server?.mean,
+    const diagnosed = diagnose({
+      stalled, total, lost, network, server: server?.mean,
       buffered: buffered == null ? null : buffered * 1000,
       decoding: decoding == null ? null : decoding * 1000,
       estimate: control.estimate,
     });
+    this.steady(diagnosed.level, diagnosed.cause, now);
+    const { level, cause } = this;
     const i = T.info;
     $("quality").className = level ?? "";
     $("quality").title = level ? `${i.quality}: ${i.levels[level]}${cause ? ` (${i.causes[cause]})` : ""}` : "";
-    $("latency").textContent = total == null ? "" : `${Math.round(total)} ms`;
-    this.last = inbound;
-    // The sound over the last second: the share of samples the browser made up for packets
-    // late or lost, and how long its jitter buffer holds them.
+    // Not measured (no round trip yet): the latency shown stays.
+    if (total != null) $("latency").textContent = `${Math.round(total)} ms`;
+    // The sound over the window: the share of samples the browser made up for packets late or
+    // lost, and how long its jitter buffer holds them.
     let sound = "-", soundTech = "-";
-    const lastAudio = this.lastAudio;
+    const lastAudio = first?.audio;
     if (audio && lastAudio) {
       const samples = audio.totalSamplesReceived - lastAudio.totalSamplesReceived;
       const concealed = audio.concealedSamples - lastAudio.concealedSamples;
@@ -1658,7 +1718,6 @@ const quality = {
       soundTech = T.rows.soundValue(num((audio.jitter || 0) * 1000), num(share),
         emitted > 0 ? num((1000 * held) / emitted, 0) : "?", audio.packetsLost || 0);
     }
-    this.lastAudio = audio;
     // For the user: how it goes, and why when it goes badly.
     const levelText = document.createElement("span");
     if (level) {
@@ -1697,7 +1756,7 @@ const quality = {
       [r.shownVideo, `${num(kbps / 1000)} Mbit/s`],
       [r.latency, ms(total)],
       [r.breakdown, r.breakdownValue(ms(server?.mean), ms(network), ms(processing == null ? null : processing * 1000))],
-      // The browser's share, over the last second: from a frame's first packet to its last
+      // The browser's share, over the window: from a frame's first packet to its last
       // (totalAssemblyTime, frames of several packets), held in the jitter buffer, decoded.
       [r.browser, r.browserValue(
         ms(assembly == null ? null : assembly * 1000),
