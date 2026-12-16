@@ -283,10 +283,8 @@ pub async fn open(
     let Some(user) = user else {
         return Ok(());
     };
-    let delay = match departure {
-        Departure::Left | Departure::ServerStopping | Departure::Expired => Duration::ZERO,
-        Departure::Lost => TELL_AFTER_LOST,
-        Departure::TakenOver | Departure::VmStopped | Departure::ConsentStopped => return Ok(()),
+    let Some(delay) = tell_after(departure) else {
+        return Ok(());
     };
     let tell = async move {
         if !delay.is_zero() {
@@ -318,6 +316,18 @@ pub async fn open(
         tokio::spawn(tell);
     }
     Ok(())
+}
+
+/// How long after `departure` the guest is told its user left: `None` when it is not (another
+/// user took the session, the VM stopped, a shadow client's watching stopped).
+fn tell_after(departure: Departure) -> Option<Duration> {
+    match departure {
+        Departure::Left | Departure::ServerStopping | Departure::Expired | Departure::Revoked => {
+            Some(Duration::ZERO)
+        }
+        Departure::Lost => Some(TELL_AFTER_LOST),
+        Departure::TakenOver | Departure::VmStopped | Departure::ConsentStopped => None,
+    }
 }
 
 /// How long after a lost connection the guest is told its user left, unless a user came
@@ -496,6 +506,15 @@ mod tests {
     use super::*;
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message as ClientMessage;
+
+    /// A user whose access the broker withdrew is gone at once, as one who left; a lost
+    /// connection may come back.
+    #[test]
+    fn guest_told_at_once_when_revoked() {
+        assert_eq!(tell_after(Departure::Revoked), Some(Duration::ZERO));
+        assert_eq!(tell_after(Departure::Left), Some(Duration::ZERO));
+        assert_eq!(tell_after(Departure::Lost), Some(TELL_AFTER_LOST));
+    }
 
     /// A server whose one WebSocket waits for a message with `receive_binary`: what it got
     /// comes back on the channel.
