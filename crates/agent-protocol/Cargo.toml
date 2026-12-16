@@ -1,0 +1,23 @@
+[package]
+name = "qdw-agent-protocol"
+description = "D-Bus interfaces between a QEMU -display dbus host and its guest agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+# Permissive, unlike the server, so that any host or agent can implement the interfaces.
+license = "MIT OR Apache-2.0"
+repository.workspace = true
+publish.workspace = true
+readme = "README.md"
+keywords = ["qemu", "dbus", "guest-agent", "virtualization"]
+categories = ["api-bindings", "virtualization"]
+
+[dependencies]
+# Not the workspace's zbus: an agent needs neither Tokio nor the service side.
+zbus = { version = "6", default-features = false, features = ["p2p", "proxy"] }
+
+[features]
+default = ["tokio"]
+tokio = ["zbus/tokio"]
+# zbus's own runtime (zruntime), for a program without Tokio.
+default-rt = ["zbus/default-rt"]

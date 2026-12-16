@@ -3,6 +3,15 @@
 What each release brings. The packages are on the
 [releases page](https://github.com/ameleo/qemu-dbus-webrtc/releases).
 
+## Unreleased
+
+### Changed
+
+- **The guest agent's contract moves into this repository:** `qdw-agent-protocol` is now
+  [crates/agent-protocol](crates/agent-protocol), still under the MIT or Apache 2.0 license, and
+  takes the server's version. Agents point to this repository's tags; the D-Bus interfaces do
+  not change.
+
 ## 0.8.0 — 2026-12-15
 
 Scanners without the guest agent, and the user's input and the video ahead of transfers.

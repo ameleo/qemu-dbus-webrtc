@@ -688,7 +688,7 @@ spread too easily between the client and the guest.
 
 The clipboard needs the optional guest agent, which provides what QEMU alone cannot. It speaks
 D-Bus over a QEMU character device, and its contract is defined in
-[qdw-agent-protocol](https://github.com/ameleo/qdw-agent-protocol).
+[qdw-agent-protocol](crates/agent-protocol).
 
 ### Keyboard and mouse
 

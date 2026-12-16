@@ -239,4 +239,6 @@ Mozilla Public License 2.0, see [LICENSE](LICENSE). In short: you may use this c
 project, open or proprietary; modifications to this project's files must be published under the
 same license. The QEMU patches in [packaging/qemu](packaging/qemu) are under QEMU's license,
 GPL-2.0-or-later, and the libvirt patch in [packaging/libvirt](packaging/libvirt) under
-libvirt's, LGPL-2.1-or-later.
+libvirt's, LGPL-2.1-or-later. The guest agent's D-Bus contract,
+[crates/agent-protocol](crates/agent-protocol), is under the MIT or Apache 2.0 license, so that
+any host or agent can implement it.

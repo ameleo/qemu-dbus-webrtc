@@ -12,6 +12,8 @@ publish = false
 
 [workspace.dependencies]
 qdw-adapter = { path = "crates/adapter" }
+# The D-Bus contract of the guest agent, shared with it.
+qdw-agent-protocol = { path = "crates/agent-protocol" }
 qdw-audio = { path = "crates/audio" }
 qdw-protocol = { path = "crates/protocol" }
 qdw-qemu = { path = "crates/qemu" }
@@ -25,8 +27,6 @@ argon2 = { version = "0.5", features = ["std"] }
 # The OpenMetrics text format of /metrics (the Prometheus project's own client).
 prometheus-client = "0.26"
 anyhow = "1"
-# The D-Bus contract of the guest agent, shared with it.
-qdw-agent-protocol = { git = "https://github.com/ameleo/qdw-agent-protocol", tag = "v0.8.0" }
 axum = { version = "0.8", features = ["ws"] }
 # TLS on the process's provider (aws-lc-rs, see rustls).
 axum-server = { version = "0.9", default-features = false, features = ["tls-rustls-no-provider"] }

@@ -52,7 +52,7 @@ overview.
 ## With the guest agent
 
 The guest agent implements the
-[qdw-agent-protocol](https://github.com/ameleo/qdw-agent-protocol) D-Bus interface.
+[qdw-agent-protocol](https://github.com/ameleo/qemu-dbus-webrtc/tree/main/crates/agent-protocol) D-Bus interface.
 
 - **Clipboard:** text and images, in both directions.
 - **File copy and paste** in both directions, with Explorer's progress dialog (native client).
