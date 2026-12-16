@@ -150,7 +150,11 @@ message RelayMessage {
     string connection = 1;
     // One WebSocket message, binary as all of the signaling's.
     bytes data = 2;
-    // The host's last message: the session ends.
+    // The host's last message: the session ends. Or the broker's, with `REVOKED`: the user's
+    // access ended; the host tells the client and ends the session at once, then sends its own
+    // Close. The broker forwards the host's messages until that Close (or a few seconds), then
+    // ends the stream. A stream that ends without one is a lost connection, which the host
+    // treats as such.
     Close close = 3;
     // The host's: the way the session's media go, once its ICE agent chose it, and again
     // whenever it changes. What the broker records of a connection's cost.
@@ -181,9 +185,18 @@ message Path {
 }
 
 message Close {
-  // The WebSocket close status the user's WebSocket closes with (RFC 6455 7.4.1): 1000 a normal
-  // end, 1001 the host goes away, 1011 a failure.
+  // The host's: the WebSocket close status the user's WebSocket closes with (RFC 6455 7.4.1):
+  // 1000 a normal end, 1001 the host goes away, 1011 a failure.
   uint32 code = 1;
+  // The broker's: why it ends the session.
+  Reason reason = 2;
+
+  enum Reason {
+    REASON_UNSPECIFIED = 0;
+    // The user's access ended: their sign-in could not be renewed, their account was
+    // disabled, or their right to the VM was withdrawn.
+    REVOKED = 1;
+  }
 }
 
 // The broker asks for the host's metrics, as a scrape of its `/metrics` would give them, so that

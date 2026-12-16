@@ -115,6 +115,9 @@ message Ended {
     // The sign-in's lifetime is over ([auth] session_hours): the client asks its user for the
     // account again, rather than signing in again with what it kept.
     EXPIRED = 4;
+    // The connection broker withdrew the user's access (sign-in not renewed, account
+    // disabled, right to the VM withdrawn): the client does not connect again by itself.
+    REVOKED = 5;
   }
   Reason reason = 1;
 }

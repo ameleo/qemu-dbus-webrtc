@@ -27,6 +27,8 @@ const WORDS = {
     password: "Password",
     wrongPassword: "Wrong user or password.",
     expired: "Your sign-in has expired: sign in again.",
+    revokedTitle: "Access withdrawn",
+    revokedText: "Your access to this computer was withdrawn.",
     reconnecting: "Connection lost",
     reconnectingIn: (s, n, max) => `Trying again in ${s} s (attempt ${n} of ${max}).`,
     retryNow: "Try now",
@@ -136,6 +138,8 @@ const WORDS = {
     password: "Mot de passe",
     wrongPassword: "Utilisateur ou mot de passe incorrect.",
     expired: "Votre connexion a expiré : identifiez-vous de nouveau.",
+    revokedTitle: "Accès retiré",
+    revokedText: "Votre accès à ce poste a été retiré.",
     reconnecting: "Connexion perdue",
     reconnectingIn: (s, n, max) => `Nouvelle tentative dans ${s} s (essai ${n} sur ${max}).`,
     retryNow: "Réessayer",
@@ -685,7 +689,7 @@ window.addEventListener("pagehide", () => {
 // sdp = 1, vm_name = 2, ice_servers = 3, turn_servers = 4 (TurnServer: urls = 1, username = 2,
 // credential = 3), relay_only = 5, power_actions = 6; Ended: reason = 1 (1 another client took
 // the session over, 2 the server stops, 3 the guest's user stopped being watched, 4 the sign-in
-// expired); PowerDone: action = 1, error = 2; waiting = 6 (the guest's user is asked);
+// expired, 5 the broker withdrew the user's access); PowerDone: action = 1, error = 2; waiting = 6 (the guest's user is asked);
 // control = 7 (Control: granted = 1). The server ends a session by closing the WebSocket cleanly.
 const onMessage = async (event) => {
   const message = pb.parse(new Uint8Array(event.data));
@@ -761,6 +765,9 @@ const onMessage = async (event) => {
       // The sign-in expired: its password is forgotten, the user types it again.
       account.password = "";
       login.ask(T.expired);
+    } else if (reason === 5) {
+      // No way back from here: the user signs in to the broker again.
+      session.end({ icon: "ended", title: T.revokedTitle, text: T.revokedText });
     } else {
       session.end({ icon: "ended", title: T.endedTitle, text: T.endedText });
     }

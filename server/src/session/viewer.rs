@@ -81,6 +81,8 @@ pub(crate) enum Departure {
     ConsentStopped,
     /// The sign-in's lifetime is over: the user signs in again.
     Expired,
+    /// The connection broker withdrew the user's access.
+    Revoked,
 }
 
 /// The session of a client of the VM: `codecs` it decodes, from its hello, whether it only
@@ -249,6 +251,10 @@ pub(crate) async fn viewer(
     // A VM that stops (shut down, powered off) may break the session before the display loop
     // sees it stop: a failure then is the VM stopping, a normal end the client does not retry.
     let ended = match ended {
+        Err(e) if crate::host::broker::revoked(&e) => {
+            info!("the broker withdrew the user's access: the session ends");
+            Ok(Departure::Revoked)
+        }
         Err(e) => {
             let stopped =
                 tokio::time::timeout(STOP_SEEN_TIME, vm_stopped.wait_for(|stopped| *stopped))
@@ -270,8 +276,13 @@ pub(crate) async fn viewer(
     // Its USB devices leave the guest, their slots free for the next user (one who took the
     // session over may be waiting for them): closing the slots' streams asks nothing of the VM.
     state.usb.release();
-    if let Ok(Departure::ConsentStopped) = ended {
-        let reason = ended::Reason::ConsentStopped.into();
+    let told_why = match ended {
+        Ok(Departure::ConsentStopped) => Some(ended::Reason::ConsentStopped),
+        Ok(Departure::Revoked) => Some(ended::Reason::Revoked),
+        _ => None,
+    };
+    if let Some(reason) = told_why {
+        let reason = reason.into();
         let told = send(
             &mut socket,
             server_message::Message::Ended(Ended { reason }),

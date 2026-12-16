@@ -3,6 +3,18 @@
 What each release brings. The packages are on the
 [releases page](https://github.com/ameleo/qemu-dbus-webrtc/releases).
 
+## Unreleased
+
+### Added
+
+- **The broker may withdraw a user's access during a session:** it sends a `Close` with
+  `REVOKED` on the relay stream (broker.proto's `Close.reason`), when the user's sign-in cannot
+  be renewed, their account is disabled or their right to the VM is withdrawn. The host tells
+  the client (`Ended REVOKED`), ends the session at once and tells the guest its user left, with
+  no wait. A relay stream that ends without it is still a lost connection, kept for a minute
+  for the client to come back. The web client shows that the access was withdrawn and offers no
+  reconnection.
+
 ## 0.8.1 — 2026-12-16
 
 The guest agent's protocol crate in this repository, for the agents to pin on a release.

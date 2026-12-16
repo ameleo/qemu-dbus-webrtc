@@ -19,7 +19,7 @@ use anyhow::{Context, Result, anyhow};
 use qdw_protocol::broker::v1::broker_client::BrokerClient;
 use qdw_protocol::broker::v1::{
     BrokerMessage, Close, Connect, ConnectFailed, Hello, HostMessage, Inventory, Metrics, Path,
-    RelayMessage, Vm, broker_message, connect_failed, host_message, relay_message,
+    RelayMessage, Vm, broker_message, close, connect_failed, host_message, relay_message,
 };
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -370,6 +370,35 @@ async fn relay(
     }
 }
 
+/// The broker withdrew the user's access (`Close` with `REVOKED`): the session ends at once.
+#[derive(Debug)]
+pub struct Revoked;
+
+impl std::fmt::Display for Revoked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the broker withdrew the user's access")
+    }
+}
+
+impl std::error::Error for Revoked {}
+
+/// What a message of the broker's side of a relay stream says: a WebSocket message of the
+/// user's, nothing for the session (`None`), or the end of the user's access.
+fn from_broker(message: RelayMessage) -> Result<Option<Vec<u8>>> {
+    match message.message {
+        Some(relay_message::Message::Data(bytes)) => Ok(Some(bytes)),
+        Some(relay_message::Message::Close(c)) if c.reason() == close::Reason::Revoked => {
+            Err(Revoked.into())
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Whether `e` is, or was caused by, the broker withdrawing the user's access.
+pub fn revoked(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.is::<Revoked>())
+}
+
 /// A user's signalling, relayed by the broker: one WebSocket message per relay message.
 pub struct Relayed {
     /// `None` once the host's side ended (`close`).
@@ -405,15 +434,15 @@ impl Relayed {
             .map_err(|_| anyhow!("the broker ended the connection"))
     }
 
-    /// The next message; `None` when the user's WebSocket closed.
+    /// The next message; `None` when the user's WebSocket closed, [`Revoked`] when the broker
+    /// withdrew the user's access.
     pub async fn receive(&mut self) -> Result<Option<Vec<u8>>> {
         loop {
-            match self.incoming.message().await? {
-                None => return Ok(None),
-                Some(RelayMessage {
-                    message: Some(relay_message::Message::Data(bytes)),
-                }) => return Ok(Some(bytes)),
-                Some(_) => continue,
+            let Some(message) = self.incoming.message().await? else {
+                return Ok(None);
+            };
+            if let Some(bytes) = from_broker(message)? {
+                return Ok(Some(bytes));
             }
         }
     }
@@ -428,7 +457,10 @@ impl Relayed {
         };
         let _ = to_broker
             .send(RelayMessage {
-                message: Some(relay_message::Message::Close(Close { code: code.into() })),
+                message: Some(relay_message::Message::Close(Close {
+                    code: code.into(),
+                    ..Default::default()
+                })),
             })
             .await;
         drop(to_broker);
@@ -629,6 +661,26 @@ mod tests {
             });
             Ok(Response::new(Box::pin(ReceiverStream::new(from_broker))))
         }
+    }
+
+    /// The broker's side of a relay stream: the user's messages pass, a Close that revokes the
+    /// user's access ends the session as such, through any context added on the way, and
+    /// anything else is not for the session.
+    #[test]
+    fn broker_messages() {
+        let message = |m| RelayMessage { message: Some(m) };
+        let data = message(relay_message::Message::Data(vec![1, 2]));
+        assert_eq!(from_broker(data).unwrap(), Some(vec![1, 2]));
+        let revoke = message(relay_message::Message::Close(Close {
+            code: 0,
+            reason: close::Reason::Revoked.into(),
+        }));
+        let e = from_broker(revoke).unwrap_err().context("receiving");
+        assert!(revoked(&e));
+        let close = message(relay_message::Message::Close(Close::default()));
+        assert_eq!(from_broker(close).unwrap(), None);
+        assert_eq!(from_broker(RelayMessage::default()).unwrap(), None);
+        assert!(!revoked(&anyhow!("the broker ended the connection")));
     }
 
     /// The host connects to a broker in TLS with its certificate, says hello, lists its VMs and
