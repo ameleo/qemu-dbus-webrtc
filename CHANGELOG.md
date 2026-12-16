@@ -3,7 +3,10 @@
 What each release brings. The packages are on the
 [releases page](https://github.com/ameleo/qemu-dbus-webrtc/releases).
 
-## Unreleased
+## 0.9.0 — 2026-12-16
+
+The broker can withdraw access during a session, a narrow link no longer slows the picture at
+the start of a motion, and the web client's connection quality holds still.
 
 ### Added
 
