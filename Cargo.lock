@@ -2228,7 +2228,7 @@ dependencies = [
 
 [[package]]
 name = "qdw-adapter"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "futures-util",
  "serde",
@@ -2239,7 +2239,7 @@ dependencies = [
 
 [[package]]
 name = "qdw-adapter-libvirt"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -2252,14 +2252,14 @@ dependencies = [
 
 [[package]]
 name = "qdw-agent-protocol"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "zbus",
 ]
 
 [[package]]
 name = "qdw-audio"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "bindgen",
@@ -2270,7 +2270,7 @@ dependencies = [
 
 [[package]]
 name = "qdw-protocol"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "prost",
  "prost-build",
@@ -2284,7 +2284,7 @@ dependencies = [
 
 [[package]]
 name = "qdw-qemu"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -2297,7 +2297,7 @@ dependencies = [
 
 [[package]]
 name = "qdw-screen"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "qdw-video",
@@ -2334,11 +2334,11 @@ dependencies = [
 
 [[package]]
 name = "qdw-web"
-version = "0.8.1"
+version = "0.9.0"
 
 [[package]]
 name = "qemu-dbus-webrtc"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "argon2",
