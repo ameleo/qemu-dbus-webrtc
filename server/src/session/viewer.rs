@@ -108,7 +108,19 @@ pub(crate) async fn viewer(
     let watching = if shadow {
         match consented(&mut socket, &shared, &rights.who).await {
             Ok(granted) => Some(granted),
-            Err(NotWatching { message, refused }) => {
+            Err(NotWatching { revoked: true, .. }) => {
+                info!("the broker withdrew the user's access before the guest's user answered");
+                let ended = Ended {
+                    reason: ended::Reason::Revoked.into(),
+                };
+                let told = send(&mut socket, server_message::Message::Ended(ended));
+                let _ = tokio::time::timeout(TELL_TIME, told).await;
+                close(&mut socket, axum::extract::ws::close_code::NORMAL).await;
+                return (Ok(Departure::Revoked), None);
+            }
+            Err(NotWatching {
+                message, refused, ..
+            }) => {
                 // Refused on the guest's side, not a client that left meanwhile.
                 if refused {
                     audited.refused("consent");
@@ -341,10 +353,12 @@ impl Drop for AbortOnDrop {
 }
 
 /// Why a shadow client does not watch: what it is told, and whether the guest's side refused it
-/// (rather than the client leaving, or failing to be told it waits).
+/// (rather than the client leaving, or failing to be told it waits), or the broker withdrew the
+/// user's access meanwhile.
 struct NotWatching {
     message: String,
     refused: bool,
+    revoked: bool,
 }
 
 /// Ask the user signed in to the guest whether `who` may watch, the client told it waits
@@ -357,21 +371,25 @@ async fn consented(
     let gone = |message: String| NotWatching {
         message,
         refused: false,
+        revoked: false,
     };
     let refused = |message: &str| NotWatching {
         message: message.into(),
         refused: true,
+        revoked: false,
     };
     send(socket, server_message::Message::Waiting(Waiting {}))
         .await
         .map_err(|e| gone(format!("{e:#}")))?;
     let asked = shared.consents.ask(Kind::View, who);
-    // Only a close is expected meanwhile; anything else waits for the offer.
+    // Only a close is expected meanwhile; anything else waits for the offer. Whether the broker
+    // withdrew the user's access, rather than the client leaving.
     let gone_away = async {
         loop {
             match receive(socket).await {
                 Ok(Some(_)) => {}
-                Ok(None) | Err(_) => return,
+                Ok(None) => return false,
+                Err(e) => return crate::host::broker::revoked(&e),
             }
         }
     };
@@ -390,7 +408,10 @@ async fn consented(
                 Err(refused("the user of the guest did not agree"))
             }
         },
-        () = gone_away => Err(gone("the client left before the guest's user answered".into())),
+        revoked = gone_away => Err(NotWatching {
+            revoked,
+            ..gone("the client left before the guest's user answered".into())
+        }),
     }
 }
 
@@ -403,13 +424,24 @@ async fn leave_after_closed(socket: &mut Socket) -> Departure {
             match receive(socket).await {
                 Ok(Some(client_message::Message::Leave(_))) => return Departure::Left,
                 Ok(Some(_)) => {}
-                Ok(None) | Err(_) => return Departure::Lost,
+                Ok(None) => return Departure::Lost,
+                Err(e) => return departure_on(&e),
             }
         }
     };
     tokio::time::timeout(LEAVE_TIME, leave)
         .await
         .unwrap_or(Departure::Lost)
+}
+
+/// How a session whose signalling failed with `e` ended: the broker withdrew the user's access,
+/// or the connection was lost.
+fn departure_on(e: &anyhow::Error) -> Departure {
+    if crate::host::broker::revoked(e) {
+        Departure::Revoked
+    } else {
+        Departure::Lost
+    }
 }
 
 /// How long a client has to take what ends its session, before the close.
@@ -983,6 +1015,15 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A failed signalling ends the session as the broker's withdrawal of the user's access when
+    /// it is one, even under added context, and as a lost connection otherwise.
+    #[test]
+    fn departure_on_a_failed_signalling() {
+        let revoked = anyhow::Error::new(crate::host::broker::Revoked).context("receiving");
+        assert_eq!(departure_on(&revoked), Departure::Revoked);
+        assert_eq!(departure_on(&anyhow::anyhow!("reset")), Departure::Lost);
+    }
 
     /// The video aims below the estimate, after the sound.
     #[test]

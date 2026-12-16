@@ -626,12 +626,14 @@ const session = {
     };
     tick();
   },
-  // The session is over: the card says why, with what the user can do.
+  // The session is over: the card says why, with what the user can do; nothing when `again` is
+  // null.
   end({ icon, title, text, again = T.reconnect }) {
     clearTimeout(this.timer);
     this.teardown();
     this.phase = "ended";
-    card.show({ icon, title, text, actions: [[again, () => { this.attempt = 0; this.connect(); }]] });
+    const actions = again === null ? [] : [[again, () => { this.attempt = 0; this.connect(); }]];
+    card.show({ icon, title, text, actions });
   },
   // The user leaves: said to the server, then a clean close.
   leave() {
@@ -767,7 +769,7 @@ const onMessage = async (event) => {
       login.ask(T.expired);
     } else if (reason === 5) {
       // No way back from here: the user signs in to the broker again.
-      session.end({ icon: "ended", title: T.revokedTitle, text: T.revokedText });
+      session.end({ icon: "ended", title: T.revokedTitle, text: T.revokedText, again: null });
     } else {
       session.end({ icon: "ended", title: T.endedTitle, text: T.endedText });
     }
