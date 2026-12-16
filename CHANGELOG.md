@@ -3,7 +3,9 @@
 What each release brings. The packages are on the
 [releases page](https://github.com/ameleo/qemu-dbus-webrtc/releases).
 
-## Unreleased
+## 0.8.1 — 2026-12-16
+
+The guest agent's protocol crate in this repository, for the agents to pin on a release.
 
 ### Changed
 
