@@ -222,6 +222,10 @@ impl Peer {
         // minimum: a still desktop sends little, and padding it up would only load the link.
         rtc.bwe()
             .set_bitrate(Bitrate::ZERO, Bitrate::kbps(u64::from(bitrates.max)));
+        // Nor an estimate under the floor: the encoder never goes below it, and the pacer, at
+        // 1.1 times the estimate, would only hold its frames back. This sends nothing more.
+        rtc.bwe()
+            .set_min_estimate(Bitrate::kbps(u64::from(bitrates.min)));
 
         // A host candidate on each address of the host, in a socket of its own (or the
         // address's socket on the shared port): the answer's checks say which one reaches the
