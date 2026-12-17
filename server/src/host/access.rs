@@ -118,6 +118,11 @@ impl Accounts {
         })
     }
 
+    /// The account of `user`, once signed in: its rights as the configuration gives them now.
+    pub fn account(&self, user: &str) -> Option<&Account> {
+        self.accounts.iter().find(|account| account.user == user)
+    }
+
     /// The account of `user`, if `password` is its. Slow on purpose (Argon2): call it off the
     /// async threads. One password is checked whatever the user, an unknown user's against a
     /// hash of nothing, and the users are compared in constant time: the time tells neither

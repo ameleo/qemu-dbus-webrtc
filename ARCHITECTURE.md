@@ -157,14 +157,23 @@ sequenceDiagram
     end
 ```
 
-A VM's page is `/vm/<uuid>/` and its signaling endpoint is `/vm/<uuid>/signal`. The VM name can
-replace the UUID.
+The portal is `/portal/`: the VMs the signed-in user may open. A VM's console is
+`/portal/desktop/<uuid>/` and its signaling endpoint is `/portal/desktop/<uuid>/signal`; the
+native client's is `/vm/<uuid>/signal`, and `/vm/<uuid>/` leads to the console. The VM name can
+replace the UUID. The pages are those of [qdw-web](https://github.com/ameleo/qdw-web), which a
+connection broker serves too: the server answers the routes of its contract.
 
 ### Authentication
 
 With `[auth] method = "password"` (the default), the hello carries a username and password. The
 server checks them against the configured accounts (Argon2id hashes). It then checks that the
 account may open the requested VM.
+
+The portal signs in the same way, once (`POST /auth/login`), and keeps the session in a cookie
+(`HttpOnly`, `Secure`, `SameSite=Strict`, a `__Host-` name): 256 random bits, of which the
+server keeps only the SHA-256, in memory. A console opened from the portal sends a hello without
+an account, and the cookie stands for it until the session ends. A sign-in or a sign-out from
+another site, or from no page, is refused (`Origin`).
 
 Both checks run before the server looks up, starts or attaches to the VM, whatever the VM
 manager. This keeps the list of VMs hidden from unauthenticated clients. To avoid leaking

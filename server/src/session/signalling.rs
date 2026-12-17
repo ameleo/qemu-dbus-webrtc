@@ -46,9 +46,13 @@ pub enum Admission<'a> {
     /// This server: its accounts, the client's in its hello.
     Local {
         auth: &'a Auth,
-        checks: &'a tokio::sync::Semaphore,
+        checks: &'a std::sync::Arc<tokio::sync::Semaphore>,
         /// The client's address, for the audit trail: the reverse proxy's when there is one.
         peer: std::net::IpAddr,
+        /// The portal's sessions and the page's session cookie, if it sent one: a user signed
+        /// in on the portal needs no password in its hello, while that session lasts when the
+        /// hello comes.
+        session: Option<(&'a super::portal::Sessions, String)>,
     },
     /// The broker that relays the connection, which checked the user's sign-in and their
     /// access to the VM it names.
@@ -125,57 +129,51 @@ pub async fn open(
             auth: Auth::Password(accounts),
             checks,
             peer,
+            session,
         } => {
-            // No account given: the client asks for one, with no delay (nothing is guessed).
-            if hello.user.is_empty() {
+            let signed_in = session.and_then(|(sessions, token)| sessions.current(&token));
+            let (account, expires) = if !hello.user.is_empty() {
+                let Some(account) =
+                    sign_in(accounts, checks, &hello.user, &hello.password, peer).await?
+                else {
+                    info!(id, user = hello.user, "wrong user or password");
+                    refuse(&mut socket, "wrong user or password").await;
+                    return Ok(());
+                };
+                let expires = tokio::time::Instant::now() + accounts.session_lifetime;
+                (account, expires)
+            } else if let Some((account, session)) = signed_in.as_ref().and_then(|session| {
+                accounts
+                    .account(&session.user)
+                    .map(|account| (account, session))
+            }) {
+                // Signed in on the portal: until its session ends.
+                let expires = tokio::time::Instant::from_std(session.expires);
+                (account.clone(), expires)
+            } else {
+                // No account given: the client asks for one, with no delay (nothing is guessed).
                 refuse(&mut socket, ACCOUNT_REQUIRED).await;
-                return Ok(());
-            }
-            let lifetime = accounts.session_lifetime;
-            let (accounts, user, password) =
-                (accounts.clone(), hello.user.clone(), hello.password.clone());
-            // Argon2 takes its time and memory: off the async threads, a few at once.
-            let granted = {
-                let waited = std::time::Instant::now();
-                let _turn = checks.acquire().await?;
-                crate::metrics::metrics()
-                    .auth_wait
-                    .observe(waited.elapsed().as_secs_f64());
-                tokio::task::spawn_blocking(move || {
-                    let granted = accounts.check(&user, &password).map(|a| {
-                        let rights = Rights {
-                            power: a.power,
-                            may_shadow: a.shadow,
-                            who: a.user.clone(),
-                        };
-                        (a.grant.clone(), rights)
-                    });
-                    // Recorded with the check, which goes to its end even if the session is
-                    // dropped meanwhile (the server stopping).
-                    audit::authenticated(&user, Some(peer), granted.is_some());
-                    if granted.is_none() {
-                        crate::metrics::metrics().auth_failures.inc();
-                    }
-                    granted
-                })
-                .await?
-            };
-            let Some(grant) = granted else {
-                info!(id, user = hello.user, "wrong user or password");
-                tokio::time::sleep(REFUSAL_DELAY).await;
-                refuse(&mut socket, "wrong user or password").await;
                 return Ok(());
             };
             info!(
                 id,
-                user = hello.user,
-                power = grant.1.power,
-                may_shadow = grant.1.may_shadow,
+                user = account.user,
+                power = account.power,
+                may_shadow = account.shadow,
                 "logged in"
             );
-            let (grant, rights) = grant;
-            let expires = tokio::time::Instant::now() + lifetime;
-            (grant, rights, hello.user.clone(), Some(peer), Some(expires))
+            let rights = Rights {
+                power: account.power,
+                may_shadow: account.shadow,
+                who: account.user.clone(),
+            };
+            (
+                account.grant,
+                rights,
+                account.user,
+                Some(peer),
+                Some(expires),
+            )
         }
     };
     // The client, in the audit trail from here: past its sign-in, if the server has accounts.
@@ -333,6 +331,42 @@ fn tell_after(departure: Departure) -> Option<Duration> {
 /// How long after a lost connection the guest is told its user left, unless a user came
 /// meanwhile: as long as a VM stays attached for a client that was cut off.
 const TELL_AFTER_LOST: Duration = Duration::from_secs(60);
+
+/// The account of `user` if `password` is its, or `None` after `REFUSAL_DELAY`: guessing
+/// passwords takes that long each. Argon2 takes its time and memory: the check runs off the
+/// async threads, a few at once (`checks`), and goes in the audit trail and the metrics.
+pub(crate) async fn sign_in(
+    accounts: &crate::host::access::Accounts,
+    checks: &std::sync::Arc<tokio::sync::Semaphore>,
+    user: &str,
+    password: &str,
+    peer: std::net::IpAddr,
+) -> Result<Option<crate::host::access::Account>> {
+    let (accounts, user, password) = (accounts.clone(), user.to_owned(), password.to_owned());
+    let waited = std::time::Instant::now();
+    // The turn is the check's, not the caller's: kept until the check ends, which goes on if the
+    // caller is dropped (a request cancelled), so that no more than `checks` ever run at once.
+    let turn = checks.clone().acquire_owned().await?;
+    crate::metrics::metrics()
+        .auth_wait
+        .observe(waited.elapsed().as_secs_f64());
+    let account = tokio::task::spawn_blocking(move || {
+        let _turn = turn;
+        let account = accounts.check(&user, &password).cloned();
+        // Recorded with the check, which goes to its end even if the client is dropped
+        // meanwhile (the server stopping).
+        audit::authenticated(&user, Some(peer), account.is_some());
+        if account.is_none() {
+            crate::metrics::metrics().auth_failures.inc();
+        }
+        account
+    })
+    .await?;
+    if account.is_none() {
+        tokio::time::sleep(REFUSAL_DELAY).await;
+    }
+    Ok(account)
+}
 
 /// Whether `grant` names the VM `uuid`: "*", its UUID, or a name the VM goes by now. A name
 /// that names no VM, or several, names none.
@@ -539,6 +573,35 @@ mod tests {
         let url = format!("ws://{}/", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await });
         (url, received)
+    }
+
+    /// A sign-in dropped during its password check, a request cancelled, keeps its turn until
+    /// the check ends: no more checks than the limit ever run at once.
+    #[tokio::test]
+    async fn a_dropped_sign_in_keeps_its_turn_to_the_end() {
+        let account = crate::host::access::Account::new(
+            "alice".into(),
+            crate::host::access::hash("correct horse battery staple, twice").unwrap(),
+            crate::host::access::Grant::All,
+        )
+        .unwrap();
+        let accounts = crate::host::access::Accounts::new(vec![account]).unwrap();
+        let checks = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let signing_in = {
+            let checks = checks.clone();
+            tokio::spawn(async move {
+                let peer = std::net::Ipv4Addr::LOCALHOST.into();
+                sign_in(&accounts, &checks, "alice", "not it", peer).await
+            })
+        };
+        while checks.available_permits() == 1 {
+            tokio::task::yield_now().await;
+        }
+        signing_in.abort();
+        let _ = signing_in.await;
+        assert_eq!(checks.available_permits(), 0, "the check still runs");
+        let turn = tokio::time::timeout(Duration::from_secs(30), checks.acquire()).await;
+        assert!(turn.is_ok(), "the turn comes back when the check ends");
     }
 
     /// An idle client is pinged; answering (its library does, as browsers), it stays.
