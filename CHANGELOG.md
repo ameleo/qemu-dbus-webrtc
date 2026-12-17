@@ -3,6 +3,15 @@
 What each release brings. The packages are on the
 [releases page](https://github.com/ameleo/qemu-dbus-webrtc/releases).
 
+## Unreleased
+
+### Changed
+
+- **No STUN by default with a connection broker:** a host with `[broker]` no longer asks
+  Google's STUN server for its public address. Its clients reach it through the deployment's
+  TURN relay, or directly on the host's own network, so that address is of no use, and the host
+  contacts no third party. `stun = "host:port"` in `[listen]` still names one.
+
 ## 0.10.0 — 2026-12-17
 
 A server reached directly serves the portal: one sign-in lists the VMs the account may open,
