@@ -3,6 +3,15 @@
 What each release brings. The packages are on the
 [releases page](https://github.com/ameleo/qemu-dbus-webrtc/releases).
 
+## Unreleased
+
+### Changed
+
+- **The console page is in a repository of its own,
+  [qdw-web](https://github.com/ameleo/qdw-web)**, with its history: the server depends on its
+  Rust crate (v0.1.0, the same page as 0.9.0's), and a connection broker written in Go on its Go
+  package, rather than reading the files of `crates/web` from a checkout.
+
 ## 0.9.0 — 2026-12-16
 
 The broker can withdraw access during a session, a narrow link no longer slows the picture at

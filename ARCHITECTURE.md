@@ -53,8 +53,11 @@ flowchart LR
 | `crates/qemu` | `qdw-qemu` | QEMU attachment: QMP, D-Bus display and audio, the guest agent |
 | `crates/screen` | `qdw-screen` | Per-screen encoding on a dedicated thread, frame dropping, recording |
 | `crates/audio` | `qdw-audio` | Opus encoding of the guest audio, microphone decoding |
-| `crates/web` | `qdw-web` | The browser page, served by the server or by a broker |
 | `server` | `qemu-dbus-webrtc` | The server (modules below) |
+
+The browser page is in [qdw-web](https://github.com/ameleo/qdw-web), a repository of its own:
+the server embeds it through its Rust crate, and connection brokers written in Go through its Go
+package, each from the version they depend on.
 
 The server's modules:
 
