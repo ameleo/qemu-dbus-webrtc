@@ -4,7 +4,7 @@
 # the CI's container has the network. The tarball's top directory is %{name}-%{version}.
 
 Name:           qemu-dbus-webrtc
-Version:        0.9.0
+Version:        0.10.0
 Release:        1%{?dist}
 Summary:        WebRTC console for QEMU virtual machines
 License:        MPL-2.0
@@ -156,6 +156,11 @@ install -D -m 0644 packaging/selinux/qemu-dbus-webrtc.if %{buildroot}%{_datadir}
 %{_datadir}/selinux/devel/include/distributed/qemu-dbus-webrtc.if
 
 %changelog
+* Thu Dec 17 2026 Mickaël Bourneuf <mickael.bourneuf@ameleo.fr> - 0.10.0-1
+- A server reached directly serves qdw-web's portal, signed in by a session cookie
+- The portal's native client button links to the server (qdwc://connect?server=)
+- A VM's console moves to /portal/desktop/<uuid>/; qdw-web 0.3.0
+
 * Wed Dec 16 2026 Mickaël Bourneuf <mickael.bourneuf@ameleo.fr> - 0.9.0-1
 - The broker may withdraw a user's access during a session (Close REVOKED)
 - The bandwidth estimate stops at the encoder's floor (str0m from the Ameleo fork)
