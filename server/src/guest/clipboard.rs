@@ -717,10 +717,67 @@ async fn guest_data(agent: &Agent, mimes: &[String]) -> Option<(String, Vec<u8>)
 /// A viewer's data for the guest, in the agent's type and format.
 /// For a file list, also which of the viewer's files the guest got, in its order: the guest
 /// names files by their index in the list it got.
+/// The paths of a file list left out that a warning names, at most.
+const LEFT_OUT_NAMED: usize = 10;
+
+/// The entries of a `ClipboardFileList` (its field 1), counted without decoding them: `None` if
+/// it is not a well-formed protobuf message.
+fn file_entries(mut data: &[u8]) -> Option<usize> {
+    fn varint(data: &mut &[u8]) -> Option<u64> {
+        let mut value = 0u64;
+        for shift in (0..64).step_by(7) {
+            let (&byte, rest) = data.split_first()?;
+            *data = rest;
+            value |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return Some(value);
+            }
+        }
+        None
+    }
+    let mut count = 0usize;
+    while !data.is_empty() {
+        let key = varint(&mut data)?;
+        let skip = match key & 7 {
+            0 => {
+                varint(&mut data)?;
+                0
+            }
+            1 => 8,
+            2 => usize::try_from(varint(&mut data)?).ok()?,
+            5 => 4,
+            // Groups (3, 4) are not in proto3.
+            _ => return None,
+        };
+        if key >> 3 == 1 && key & 7 == 2 {
+            count += 1;
+        }
+        data = data.get(skip..)?;
+    }
+    Some(count)
+}
+
 fn client_data(mime: &str, data: Vec<u8>) -> Option<(String, Vec<u8>, Option<Vec<u32>>)> {
     match mime {
         "" => None,
         FILE_LIST_MIME => {
+            // Counted before decoding: an entry takes a few bytes of protobuf, and far more
+            // once decoded and written for Windows.
+            match file_entries(&data) {
+                Some(count) if count <= files::MAX_FILES => {}
+                Some(count) => {
+                    warn!(
+                        count,
+                        most = files::MAX_FILES,
+                        "file list from the viewer refused: too many entries"
+                    );
+                    return None;
+                }
+                None => {
+                    warn!("undecodable file list from the viewer");
+                    return None;
+                }
+            }
             let list = match ClipboardFileList::decode(data.as_slice()) {
                 Ok(list) => list,
                 Err(e) => {
@@ -732,19 +789,23 @@ fn client_data(mime: &str, data: Vec<u8>) -> Option<(String, Vec<u8>, Option<Vec
             debug!(count = files.len(), first = ?files.first(), "viewer's file list");
             let Some(built) = files::build(&files) else {
                 warn!(
-                    ?files,
+                    count = files.len(),
                     "file list refused: a path is empty, absolute, or has . or .. in it"
                 );
                 return None;
             };
             if built.kept.len() < files.len() {
+                // `kept` is in order: one pass over both, and only the first few named.
+                let mut kept = built.kept.iter().peekable();
                 let left_out: Vec<&str> = files
                     .iter()
                     .enumerate()
-                    .filter(|(i, _)| !built.kept.contains(i))
+                    .filter(|(i, _)| kept.next_if_eq(&i).is_none())
                     .map(|(_, f)| f.path.as_str())
+                    .take(LEFT_OUT_NAMED)
                     .collect();
                 warn!(
+                    count = files.len() - built.kept.len(),
                     ?left_out,
                     "paths Windows cannot take (over 259 characters, or with \\, : or a control \
                      character), left out of the copy"
@@ -1058,5 +1119,40 @@ mod tests {
             .map(to_message)
             .collect();
         assert_eq!(back, list.files);
+    }
+
+    /// The entries of a file list are counted as prost would decode them, without decoding.
+    #[test]
+    fn file_list_entries_counted() {
+        let entry = |path: &str| ClipboardFile {
+            path: path.into(),
+            directory: false,
+            size: u64::MAX,
+            modified_ms: -1,
+        };
+        for count in [0, 1, 3, 200] {
+            let list = ClipboardFileList {
+                files: (0..count).map(|i| entry(&format!("f{i}"))).collect(),
+            };
+            assert_eq!(file_entries(&list.encode_to_vec()), Some(count));
+        }
+        // Empty entries, the smallest: two bytes each.
+        assert_eq!(file_entries(&[0x0a, 0x00].repeat(5)), Some(5));
+        // Truncated, an entry longer than what is left, or a group: not a message.
+        for wrong in [&[0x0a][..], &[0x0a, 0x05, 0x01], &[0x0b], &[0x08, 0x80]] {
+            assert_eq!(file_entries(wrong), None, "{wrong:?}");
+        }
+    }
+
+    /// A file list beyond `MAX_FILES` entries is refused before it is decoded or built; one at
+    /// the limit is taken.
+    #[test]
+    fn file_list_too_long() {
+        let entry = [0x0a, 0x05, 0x0a, 0x03, b'a', b'.', b't'];
+        let at_most = entry.repeat(files::MAX_FILES);
+        let taken = client_data(FILE_LIST_MIME, at_most).unwrap();
+        assert_eq!(taken.2.map(|kept| kept.len()), Some(files::MAX_FILES));
+        let beyond = entry.repeat(files::MAX_FILES + 1);
+        assert!(client_data(FILE_LIST_MIME, beyond).is_none());
     }
 }
