@@ -3,7 +3,10 @@
 What each release brings. The packages are on the
 [releases page](https://github.com/ameleo/qemu-dbus-webrtc/releases).
 
-## Unreleased
+## 0.10.0 — 2026-12-17
+
+A server reached directly serves the portal: one sign-in lists the VMs the account may open,
+their state kept live, and opens their console or the native client.
 
 ### Added
 
