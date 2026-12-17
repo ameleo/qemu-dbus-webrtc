@@ -14,6 +14,13 @@ What each release brings. The packages are on the
 
 ### Fixed
 
+- **The clipboard's reads and pastes are bounded per viewer.** A read of the guest's clipboard
+  for a client now holds its bytes until the data channel takes the answer, within two whole
+  clipboards (64 MiB). A request beyond that is answered at once with nothing: before, each
+  request of a few bytes could leave up to 32 MiB waiting on a client that did not read them.
+  Reads end with the session. A paste the guest gave up after 10 seconds is forgotten, with what
+  the client had sent for it, and anything that still comes for it is dropped. At most 16
+  requests wait for a client at once, and their answers hold at most 64 MiB together.
 - **A file list a viewer copies is bounded:** at most 100 000 entries, counted before the list
   is decoded. The 32 MiB limit was on the message only: an entry takes a few bytes of it, and
   592 once written for Windows, so a list could take gigabytes of the server's memory. Building

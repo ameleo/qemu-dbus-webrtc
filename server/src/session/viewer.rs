@@ -891,7 +891,10 @@ async fn run(
             Some(call) = follow.clip.calls.recv() => {
                 send_clipboard(session, clipboard.host_call(call));
             }
-            Some(message) = follow.clip.outgoing.recv() => session.send(Channel::Clipboard, message),
+            Some((message, held)) = follow.clip.outgoing.recv() => match held {
+                Some(held) => session.send_held(Channel::Clipboard, message, held),
+                None => session.send(Channel::Clipboard, message),
+            },
             // What the guest asks of the client's cameras.
             Some((id, call)) = follow.usb.camera_calls.recv() => match call {
                 uvc::Call::Start(format) => {
