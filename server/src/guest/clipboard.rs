@@ -26,7 +26,8 @@ use qdw_protocol::v1::{
 use qdw_protocol::{FILE_LIST_MIME, MAX_CHUNK, MAX_CLIPBOARD, MAX_FILE_PIECE, Message as _};
 use qdw_qemu::agent::{self, ClipboardProxy, FileClipboardProxy, file_contents, mime};
 use qdw_qemu::files::{self, File};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
+use tokio::task::JoinSet;
 use tracing::{debug, warn};
 
 /// How long the guest waits for a viewer's data before giving up on a paste.
@@ -98,6 +99,18 @@ pub struct FilePiece {
     length: u32,
     clip_data_id: Option<u32>,
 }
+
+/// The bytes of the guest's clipboard one viewer's reads may hold, from the read until the data
+/// channel takes the answer: two whole clipboards. A request beyond is answered at once with
+/// nothing, rather than read: a few bytes of request must not leave megabytes waiting on a
+/// client that does not take them.
+const READ_BUDGET: usize = 2 * MAX_CLIPBOARD;
+
+/// The requests to one viewer the guest may have waiting at once, and the bytes their answers
+/// may hold together: a request beyond is answered at once with nothing, and an answer that
+/// would go beyond is refused.
+const MAX_WAITING: usize = 16;
+const WAITING_BUDGET: usize = 2 * MAX_CLIPBOARD;
 
 /// The viewer that copied last.
 struct Owner {
@@ -263,8 +276,11 @@ impl Clipboard {
             id: self.viewers.fetch_add(1, Ordering::Relaxed),
             calls_tx,
             outgoing: outgoing_tx,
+            budget: Arc::new(Semaphore::new(READ_BUDGET)),
+            reads: JoinSet::new(),
             data: HashMap::new(),
             files: HashMap::new(),
+            waiting_bytes: 0,
             file_index: None,
             locks: std::collections::HashSet::new(),
             next_request: 0,
@@ -287,8 +303,9 @@ pub struct ViewerFollow {
     pub guest: watch::Receiver<Vec<String>>,
     /// What the guest asks of this viewer, when it owns the clipboard.
     pub calls: mpsc::UnboundedReceiver<HostCall>,
-    /// Messages to send to the client, from work done apart.
-    pub outgoing: mpsc::UnboundedReceiver<Vec<u8>>,
+    /// Messages to send to the client, from work done apart, with what they hold of the
+    /// viewer's read budget.
+    pub outgoing: mpsc::UnboundedReceiver<Held>,
 }
 
 fn no_data() -> zbus::fdo::Error {
@@ -414,14 +431,24 @@ struct Waiting<R> {
     most: usize,
 }
 
+/// A message to the client, with what it holds of its viewer's `READ_BUDGET` until the data
+/// channel takes it.
+pub type Held = (Vec<u8>, Option<OwnedSemaphorePermit>);
+
 /// One viewer's side of the clipboard.
 pub struct ViewerClipboard {
     clipboard: Arc<Clipboard>,
     id: u64,
     calls_tx: mpsc::UnboundedSender<HostCall>,
-    outgoing: mpsc::UnboundedSender<Vec<u8>>,
+    outgoing: mpsc::UnboundedSender<Held>,
+    /// What the reads of the guest's clipboard for this viewer hold: `READ_BUDGET` bytes.
+    budget: Arc<Semaphore>,
+    /// The reads under way, ended with the viewer.
+    reads: JoinSet<()>,
     data: HashMap<u32, Waiting<DataReply>>,
     files: HashMap<u32, Waiting<FileReply>>,
+    /// The bytes the answers in `data` and `files` received so far.
+    waiting_bytes: usize,
     /// For each file of the list the guest got from this viewer, its index in the viewer's;
     /// `None` until the guest got one.
     file_index: Option<Vec<u32>>,
@@ -445,6 +472,16 @@ fn encode(message: Message) -> Vec<u8> {
 }
 
 impl ViewerClipboard {
+    /// `bytes` of the read budget for a read, if they are free; the reads that ended are
+    /// forgotten first.
+    fn reserve(&mut self, bytes: usize) -> Option<OwnedSemaphorePermit> {
+        while self.reads.try_join_next().is_some() {}
+        self.budget
+            .clone()
+            .try_acquire_many_owned(u32::try_from(bytes).ok()?)
+            .ok()
+    }
+
     fn request_id(&mut self) -> u32 {
         let id = self.next_request;
         self.next_request = self.next_request.wrapping_add(1);
@@ -469,8 +506,51 @@ impl ViewerClipboard {
         })]
     }
 
+    /// Forget the requests the guest no longer waits for (it gave up after `PASTE_TIMEOUT`),
+    /// with what their answers brought so far.
+    fn forget_abandoned(&mut self) {
+        let mut freed = 0;
+        self.data.retain(|_, w| {
+            let keep = !w.reply.is_closed();
+            freed += if keep { 0 } else { w.received.len() };
+            keep
+        });
+        self.files.retain(|_, w| {
+            let keep = !w.reply.is_closed();
+            freed += if keep { 0 } else { w.received.len() };
+            keep
+        });
+        self.waiting_bytes -= freed;
+    }
+
+    /// Whether `bytes` more of an answer fit `WAITING_BUDGET`; counted if they do.
+    fn take_waiting(&mut self, bytes: usize) -> bool {
+        match self.waiting_bytes.checked_add(bytes) {
+            Some(total) if total <= WAITING_BUDGET => {
+                self.waiting_bytes = total;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// The guest asks for what this viewer copied: ask the client.
     pub fn host_call(&mut self, call: HostCall) -> Outgoing {
+        self.forget_abandoned();
+        let full = self.data.len() + self.files.len() >= MAX_WAITING;
+        let call = match call {
+            HostCall::Data { reply, .. } if full => {
+                warn!("paste refused: too many requests to the viewer unanswered");
+                let _ = reply.send(None);
+                return Vec::new();
+            }
+            HostCall::File { reply, .. } if full => {
+                warn!("file read refused: too many requests to the viewer unanswered");
+                let _ = reply.send(None);
+                return Vec::new();
+            }
+            call => call,
+        };
         let message = match call {
             HostCall::Data { mimes, reply } => {
                 let id = self.request_id();
@@ -581,16 +661,24 @@ impl ViewerClipboard {
             }
             Message::Release(_) => self.release().await?,
             Message::Request(ClipboardRequest { id, mimes }) => {
+                let Some(reserved) = self.reserve(MAX_CLIPBOARD) else {
+                    debug!(
+                        id,
+                        "clipboard read refused: earlier answers are not taken yet"
+                    );
+                    return Ok(answer(id, None));
+                };
                 let agent = self.clipboard.agent();
                 let outgoing = self.outgoing.clone();
-                tokio::spawn(async move {
+                let budget = self.budget.clone();
+                self.reads.spawn(async move {
                     let data = match agent {
                         Some(agent) => guest_data(&agent, &mimes).await,
                         None => None,
                     };
-                    for message in answer(id, data) {
-                        let _ = outgoing.send(message);
-                    }
+                    send_within(&outgoing, &budget, reserved, answer(id, data), || {
+                        answer(id, None)
+                    });
                 });
             }
             Message::Lock(ClipboardLock { clip_data_id }) => {
@@ -604,16 +692,29 @@ impl ViewerClipboard {
                 }
             }
             Message::FileRequest(request) => {
+                let most = if request.size {
+                    8
+                } else {
+                    request.length.min(MAX_FILE_PIECE) as usize
+                };
+                let Some(reserved) = self.reserve(most) else {
+                    debug!(
+                        id = request.id,
+                        "file read refused: earlier answers are not taken yet"
+                    );
+                    return Ok(file_failed(request.id));
+                };
                 let agent = self.clipboard.agent();
                 let outgoing = self.outgoing.clone();
-                tokio::spawn(async move {
+                let budget = self.budget.clone();
+                self.reads.spawn(async move {
                     let messages = match agent {
                         Some(agent) => guest_file(&agent, &request).await,
                         None => file_failed(request.id),
                     };
-                    for message in messages {
-                        let _ = outgoing.send(message);
-                    }
+                    send_within(&outgoing, &budget, reserved, messages, || {
+                        file_failed(request.id)
+                    });
                 });
             }
             Message::Data(ClipboardData {
@@ -622,15 +723,28 @@ impl ViewerClipboard {
                 data,
                 last,
             }) => {
+                // A request the guest gave up is forgotten, and what still comes for it with it.
+                self.forget_abandoned();
+                if !self.data.contains_key(&id) {
+                    return Ok(Vec::new());
+                }
+                let fits = self.take_waiting(data.len());
                 let Some(waiting) = self.data.get_mut(&id) else {
                     return Ok(Vec::new());
                 };
-                waiting.received.extend_from_slice(&data);
-                if waiting.received.len() > waiting.most {
+                if fits {
+                    waiting.received.extend_from_slice(&data);
+                }
+                if !fits || waiting.received.len() > waiting.most {
+                    if !fits {
+                        warn!(id, "paste refused: the viewer's answers take too much");
+                    }
                     if let Some(waiting) = self.data.remove(&id) {
+                        self.waiting_bytes -= waiting.received.len();
                         let _ = waiting.reply.send(None);
                     }
                 } else if last && let Some(waiting) = self.data.remove(&id) {
+                    self.waiting_bytes -= waiting.received.len();
                     let converted = client_data(&mime, waiting.received);
                     if let Some((_, _, Some(kept))) = &converted {
                         self.file_index = Some(kept.clone());
@@ -655,19 +769,30 @@ impl ViewerClipboard {
                     failed,
                     "file answer from the viewer"
                 );
+                self.forget_abandoned();
+                if !self.files.contains_key(&id) {
+                    debug!(id, "file answer to no request, or to one the guest gave up");
+                    return Ok(Vec::new());
+                }
+                let fits = self.take_waiting(data.len());
                 let Some(waiting) = self.files.get_mut(&id) else {
-                    warn!(id, "file answer to no request");
                     return Ok(Vec::new());
                 };
-                waiting.received.extend_from_slice(&data);
-                if failed || waiting.received.len() > waiting.most {
-                    if !failed {
+                if fits {
+                    waiting.received.extend_from_slice(&data);
+                }
+                if failed || !fits || waiting.received.len() > waiting.most {
+                    if !fits {
+                        warn!(id, "file read refused: the viewer's answers take too much");
+                    } else if !failed {
                         warn!(id, "the viewer gave more than asked: refused");
                     }
                     if let Some(waiting) = self.files.remove(&id) {
+                        self.waiting_bytes -= waiting.received.len();
                         let _ = waiting.reply.send(None);
                     }
                 } else if last && let Some(waiting) = self.files.remove(&id) {
+                    self.waiting_bytes -= waiting.received.len();
                     // A size goes to the agent as 8 bytes, little endian.
                     let answer = if waiting.size {
                         size.to_le_bytes().to_vec()
@@ -910,6 +1035,39 @@ fn file_failed(id: u32) -> Outgoing {
     }))]
 }
 
+/// Give the client `messages`, each holding its bytes of the read budget until the data channel
+/// takes it: `reserved` for them, and more if they take more (a file list grows when written
+/// in UTF-8). If there is no more, `failed()` goes instead. What is left of `reserved` returns
+/// at once.
+fn send_within(
+    outgoing: &mpsc::UnboundedSender<Held>,
+    budget: &Arc<Semaphore>,
+    mut reserved: OwnedSemaphorePermit,
+    messages: Outgoing,
+    failed: impl FnOnce() -> Outgoing,
+) {
+    let total: usize = messages.iter().map(Vec::len).sum();
+    let more = total.saturating_sub(reserved.num_permits());
+    let messages = if more == 0 {
+        messages
+    } else {
+        match u32::try_from(more)
+            .ok()
+            .and_then(|more| budget.clone().try_acquire_many_owned(more).ok())
+        {
+            Some(more) => {
+                reserved.merge(more);
+                messages
+            }
+            None => failed(),
+        }
+    };
+    for message in messages {
+        let held = reserved.split(message.len().min(reserved.num_permits()));
+        let _ = outgoing.send((message, held));
+    }
+}
+
 /// `data` in chunks a data channel message carries, each with whether it is the last one; one
 /// empty chunk for no data.
 fn chunks(data: &[u8]) -> impl Iterator<Item = (&[u8], bool)> {
@@ -1119,6 +1277,119 @@ mod tests {
             .map(to_message)
             .collect();
         assert_eq!(back, list.files);
+    }
+
+    /// A viewer whose reads answer at once: no agent.
+    fn viewer() -> ViewerClipboard {
+        Clipboard::new().viewer().0
+    }
+
+    /// Where the guest gets a viewer's answer.
+    type Pasted = oneshot::Receiver<Option<(String, Vec<u8>)>>;
+
+    /// The guest asks this viewer for its clipboard: the request's id, and where the answer
+    /// comes.
+    fn paste(viewer: &mut ViewerClipboard) -> (u32, Pasted) {
+        let (reply, answer) = oneshot::channel();
+        let id = viewer.next_request;
+        viewer.host_call(HostCall::Data {
+            mimes: vec!["text/plain;charset=utf-8".into()],
+            reply,
+        });
+        (id, answer)
+    }
+
+    /// A piece of the viewer's answer.
+    async fn give(viewer: &mut ViewerClipboard, id: u32, data: Vec<u8>, last: bool) {
+        let message = encode(Message::Data(ClipboardData {
+            id,
+            mime: mime::TEXT.into(),
+            data,
+            last,
+        }));
+        viewer.message(&message).await.unwrap();
+    }
+
+    /// Reads hold the budget until the data channel takes their answers; a request beyond it
+    /// is answered at once, with nothing.
+    #[tokio::test]
+    async fn reads_are_budgeted() {
+        let mut viewer = viewer();
+        let first = viewer.reserve(MAX_CLIPBOARD).unwrap();
+        let second = viewer.reserve(MAX_CLIPBOARD).unwrap();
+        assert!(viewer.reserve(1).is_none());
+        let request = encode(Message::Request(ClipboardRequest {
+            id: 9,
+            mimes: vec!["text/plain".into()],
+        }));
+        let refused = viewer.message(&request).await.unwrap();
+        assert_eq!(refused, answer(9, None));
+        // The answers hold their own bytes only, until taken; the rest returns at once.
+        let (outgoing, mut sent) = mpsc::unbounded_channel();
+        send_within(
+            &outgoing,
+            &viewer.budget,
+            first,
+            vec![vec![1; 10], vec![2; 20]],
+            Vec::new,
+        );
+        let held: Vec<Held> = std::iter::from_fn(|| sent.try_recv().ok()).collect();
+        let permits: Vec<usize> = held
+            .iter()
+            .map(|(_, p)| p.as_ref().map_or(0, OwnedSemaphorePermit::num_permits))
+            .collect();
+        assert_eq!(permits, [10, 20]);
+        assert_eq!(viewer.budget.available_permits(), MAX_CLIPBOARD - 30);
+        drop(held);
+        drop(second);
+        assert_eq!(viewer.budget.available_permits(), READ_BUDGET);
+        // Answers larger than reserved take more, if there is more; otherwise they fail.
+        let mut all = viewer.reserve(READ_BUDGET).unwrap();
+        let small = all.split(4).unwrap();
+        drop(all);
+        let _rest = viewer.reserve(READ_BUDGET - 4).unwrap();
+        send_within(&outgoing, &viewer.budget, small, vec![vec![0; 100]], || {
+            vec![vec![7]]
+        });
+        assert_eq!(sent.try_recv().unwrap().0, [7]);
+    }
+
+    /// A paste the guest gave up is forgotten, with what came for it; what still comes is
+    /// dropped.
+    #[tokio::test]
+    async fn abandoned_pastes_are_forgotten() {
+        let mut viewer = viewer();
+        let (id, answer) = paste(&mut viewer);
+        give(&mut viewer, id, vec![1; 1000], false).await;
+        assert_eq!(viewer.waiting_bytes, 1000);
+        drop(answer);
+        give(&mut viewer, id, vec![1; 1000], false).await;
+        assert!(viewer.data.is_empty());
+        assert_eq!(viewer.waiting_bytes, 0);
+        // An answer to a paste still waited for goes through.
+        let (id, answer) = paste(&mut viewer);
+        give(&mut viewer, id, b"hi".to_vec(), true).await;
+        assert_eq!(answer.await.unwrap().unwrap().1, b"hi");
+        assert_eq!(viewer.waiting_bytes, 0);
+    }
+
+    /// At most `MAX_WAITING` requests wait for the viewer, and their answers hold at most
+    /// `WAITING_BUDGET` bytes together.
+    #[tokio::test]
+    async fn waiting_is_bounded() {
+        let mut viewer = viewer();
+        let mut waiting: Vec<_> = (0..MAX_WAITING).map(|_| paste(&mut viewer)).collect();
+        let (_, refused) = paste(&mut viewer);
+        assert_eq!(refused.await.unwrap(), None);
+        // Two whole clipboards fill the budget; a byte more fails its paste.
+        give(&mut viewer, waiting[0].0, vec![0; MAX_CLIPBOARD], false).await;
+        give(&mut viewer, waiting[1].0, vec![0; MAX_CLIPBOARD], false).await;
+        assert_eq!(viewer.waiting_bytes, WAITING_BUDGET);
+        // The others still waited for: a paste the guest gave up would free its bytes.
+        let (id, answer) = waiting.remove(2);
+        give(&mut viewer, id, vec![0], true).await;
+        assert_eq!(answer.await.unwrap(), None);
+        assert_eq!(viewer.waiting_bytes, WAITING_BUDGET);
     }
 
     /// The entries of a file list are counted as prost would decode them, without decoding.
