@@ -127,8 +127,8 @@ pub struct Built {
 /// the list still going: one that holds what Windows reads as a separator, a drive or a stream
 /// (`\`, `:`) or a control character, all legal in a name elsewhere ("Screenshot 10:30.png"),
 /// which Windows would write where the list does not say; and one too long for a
-/// FILEDESCRIPTORW (259 UTF-16 code units, a limit of the Windows format), with everything
-/// under it if it is a directory.
+/// FILEDESCRIPTORW (259 UTF-16 code units, a limit of the Windows format), and so everything
+/// under it if it is a directory, whose paths are longer still.
 pub fn build(files: &[File]) -> Option<Built> {
     if files.len() > MAX_FILES || files.iter().any(|f| escapes(&f.path)) {
         return None;
@@ -142,22 +142,25 @@ pub fn build(files: &[File]) -> Option<Built> {
     let mut list = Vec::with_capacity(4 + files.len() * DESCRIPTOR);
     list.extend_from_slice(&[0; 4]);
     let mut kept = Vec::with_capacity(files.len());
-    let mut left_out: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for (index, file) in files.iter().enumerate() {
-        // Under a directory left out: one of its ancestors' paths is in the set, each looked up
-        // once, rather than every directory left out compared with every path.
-        let under = file
-            .path
-            .match_indices('/')
-            .any(|(end, _)| left_out.contains(&file.path[..end]));
-        if under || unnameable(&file.path) {
+        if unnameable(&file.path) {
             continue;
         }
-        let name: Vec<u16> = file.path.replace('/', "\\").encode_utf16().collect();
+        // Read no further than one unit past what fits: each path costs its own length at
+        // most, however long.
+        let name: Vec<u16> = file
+            .path
+            .encode_utf16()
+            .map(|c| {
+                if c == u16::from(b'/') {
+                    u16::from(b'\\')
+                } else {
+                    c
+                }
+            })
+            .take(NAME_UNITS)
+            .collect();
         if name.len() >= NAME_UNITS {
-            if file.directory {
-                left_out.insert(&file.path);
-            }
             continue;
         }
         let mut d = [0u8; DESCRIPTOR];
@@ -355,6 +358,26 @@ mod tests {
             file("x/dd.txt".into(), false),
         ];
         assert_eq!(build(&files).unwrap().kept, [0, 4]);
+    }
+
+    /// A very deep path costs its length, once: it is left out, and so is what is under it.
+    #[test]
+    fn a_deep_path_is_cheap() {
+        let deep = format!("{}a", "a/".repeat(4 << 20));
+        let file = |path: String, directory| File {
+            path,
+            directory,
+            size: 0,
+            modified_ms: 0,
+        };
+        let files = vec![
+            file(deep.clone(), true),
+            file(format!("{deep}/b"), false),
+            file("c".into(), false),
+        ];
+        let started = std::time::Instant::now();
+        assert_eq!(build(&files).unwrap().kept, [2]);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 
     /// A list beyond `MAX_FILES` entries is refused whole.
