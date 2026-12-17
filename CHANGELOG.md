@@ -14,13 +14,17 @@ What each release brings. The packages are on the
   the server answers the routes of its contract (`/auth/session`, `/auth/login`,
   `/auth/logout`, `/api/portal/vms` and its events). The session is a cookie (`HttpOnly`,
   `Secure`, `SameSite=Strict`) the server keeps in memory, for `[auth] session_hours`.
+- **The portal's "Native app" button, on a server reached directly:** each desktop gives the
+  native client's link, `qdwc://connect?server=https://<host>&vm=<uuid>` (qdw-web 0.3.0's
+  `native_url`); the client connects to the server's `/vm/<uuid>/signal` and asks for the
+  password.
 
 ### Changed
 
 - **A VM's console is `/portal/desktop/<uuid>/`**; `/vm/<uuid>/` leads there. The native
   client's signalling stays `/vm/<uuid>/signal`.
-- **qdw-web 0.2.0**: the pages' files are bytes, and the console loads `ui.js` beside `app.js`.
-
+- **qdw-web 0.3.0**: the pages' files are bytes, the console loads `ui.js` beside `app.js`, and
+  the portal follows the desktops' `native_url`.
 - **The console page is in a repository of its own,
   [qdw-web](https://github.com/ameleo/qdw-web)**, with its history: the server depends on its
   Rust crate (v0.1.0, the same page as 0.9.0's), and a connection broker written in Go on its Go

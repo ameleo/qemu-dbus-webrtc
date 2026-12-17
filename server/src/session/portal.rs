@@ -286,11 +286,50 @@ pub(super) struct Desktop {
     /// It can be opened now: it runs, or the server starts it when asked.
     ready: bool,
     power: &'static str,
+    /// The link that opens it in the native client (`qdwc://connect?server=…&vm=…`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    native_url: Option<String>,
+}
+
+/// The server's origin as the request names it, `https://host[:port]`: what the native
+/// client's links give it to connect to. The request's own `Host` (or HTTP/2 authority), told
+/// back to it alone; none if it is not a plain host and port.
+fn origin(headers: &HeaderMap) -> Option<String> {
+    let host = headers.get(header::HOST)?.to_str().ok()?;
+    let authority = host.parse::<axum::http::uri::Authority>().ok()?;
+    if authority.as_str().contains('@') {
+        return None;
+    }
+    Some(format!(
+        "https://{}",
+        authority.as_str().to_ascii_lowercase()
+    ))
+}
+
+/// The native client's link to the VM `uuid` on the server at `origin` (RFC 3986: every byte
+/// but the unreserved ones percent-encoded in the query's values).
+fn native_url(origin: &str, uuid: &str) -> String {
+    let encode = |value: &str| {
+        value
+            .bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                    (b as char).to_string()
+                }
+                _ => format!("%{b:02X}"),
+            })
+            .collect::<String>()
+    };
+    format!(
+        "qdwc://connect?server={}&vm={}",
+        encode(origin),
+        encode(uuid)
+    )
 }
 
 /// The desktops of `inventory` that `grant` names, as `granted` decides for a client: "*", the
 /// VM's UUID, or a name that one VM alone goes by.
-fn desktops(inventory: &[Listed], grant: &Grant) -> Vec<Desktop> {
+fn desktops(inventory: &[Listed], grant: &Grant, origin: Option<&str>) -> Vec<Desktop> {
     let named = |vm: &Listed| match grant {
         Grant::All => true,
         Grant::Only(names) => names.iter().any(|name| match crate::vms::normalize(name) {
@@ -321,6 +360,7 @@ fn desktops(inventory: &[Listed], grant: &Grant) -> Vec<Desktop> {
                 VmState::Unspecified if vm.running => "running",
                 VmState::Unspecified => "stopped",
             },
+            native_url: origin.map(|origin| native_url(origin, &vm.uuid)),
         })
         .collect()
 }
@@ -330,7 +370,11 @@ pub(super) async fn vms(State(state): State<AppState>, headers: HeaderMap) -> Re
     let Some(who) = state.who(&headers) else {
         return (StatusCode::UNAUTHORIZED, api_headers()).into_response();
     };
-    let listed = desktops(&state.vms.inventory().await, &who.grant());
+    let listed = desktops(
+        &state.vms.inventory().await,
+        &who.grant(),
+        origin(&headers).as_deref(),
+    );
     (api_headers(), Json(listed)).into_response()
 }
 
@@ -348,13 +392,21 @@ pub(super) async fn events(
         return (StatusCode::UNAUTHORIZED, api_headers()).into_response();
     };
     let token = token(&headers).map(str::to_owned);
+    let origin = origin(&headers);
     ws.on_upgrade(move |socket| async move {
-        follow(socket, state, who.grant(), token).await;
+        follow(socket, state, who.grant(), origin, token).await;
     })
     .into_response()
 }
 
-async fn follow(mut socket: WebSocket, state: AppState, grant: Grant, token: Option<String>) {
+async fn follow(
+    mut socket: WebSocket,
+    state: AppState,
+    grant: Grant,
+    origin: Option<String>,
+    token: Option<String>,
+) {
+    let origin = origin.as_deref();
     // The session still there, not signed out nor expired: checked before anything is sent.
     // Without accounts there is none, and a cookie left from before is no matter.
     let lasts = |token: &Option<String>| match (&state.auth, token) {
@@ -374,7 +426,7 @@ async fn follow(mut socket: WebSocket, state: AppState, grant: Grant, token: Opt
             },
             _ = stopping.changed() => return,
         };
-        desktops(&listed, &grant)
+        desktops(&listed, &grant, origin)
     };
     if !lasts(&token) || send(&mut socket, &shown).await.is_err() {
         return;
@@ -386,7 +438,7 @@ async fn follow(mut socket: WebSocket, state: AppState, grant: Grant, token: Opt
                 if changed.is_err() {
                     break;
                 }
-                let now = desktops(changes.borrow_and_update().as_deref().unwrap_or_default(), &grant);
+                let now = desktops(changes.borrow_and_update().as_deref().unwrap_or_default(), &grant, origin);
                 if now != shown {
                     if !lasts(&token) {
                         debug!("portal: session over, its updates end");
@@ -502,7 +554,7 @@ mod tests {
             vm(C, &["twin"], false, VmState::Unspecified),
         ];
         let ids = |grant: Grant| -> Vec<String> {
-            desktops(&inventory, &grant)
+            desktops(&inventory, &grant, None)
                 .into_iter()
                 .map(|d| d.id)
                 .collect()
@@ -525,7 +577,7 @@ mod tests {
                 ..vm(C, &["off"], false, VmState::Off)
             },
         ];
-        let shown = desktops(&inventory, &Grant::All);
+        let shown = desktops(&inventory, &Grant::All, None);
         assert_eq!(
             serde_json::to_value(&shown).unwrap(),
             serde_json::json!([
@@ -534,6 +586,36 @@ mod tests {
                 {"id": C, "name": "off", "ready": true, "power": "stopped"},
             ])
         );
+    }
+
+    #[test]
+    fn the_native_clients_link() {
+        let inventory = [vm(A, &["win11"], true, VmState::Running)];
+        let shown = desktops(
+            &inventory,
+            &Grant::All,
+            Some("https://vdi.example.com:8090"),
+        );
+        assert_eq!(
+            serde_json::to_value(&shown).unwrap()[0]["native_url"],
+            format!("qdwc://connect?server=https%3A%2F%2Fvdi.example.com%3A8090&vm={A}")
+        );
+        let origin_of = |host: &'static str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::HOST, HeaderValue::from_static(host));
+            origin(&headers)
+        };
+        assert_eq!(
+            origin_of("VDI.example.com:8090").as_deref(),
+            Some("https://vdi.example.com:8090")
+        );
+        assert_eq!(
+            origin_of("[2001:db8::1]:8090").as_deref(),
+            Some("https://[2001:db8::1]:8090")
+        );
+        assert_eq!(origin_of("user@vdi.example.com"), None);
+        assert_eq!(origin_of("vdi.example.com/path"), None);
+        assert_eq!(origin(&HeaderMap::new()), None);
     }
 
     #[test]

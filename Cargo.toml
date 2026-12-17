@@ -23,7 +23,7 @@ qdw-video = { git = "https://github.com/ameleo/qdw-video", tag = "v0.3.0" }
 qdw-video-software = { git = "https://github.com/ameleo/qdw-video", tag = "v0.3.0" }
 qdw-video-vaapi = { git = "https://github.com/ameleo/qdw-video", tag = "v0.3.0" }
 # The console page, in a repository of its own that brokers written in Go depend on too.
-qdw-web = { git = "https://github.com/ameleo/qdw-web", tag = "v0.2.0" }
+qdw-web = { git = "https://github.com/ameleo/qdw-web", tag = "v0.3.0" }
 argon2 = { version = "0.5", features = ["std"] }
 # The OpenMetrics text format of /metrics (the Prometheus project's own client).
 prometheus-client = "0.26"
