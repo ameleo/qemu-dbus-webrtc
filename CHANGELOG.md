@@ -14,6 +14,10 @@ What each release brings. The packages are on the
 
 ### Fixed
 
+- **A file list a viewer copies is bounded:** at most 100 000 entries, counted before the list
+  is decoded. The 32 MiB limit was on the message only: an entry takes a few bytes of it, and
+  592 once written for Windows, so a list could take gigabytes of the server's memory. Building
+  the list no longer compares each path with each directory left out, nor copies it twice.
 - **A QMP command has one deadline:** 10 seconds for the whole answer. Events that keep coming,
   or a reply that trickles in, no longer hold it, and its thread, for ever.
 - **QEMU has 10 seconds to take a display, sound or microphone listener**, and a refusal fails

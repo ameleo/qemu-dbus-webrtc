@@ -108,6 +108,11 @@ pub fn parse(list: &[u8]) -> Option<Vec<File>> {
         .collect()
 }
 
+/// The most entries a file list for the guest may hold: a large tree (a source checkout with
+/// its dependencies) has tens of thousands; a list beyond is refused whole. Its FILEDESCRIPTORW
+/// take 59 MB. (A list from the guest is bounded by its size: 32 MiB hold 56 000 of them.)
+pub const MAX_FILES: usize = 100_000;
+
 /// A file list written for Windows.
 #[derive(Debug)]
 pub struct Built {
@@ -118,14 +123,14 @@ pub struct Built {
 }
 
 /// Write a CLIPRDR_FILELIST. `None` if a path is empty, absolute, or goes through `.` or `..`:
-/// a list with one is broken or hostile. A path Windows cannot take is left out, the rest of
+/// a list with one is broken or hostile; or if it holds more than `MAX_FILES` entries. A path Windows cannot take is left out, the rest of
 /// the list still going: one that holds what Windows reads as a separator, a drive or a stream
 /// (`\`, `:`) or a control character, all legal in a name elsewhere ("Screenshot 10:30.png"),
 /// which Windows would write where the list does not say; and one too long for a
 /// FILEDESCRIPTORW (259 UTF-16 code units, a limit of the Windows format), with everything
 /// under it if it is a directory.
 pub fn build(files: &[File]) -> Option<Built> {
-    if files.iter().any(|f| escapes(&f.path)) {
+    if files.len() > MAX_FILES || files.iter().any(|f| escapes(&f.path)) {
         return None;
     }
     // What is under a directory with such a name has it in its path too: left out with it.
@@ -133,22 +138,25 @@ pub fn build(files: &[File]) -> Option<Built> {
         path.chars()
             .any(|c| c == '\\' || c == ':' || c.is_control())
     };
-    let mut descriptors = Vec::with_capacity(files.len() * DESCRIPTOR);
+    // The count first, written once the entries are: one buffer, no copy.
+    let mut list = Vec::with_capacity(4 + files.len() * DESCRIPTOR);
+    list.extend_from_slice(&[0; 4]);
     let mut kept = Vec::with_capacity(files.len());
-    let mut left_out: Vec<&str> = Vec::new();
+    let mut left_out: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for (index, file) in files.iter().enumerate() {
-        let under = |dir: &&str| {
-            file.path
-                .strip_prefix(*dir)
-                .is_some_and(|rest| rest.starts_with('/'))
-        };
-        if left_out.iter().any(under) || unnameable(&file.path) {
+        // Under a directory left out: one of its ancestors' paths is in the set, each looked up
+        // once, rather than every directory left out compared with every path.
+        let under = file
+            .path
+            .match_indices('/')
+            .any(|(end, _)| left_out.contains(&file.path[..end]));
+        if under || unnameable(&file.path) {
             continue;
         }
         let name: Vec<u16> = file.path.replace('/', "\\").encode_utf16().collect();
         if name.len() >= NAME_UNITS {
             if file.directory {
-                left_out.push(&file.path);
+                left_out.insert(&file.path);
             }
             continue;
         }
@@ -176,12 +184,10 @@ pub fn build(files: &[File]) -> Option<Built> {
         for (i, unit) in name.iter().enumerate() {
             d[NAME + i * 2..NAME + i * 2 + 2].copy_from_slice(&unit.to_le_bytes());
         }
-        descriptors.extend_from_slice(&d);
+        list.extend_from_slice(&d);
         kept.push(index);
     }
-    let mut list = Vec::with_capacity(4 + descriptors.len());
-    list.extend_from_slice(&u32::try_from(kept.len()).ok()?.to_le_bytes());
-    list.extend_from_slice(&descriptors);
+    list[..4].copy_from_slice(&u32::try_from(kept.len()).ok()?.to_le_bytes());
     Some(Built { list, kept })
 }
 
@@ -328,6 +334,42 @@ mod tests {
             .map(|f| f.path)
             .collect();
         assert_eq!(paths, ["a.txt", "b.txt"]);
+    }
+
+    /// What is under a directory left out goes with it, however deep; a sibling whose name only
+    /// starts the same stays.
+    #[test]
+    fn leaves_out_what_is_under_a_long_directory() {
+        let long = "d".repeat(300);
+        let file = |path: String, directory| File {
+            path,
+            directory,
+            size: 0,
+            modified_ms: 0,
+        };
+        let files = vec![
+            file("x".into(), true),
+            file(format!("x/{long}"), true),
+            file(format!("x/{long}/y"), true),
+            file(format!("x/{long}/y/z.txt"), false),
+            file("x/dd.txt".into(), false),
+        ];
+        assert_eq!(build(&files).unwrap().kept, [0, 4]);
+    }
+
+    /// A list beyond `MAX_FILES` entries is refused whole.
+    #[test]
+    fn refuses_too_many_files() {
+        let files: Vec<File> = (0..=MAX_FILES)
+            .map(|i| File {
+                path: format!("{i}"),
+                directory: false,
+                size: 0,
+                modified_ms: 0,
+            })
+            .collect();
+        assert!(build(&files).is_none());
+        assert_eq!(build(&files[..MAX_FILES]).unwrap().kept.len(), MAX_FILES);
     }
 
     /// A guest's list whose name in the first descriptor is `name` (UTF-16, as Windows writes
