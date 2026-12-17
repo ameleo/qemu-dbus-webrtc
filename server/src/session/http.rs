@@ -166,7 +166,26 @@ pub(super) fn same_origin(headers: &axum::http::HeaderMap) -> bool {
     match (origin.to_str().ok(), host) {
         (Some(origin), Some(host)) => origin
             .strip_prefix("https://")
-            .is_some_and(|o| o.eq_ignore_ascii_case(host)),
+            .is_some_and(|origin| same_host(origin, host)),
+        _ => false,
+    }
+}
+
+/// Whether two `host[:port]` name the same host and port, HTTPS's 443 when none is said
+/// (RFC 6454 4: an origin is a scheme, a host and a port): a proxy may write the default port
+/// that the browser leaves out.
+fn same_host(a: &str, b: &str) -> bool {
+    use axum::http::uri::Authority;
+    let parse = |s: &str| {
+        s.parse::<Authority>()
+            .ok()
+            .filter(|authority| !authority.as_str().contains('@'))
+    };
+    match (parse(a), parse(b)) {
+        (Some(a), Some(b)) => {
+            a.host().eq_ignore_ascii_case(b.host())
+                && a.port_u16().unwrap_or(443) == b.port_u16().unwrap_or(443)
+        }
         _ => false,
     }
 }
@@ -204,9 +223,13 @@ async fn upgrade(
     Path(id): Path<String>,
     State(state): State<AppState>,
 ) -> Response {
-    let signed_in = state.signed_in(&headers);
+    let token = super::portal::token(&headers).map(str::to_owned);
     let AppState {
-        vms, auth, checks, ..
+        vms,
+        auth,
+        checks,
+        sessions,
+        ..
     } = state;
     if !same_origin(&headers) {
         warn!(%peer, origin = ?headers.get(axum::http::header::ORIGIN), "WebSocket from another site refused");
@@ -224,7 +247,7 @@ async fn upgrade(
             auth: &auth,
             checks: &checks,
             peer: peer.ip(),
-            signed_in,
+            session: token.map(|token| (&*sessions, token)),
         };
         if let Err(e) = open(Socket::direct(socket), &vms, admission, &id, stopping).await {
             warn!(%peer, id, error = %format!("{e:#}"), "viewer session ended");
@@ -452,5 +475,17 @@ mod tests {
         assert!(!same_origin(&headers(Some("http://vdi.example.com:8090"))));
         assert!(!same_origin(&headers(Some("https://vdi.example.com:8091"))));
         assert!(!same_origin(&headers(Some("null"))));
+        assert!(!same_origin(&headers(Some(
+            "https://vdi.example.com:8090/path"
+        ))));
+        assert!(!same_origin(&headers(Some(
+            "https://user@vdi.example.com:8090"
+        ))));
+        // The default port, said or not.
+        assert!(same_host("vdi.example.com", "vdi.example.com:443"));
+        assert!(same_host("VDI.example.com:443", "vdi.example.com"));
+        assert!(!same_host("vdi.example.com", "vdi.example.com:8443"));
+        assert!(same_host("[2001:db8::1]:8090", "[2001:db8::1]:8090"));
+        assert!(!same_host("[2001:db8::1]", "[2001:db8::2]"));
     }
 }

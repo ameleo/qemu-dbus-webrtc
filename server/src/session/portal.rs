@@ -32,9 +32,6 @@ use qdw_protocol::broker::v1::VmState;
 const COOKIE: &str = "__Host-qdw-session";
 /// The most sessions kept at once: past this, the one that ends first goes.
 const MAX_SESSIONS: usize = 10_000;
-/// The longest user and password taken at sign-in: longer is no account's.
-const MAX_USER: usize = 256;
-const MAX_PASSWORD: usize = 1024;
 /// How often the desktops are listed while a portal follows them: as the broker hears of them.
 const LIST_EVERY: Duration = Duration::from_secs(5);
 /// How often a portal's WebSocket is pinged, and its session checked: a proxy on the way
@@ -96,6 +93,11 @@ impl Sessions {
         }
     }
 
+    /// The session of the cookie `token`, while it lasts.
+    pub(crate) fn current(&self, token: &str) -> Option<SignedIn> {
+        self.get(token, Instant::now())
+    }
+
     fn close(&self, token: &str) {
         self.lock().remove(&key(token));
     }
@@ -111,7 +113,7 @@ fn key(token: &str) -> [u8; 32] {
 }
 
 /// The session cookie's value in the request's `Cookie` headers.
-fn token(headers: &HeaderMap) -> Option<&str> {
+pub(super) fn token(headers: &HeaderMap) -> Option<&str> {
     headers
         .get_all(header::COOKIE)
         .iter()
@@ -221,7 +223,8 @@ pub(super) async fn login(
     };
     let wrong = || (StatusCode::UNAUTHORIZED, api_headers()).into_response();
     let Credentials { user, password } = credentials;
-    if user.is_empty() || user.len() > MAX_USER || password.len() > MAX_PASSWORD {
+    // Any user and password the configuration takes: the request's size bounds them.
+    if user.is_empty() {
         return wrong();
     }
     let account = match super::signalling::sign_in(
@@ -352,27 +355,43 @@ pub(super) async fn events(
 }
 
 async fn follow(mut socket: WebSocket, state: AppState, grant: Grant, token: Option<String>) {
+    // The session still there, not signed out nor expired: checked before anything is sent.
+    // Without accounts there is none, and a cookie left from before is no matter.
+    let lasts = |token: &Option<String>| match (&state.auth, token) {
+        (Auth::None, _) => true,
+        (Auth::Password(_), Some(token)) => state.sessions.current(token).is_some(),
+        (Auth::Password(_), None) => false,
+    };
+    // The first desktops and their changes from the same listing, the one all the portals
+    // share: a change the listing missed is missed by all, and seen by all at the next one.
     let mut changes = state.catalog.subscribe();
-    changes.borrow_and_update();
     let mut stopping = state.vms.stopping();
-    let mut shown = desktops(&state.vms.inventory().await, &grant);
-    if send(&mut socket, &shown).await.is_err() {
+    let mut shown = {
+        let listed = tokio::select! {
+            listed = changes.wait_for(Option::is_some) => match listed {
+                Ok(listed) => listed.clone().unwrap_or_default(),
+                Err(_) => return,
+            },
+            _ = stopping.changed() => return,
+        };
+        desktops(&listed, &grant)
+    };
+    if !lasts(&token) || send(&mut socket, &shown).await.is_err() {
         return;
     }
     let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + PING_EVERY, PING_EVERY);
-    // The session still there: not signed out, not expired.
-    let lasts = |token: &Option<String>| match token {
-        Some(token) => state.sessions.get(token, Instant::now()).is_some(),
-        None => matches!(state.auth, Auth::None),
-    };
     loop {
         tokio::select! {
             changed = changes.changed() => {
                 if changed.is_err() {
                     break;
                 }
-                let now = desktops(&changes.borrow_and_update(), &grant);
+                let now = desktops(changes.borrow_and_update().as_deref().unwrap_or_default(), &grant);
                 if now != shown {
+                    if !lasts(&token) {
+                        debug!("portal: session over, its updates end");
+                        break;
+                    }
                     shown = now;
                     if send(&mut socket, &shown).await.is_err() {
                         break;
@@ -407,7 +426,8 @@ async fn send(socket: &mut WebSocket, desktops: &[Desktop]) -> Result<(), axum::
 /// the portals open, none when there is none.
 pub struct Catalog {
     vms: Arc<Vms>,
-    listed: watch::Sender<Vec<Listed>>,
+    /// The last listing; `None` before the first since the listing started.
+    listed: watch::Sender<Option<Vec<Listed>>>,
     listing: AtomicBool,
 }
 
@@ -415,12 +435,12 @@ impl Catalog {
     pub fn new(vms: Arc<Vms>) -> Arc<Self> {
         Arc::new(Self {
             vms,
-            listed: watch::Sender::new(Vec::new()),
+            listed: watch::Sender::new(None),
             listing: AtomicBool::new(false),
         })
     }
 
-    fn subscribe(self: &Arc<Self>) -> watch::Receiver<Vec<Listed>> {
+    fn subscribe(self: &Arc<Self>) -> watch::Receiver<Option<Vec<Listed>>> {
         let receiver = self.listed.subscribe();
         self.start();
         receiver
@@ -430,13 +450,15 @@ impl Catalog {
         if self.listing.swap(true, Ordering::AcqRel) {
             return;
         }
+        // A listing kept from before, when no portal followed, may be old: none until the next.
+        self.listed.send_replace(None);
         let catalog = self.clone();
         tokio::spawn(async move {
             loop {
                 let now = catalog.vms.inventory().await;
                 catalog.listed.send_if_modified(|listed| {
-                    let changed = *listed != now;
-                    *listed = now;
+                    let changed = listed.as_ref() != Some(&now);
+                    *listed = Some(now);
                     changed
                 });
                 tokio::time::sleep(LIST_EVERY).await;
