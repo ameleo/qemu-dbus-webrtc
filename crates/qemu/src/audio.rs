@@ -13,7 +13,7 @@
 
 use std::os::unix::net::UnixStream as StdUnixStream;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use tokio::sync::mpsc;
 use zbus::OwnedFd;
 
@@ -133,12 +133,13 @@ pub async fn listen(
         .p2p()
         .serve_at(LISTENER_PATH, Listener { events })
         .build();
-    // QEMU authenticates the listener connection before it answers: both at once.
     let theirs: std::os::fd::OwnedFd = theirs.into();
-    let (connection, registered) =
-        tokio::join!(connection, audio.register_out_listener(theirs.into()));
-    registered.context("registering an audio listener")?;
-    Ok(connection?)
+    crate::take_listener(
+        connection,
+        audio.register_out_listener(theirs.into()),
+        "registering an audio listener",
+    )
+    .await
 }
 
 /// What feeds the guest's microphone.
@@ -221,10 +222,11 @@ pub async fn record(
         .p2p()
         .serve_at(IN_LISTENER_PATH, InListener { recorder })
         .build();
-    // QEMU authenticates the listener connection before it answers: both at once.
     let theirs: std::os::fd::OwnedFd = theirs.into();
-    let (connection, registered) =
-        tokio::join!(connection, audio.register_in_listener(theirs.into()));
-    registered.context("registering a microphone listener")?;
-    Ok(connection?)
+    crate::take_listener(
+        connection,
+        audio.register_in_listener(theirs.into()),
+        "registering a microphone listener",
+    )
+    .await
 }

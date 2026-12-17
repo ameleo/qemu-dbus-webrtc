@@ -47,6 +47,13 @@ impl Mapping {
     /// Map the `length` bytes of `fd` to read them; a DMA-BUF when `dma_buf`. The mapping
     /// keeps the memory: `fd` may close.
     pub(crate) fn new(fd: &OwnedFd, length: usize, dma_buf: bool) -> Result<Self> {
+        // Before the mapping: once it exists, nothing may fail before `Self` owns it, or it
+        // would never be unmapped.
+        let dma_buf = if dma_buf {
+            Some(fd.as_fd().try_clone_to_owned()?)
+        } else {
+            None
+        };
         // SAFETY: a new shared mapping of an open file, at an address the kernel picks.
         let pointer = unsafe {
             rustix::mm::mmap(
@@ -59,11 +66,6 @@ impl Mapping {
             )
         }
         .context("mapping the framebuffer")?;
-        let dma_buf = if dma_buf {
-            Some(fd.as_fd().try_clone_to_owned()?)
-        } else {
-            None
-        };
         Ok(Self {
             pointer,
             length,

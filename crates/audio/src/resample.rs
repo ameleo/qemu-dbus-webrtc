@@ -10,6 +10,29 @@ use rubato::{Fft, FixedSync, Resampler as _};
 /// The frames the resampler takes at once: 10 ms at 48 kHz.
 const CHUNK: usize = 480;
 
+/// The most frames either side of the resampler's FFT may span. Rubato sizes it from the rates'
+/// ratio, not from `CHUNK`: two rates with a small common divisor make it as long as the rates
+/// themselves (47999 Hz to 48 kHz: a second), and a rate near 2³² Hz would take tens of
+/// gigabytes. 65536 takes every rate below it, and the common ones above.
+const MAX_FFT_FRAMES: u64 = 1 << 16;
+
+/// The frames on each side of the FFT rubato's `Fft::new` builds for these rates (neither 0),
+/// as rubato 5.1 computes them (`synchro.rs`, `new_custom`, with `FixedSync::Input` and the
+/// sub chunks `new` picks).
+fn fft_frames(from: u32, to: u32) -> (u64, u64) {
+    let (from, to) = (u64::from(from), u64::from(to));
+    let gcd = {
+        let (mut a, mut b) = (from, to);
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a
+    };
+    let sub_chunks = (CHUNK / 256).max(1) as u64;
+    let chunks = (CHUNK as u64 / sub_chunks).div_ceil(from / gcd).max(1);
+    (chunks * from / gcd, chunks * to / gcd)
+}
+
 pub struct Resampler {
     /// `None` when the rates are the same.
     fft: Option<Fft<f32>>,
@@ -23,6 +46,16 @@ impl Resampler {
         let fft = if from == to {
             None
         } else {
+            if from == 0 || to == 0 {
+                return Err(anyhow!("resampler from {from} to {to} Hz: no rate"));
+            }
+            let (frames_in, frames_out) = fft_frames(from, to);
+            if frames_in.max(frames_out) > MAX_FFT_FRAMES {
+                return Err(anyhow!(
+                    "resampler from {from} to {to} Hz: an FFT of {frames_in} to {frames_out} \
+                     frames, beyond {MAX_FFT_FRAMES}"
+                ));
+            }
             Some(
                 Fft::<f32>::new(
                     from as usize,
@@ -102,5 +135,25 @@ mod tests {
         // The same rate goes through untouched.
         let mut same = Resampler::new(48_000, 48_000, 2).unwrap();
         assert_eq!(same.process(&[0.1, 0.2]), [0.1, 0.2]);
+    }
+
+    /// The FFT's size follows the rates' ratio: bounded, and as rubato computes it.
+    #[test]
+    fn the_fft_is_bounded() {
+        assert_eq!(fft_frames(48_000, 44_100), (480, 441));
+        assert_eq!(fft_frames(44_100, 48_000), (588, 640));
+        assert_eq!(fft_frames(47_999, 48_000), (47_999, 48_000));
+        for rate in [
+            8_000, 11_025, 16_000, 22_050, 44_100, 65_535, 96_000, 192_000, 384_000,
+        ] {
+            assert!(Resampler::new(rate, 48_000, 2).is_ok(), "{rate}");
+            assert!(Resampler::new(48_000, rate, 2).is_ok(), "{rate}");
+        }
+        // A prime rate near 2³²: refused before anything is allocated.
+        assert!(Resampler::new(4_294_967_291, 48_000, 2).is_err());
+        assert!(Resampler::new(48_000, 4_294_967_291, 2).is_err());
+        assert!(Resampler::new(65_537, 48_000, 2).is_err());
+        assert!(Resampler::new(0, 48_000, 2).is_err());
+        assert!(Resampler::new(48_000, 0, 2).is_err());
     }
 }
