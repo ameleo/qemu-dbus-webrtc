@@ -57,7 +57,7 @@ public address, the client does the same, and both sides open the way through th
 
 | Situation | Setting |
 |---|---|
-| Default | STUN with Google's server (`stun` in `[listen]`) |
+| Default | STUN with Google's server (`stun` in `[listen]`); none with a [connection broker](#connection-broker) |
 | No third-party STUN | `stun = ""`: the server and its clients reveal their addresses to nobody |
 | STUN is not enough | Forward one UDP port, keeping its number, and set `udp_port = 3478` and `public_address` (the router's public address or a name for it) in `[listen]`. All sessions share that port. 3478 is often open in office firewalls. |
 | One port per session | `udp_ports = "40000-40099"` instead of `udp_port` |
@@ -109,7 +109,9 @@ connection open. It announces its VMs and serves the sessions the broker relays 
 signs users in and checks their access.
 
 The host then needs no inbound port. Without accounts or a certificate of its own, it serves no
-page itself. See [ARCHITECTURE.md](../ARCHITECTURE.md#connection-broker).
+page itself. It asks no STUN server unless `stun` names one: the broker's clients reach it
+through the deployment's TURN relay, or directly on the host's own network. See
+[ARCHITECTURE.md](../ARCHITECTURE.md#connection-broker).
 
 ## Metrics
 

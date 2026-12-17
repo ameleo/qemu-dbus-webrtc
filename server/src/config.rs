@@ -37,6 +37,8 @@ const MAX_BITRATE: u32 = 30_000;
 
 /// The STUN server by default, as WebRTC clients commonly use: without one, a client outside
 /// the host's network, behind a NAT, reaches no session unless the router forwards ports to it.
+/// Not with a broker: its clients reach the host through the deployment's relay, or directly on
+/// the host's own network, so the host's address as a NAT maps it is of no use.
 const DEFAULT_STUN: &str = "stun.l.google.com:19302";
 
 /// Where VM adapters connect by default (see `vms::adapters`).
@@ -184,7 +186,7 @@ struct Listen {
     /// One UDP port for every session, instead.
     udp_port: Option<u16>,
     /// A STUN server, "host:port" (see `transport::Network`): `DEFAULT_STUN` when absent, none
-    /// when empty.
+    /// when empty. With [broker], none when absent.
     stun: Option<String>,
 }
 
@@ -486,7 +488,7 @@ pub fn parse(args: Vec<String>) -> Result<Config> {
             (None, _) => None,
         },
         stun: match listen.stun.as_deref().map(str::trim) {
-            None => Some(DEFAULT_STUN.to_owned()),
+            None => file.broker.is_none().then(|| DEFAULT_STUN.to_owned()),
             Some("") => None,
             Some(server) if !server.contains(':') => {
                 bail!("[listen] stun: \"host:port\", such as \"stun.example.com:3478\", or \"\"")
@@ -729,6 +731,33 @@ mod tests {
             Some("stun.example.com:3478")
         );
         assert!(stun("stun = \"stun.example.com\"\n").is_err());
+    }
+
+    /// With a broker, no STUN unless one is named.
+    #[test]
+    fn no_stun_behind_a_broker() {
+        let broker = "[broker]\nurl = \"https://broker:7443\"\nhost_id = \"host-1\"\n\
+                      acme_directory = \"https://broker:7443/acme/directory\"\n\
+                      tpm = \"none\"\n";
+        let stun = |listen: &str| {
+            let dir = std::env::temp_dir().join(format!(
+                "qdw-config-broker-stun-{}-{}",
+                std::process::id(),
+                listen.len()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("host.toml");
+            std::fs::write(&path, format!("[listen]\n{listen}{broker}")).unwrap();
+            let config = parse(vec!["--config".into(), path.display().to_string()]);
+            std::fs::remove_dir_all(&dir).unwrap();
+            config.unwrap().vm.network.stun
+        };
+        assert_eq!(stun(""), None);
+        assert_eq!(stun("stun = \"\"\n"), None);
+        assert_eq!(
+            stun("stun = \"stun.example.com:3478\"\n").as_deref(),
+            Some("stun.example.com:3478")
+        );
     }
 
     /// TURN servers: a secret or fixed credentials, never both, and checked URIs.

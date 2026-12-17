@@ -265,7 +265,7 @@ Each session offers:
 - host candidates for its UDP sockets (one per host address, loopback excluded), with
   `public_address` added when set;
 - the address a STUN server sees for each socket (server-reflexive, RFC 8489; Google's server by
-  default);
+  default, none with a connection broker unless `stun` names one);
 - the STUN server, so the client can find its own reflexive address;
 - the TURN relays of `[[turn]]` (RFC 8656), if any.
 
