@@ -42,8 +42,9 @@ doubled at each further failure, up to an hour. At 100 consecutive failures it i
 the server restarts. A successful sign-in starts the count over. Unknown names are counted the
 same way, and a refused attempt gets the same answer as a wrong password.
 
-A signed-in session lasts 12 hours (`[auth] session_hours`, from 1 to 720). Then the server
-ends it, and the page forgets the password and asks for it again.
+A signed-in session, the portal's or a console's, lasts 12 hours (`[auth] session_hours`, from 1
+to 720). Then the server ends it, and the page asks for the password again. The portal's
+sessions are kept in memory: a restart of the server signs everyone out.
 
 Accounts protect access to the server. The guest still requires its own logon. Accounts on the
 host (direct access) are meant for trials and testing; the recommended deployment uses a

@@ -2334,8 +2334,8 @@ dependencies = [
 
 [[package]]
 name = "qdw-web"
-version = "0.1.0"
-source = "git+https://github.com/ameleo/qdw-web?tag=v0.1.0#9cacce6edd3b07047131b91eabd0cbea9d091c0c"
+version = "0.2.0"
+source = "git+https://github.com/ameleo/qdw-web?tag=v0.2.0#1eefaea6570ba97d9fa8707bcb62c622b2c2e419"
 
 [[package]]
 name = "qemu-dbus-webrtc"

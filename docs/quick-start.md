@@ -114,8 +114,9 @@ USB redirection, add `usb-redir` slots: see [guests.md](guests.md#usb-devices).
    target/release/qdw-adapter-libvirt
    ```
 
-6. Open `https://<host>:8090/vm/<name>/`, where `<name>` is the libvirt domain's name. The VM's
-   UUID works too (`virsh domuuid <name>` prints it). A domain that is off starts.
+6. Open `https://<host>:8090/`, sign in, and open a desktop from the list. A VM's console is
+   also `https://<host>:8090/vm/<name>/`, where `<name>` is the libvirt domain's name, or its
+   UUID (`virsh domuuid <name>` prints it). A domain that is off starts.
 
 One server handles all the VMs of its host. It finds them through the VM managers' adapters
 (libvirt's domains with `<graphics type='dbus'/>`, or another manager's VMs), or a static list

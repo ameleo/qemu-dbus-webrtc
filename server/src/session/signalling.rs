@@ -49,6 +49,9 @@ pub enum Admission<'a> {
         checks: &'a tokio::sync::Semaphore,
         /// The client's address, for the audit trail: the reverse proxy's when there is one.
         peer: std::net::IpAddr,
+        /// The user the page's session cookie names, signed in on the portal: its hello then
+        /// needs no password.
+        signed_in: Option<super::portal::SignedIn>,
     },
     /// The broker that relays the connection, which checked the user's sign-in and their
     /// access to the VM it names.
@@ -125,57 +128,50 @@ pub async fn open(
             auth: Auth::Password(accounts),
             checks,
             peer,
+            signed_in,
         } => {
-            // No account given: the client asks for one, with no delay (nothing is guessed).
-            if hello.user.is_empty() {
+            let (account, expires) = if !hello.user.is_empty() {
+                let Some(account) =
+                    sign_in(accounts, checks, &hello.user, &hello.password, peer).await?
+                else {
+                    info!(id, user = hello.user, "wrong user or password");
+                    refuse(&mut socket, "wrong user or password").await;
+                    return Ok(());
+                };
+                let expires = tokio::time::Instant::now() + accounts.session_lifetime;
+                (account, expires)
+            } else if let Some((account, session)) = signed_in.as_ref().and_then(|session| {
+                accounts
+                    .account(&session.user)
+                    .map(|account| (account, session))
+            }) {
+                // Signed in on the portal: until its session ends.
+                let expires = tokio::time::Instant::from_std(session.expires);
+                (account.clone(), expires)
+            } else {
+                // No account given: the client asks for one, with no delay (nothing is guessed).
                 refuse(&mut socket, ACCOUNT_REQUIRED).await;
-                return Ok(());
-            }
-            let lifetime = accounts.session_lifetime;
-            let (accounts, user, password) =
-                (accounts.clone(), hello.user.clone(), hello.password.clone());
-            // Argon2 takes its time and memory: off the async threads, a few at once.
-            let granted = {
-                let waited = std::time::Instant::now();
-                let _turn = checks.acquire().await?;
-                crate::metrics::metrics()
-                    .auth_wait
-                    .observe(waited.elapsed().as_secs_f64());
-                tokio::task::spawn_blocking(move || {
-                    let granted = accounts.check(&user, &password).map(|a| {
-                        let rights = Rights {
-                            power: a.power,
-                            may_shadow: a.shadow,
-                            who: a.user.clone(),
-                        };
-                        (a.grant.clone(), rights)
-                    });
-                    // Recorded with the check, which goes to its end even if the session is
-                    // dropped meanwhile (the server stopping).
-                    audit::authenticated(&user, Some(peer), granted.is_some());
-                    if granted.is_none() {
-                        crate::metrics::metrics().auth_failures.inc();
-                    }
-                    granted
-                })
-                .await?
-            };
-            let Some(grant) = granted else {
-                info!(id, user = hello.user, "wrong user or password");
-                tokio::time::sleep(REFUSAL_DELAY).await;
-                refuse(&mut socket, "wrong user or password").await;
                 return Ok(());
             };
             info!(
                 id,
-                user = hello.user,
-                power = grant.1.power,
-                may_shadow = grant.1.may_shadow,
+                user = account.user,
+                power = account.power,
+                may_shadow = account.shadow,
                 "logged in"
             );
-            let (grant, rights) = grant;
-            let expires = tokio::time::Instant::now() + lifetime;
-            (grant, rights, hello.user.clone(), Some(peer), Some(expires))
+            let rights = Rights {
+                power: account.power,
+                may_shadow: account.shadow,
+                who: account.user.clone(),
+            };
+            (
+                account.grant,
+                rights,
+                account.user,
+                Some(peer),
+                Some(expires),
+            )
         }
     };
     // The client, in the audit trail from here: past its sign-in, if the server has accounts.
@@ -333,6 +329,39 @@ fn tell_after(departure: Departure) -> Option<Duration> {
 /// How long after a lost connection the guest is told its user left, unless a user came
 /// meanwhile: as long as a VM stays attached for a client that was cut off.
 const TELL_AFTER_LOST: Duration = Duration::from_secs(60);
+
+/// The account of `user` if `password` is its, or `None` after `REFUSAL_DELAY`: guessing
+/// passwords takes that long each. Argon2 takes its time and memory: the check runs off the
+/// async threads, a few at once (`checks`), and goes in the audit trail and the metrics.
+pub(crate) async fn sign_in(
+    accounts: &crate::host::access::Accounts,
+    checks: &tokio::sync::Semaphore,
+    user: &str,
+    password: &str,
+    peer: std::net::IpAddr,
+) -> Result<Option<crate::host::access::Account>> {
+    let (accounts, user, password) = (accounts.clone(), user.to_owned(), password.to_owned());
+    let waited = std::time::Instant::now();
+    let _turn = checks.acquire().await?;
+    crate::metrics::metrics()
+        .auth_wait
+        .observe(waited.elapsed().as_secs_f64());
+    let account = tokio::task::spawn_blocking(move || {
+        let account = accounts.check(&user, &password).cloned();
+        // Recorded with the check, which goes to its end even if the client is dropped
+        // meanwhile (the server stopping).
+        audit::authenticated(&user, Some(peer), account.is_some());
+        if account.is_none() {
+            crate::metrics::metrics().auth_failures.inc();
+        }
+        account
+    })
+    .await?;
+    if account.is_none() {
+        tokio::time::sleep(REFUSAL_DELAY).await;
+    }
+    Ok(account)
+}
 
 /// Whether `grant` names the VM `uuid`: "*", its UUID, or a name the VM goes by now. A name
 /// that names no VM, or several, names none.

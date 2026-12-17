@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! The HTTPS server: the viewer page, and the WebSocket upgrade of its signalling.
+//! The HTTPS server: the pages (qdw-web's portal, its sign-in and the console), the portal's
+//! API (`portal.rs`), and the WebSocket upgrade of the console's signalling.
 
 use std::net::SocketAddr;
 
@@ -11,7 +12,7 @@ use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{ConnectInfo, Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use tracing::{info, warn};
 
 use std::sync::Arc;
@@ -29,8 +30,10 @@ pub struct Tls {
 
 /// Serve the VMs' pages and their signalling on `listen` until the program ends, in HTTPS
 /// with `tls`: never in plain HTTP, which would carry the session in clear (and browsers give
-/// the clipboard, the microphone and the camera to pages served in HTTPS only). A VM's page is
-/// `/vm/<uuid>/`, its signalling `/vm/<uuid>/signal` (`qdw_protocol::signalling_path`).
+/// the clipboard, the microphone and the camera to pages served in HTTPS only). The portal is
+/// `/portal/`, a VM's console `/portal/desktop/<uuid>/`, its signalling below it; the native
+/// client's signalling stays `/vm/<uuid>/signal` (`qdw_protocol::signalling_path`), and
+/// `/vm/<uuid>/` leads to the console.
 pub async fn serve(
     listen: SocketAddr,
     tls: axum_server::tls_rustls::RustlsConfig,
@@ -38,30 +41,79 @@ pub async fn serve(
     auth: Auth,
 ) -> Result<()> {
     let state = AppState {
+        catalog: super::portal::Catalog::new(vms.clone()),
         vms,
         auth,
         checks: Arc::new(tokio::sync::Semaphore::new(CHECKS_AT_ONCE)),
+        sessions: Arc::default(),
     };
-    let app =
-        axum::Router::new()
-            .route(
-                "/vm/{uuid}",
-                // The path as it came, still percent-encoded: decoded, an encoded '/' in the
-                // id would make another path.
-                get(|uri: axum::http::Uri| async move {
-                    Redirect::permanent(&format!("{}/", uri.path()))
-                }),
-            )
-            .route("/vm/{uuid}/", get(|| page("index.html")))
-            .route("/vm/{uuid}/app.js", get(|| page("app.js")))
-            .route("/vm/{uuid}/app.css", get(|| page("app.css")))
-            .route("/vm/{uuid}/signal", get(upgrade))
-            .with_state(state)
-            .into_make_service_with_connect_info::<SocketAddr>();
+    let app = routes()
+        .with_state(state)
+        .into_make_service_with_connect_info::<SocketAddr>();
     info!(%listen, "serving the viewer page in HTTPS");
     axum_server::bind_rustls(listen, tls).serve(app).await?;
     Ok(())
 }
+
+/// The routes. A redirection keeps the path as it came, still percent-encoded: decoded, an
+/// encoded '/' in a VM's id would make another path.
+fn routes() -> axum::Router<AppState> {
+    use super::portal;
+    let to = |from: &'static str, to: &'static str| {
+        get(move |uri: axum::http::Uri| async move {
+            let rest = uri.path().strip_prefix(from).unwrap_or_default();
+            Redirect::permanent(&format!("{to}{}/", rest.trim_end_matches('/')))
+        })
+    };
+    axum::Router::new()
+        .route("/", get(|| async { Redirect::to("/portal/") }))
+        .route("/portal", get(|| async { Redirect::permanent("/portal/") }))
+        .route("/portal/", get(|| page("portal.html")))
+        .route(
+            "/portal/{*path}",
+            get(|Path(path): Path<String>| page(path)),
+        )
+        .route(
+            "/portal/desktop/{vm}",
+            to("/portal/desktop/", "/portal/desktop/"),
+        )
+        .route("/portal/desktop/{vm}/", get(|| page("index.html")))
+        .route(
+            "/portal/desktop/{vm}/{file}",
+            get(|Path((_, file)): Path<(String, String)>| page(file)),
+        )
+        .route("/portal/desktop/{vm}/signal", get(upgrade))
+        // The console's former address, and the native client's signalling.
+        .route("/vm/{uuid}", to("/vm/", "/portal/desktop/"))
+        .route("/vm/{uuid}/", to("/vm/", "/portal/desktop/"))
+        .route("/vm/{uuid}/signal", get(upgrade))
+        .route("/auth/session", get(portal::session))
+        .route("/auth/login", get(portal::login_page).post(portal::login))
+        .route("/auth/logout", post(portal::logout))
+        .route("/api/portal/vms", get(portal::vms))
+        .route("/api/portal/vms/events", get(portal::events))
+        .layer(axum::extract::DefaultBodyLimit::max(BODY_LIMIT))
+        .layer(axum::middleware::map_request(host_from_authority))
+}
+
+/// The host a request names in its `Host` header: in HTTP/2, which browsers speak to the server
+/// in HTTPS, it is in the request's authority (`:authority`) instead, and the checks on `Origin`
+/// compare with it.
+async fn host_from_authority(mut request: axum::extract::Request) -> axum::extract::Request {
+    use axum::http::{HeaderValue, header};
+    if !request.headers().contains_key(header::HOST)
+        && let Some(host) = request
+            .uri()
+            .authority()
+            .and_then(|authority| HeaderValue::from_str(authority.as_str()).ok())
+    {
+        request.headers_mut().insert(header::HOST, host);
+    }
+    request
+}
+
+/// The largest request body taken: a user and a password.
+const BODY_LIMIT: usize = 4096;
 
 /// The pages' TLS, from `tls`'s files: reloaded in place when they change (`reload`).
 pub async fn load_tls(tls: &Tls) -> Result<axum_server::tls_rustls::RustlsConfig> {
@@ -78,13 +130,15 @@ pub async fn load_tls(tls: &Tls) -> Result<axum_server::tls_rustls::RustlsConfig
         })
 }
 
-/// A file of a VM's page, by its UUID or its name. The same page whatever the VM, whether it exists or
-/// not: which VMs the host runs is said only to a client that logged in (on the signalling).
-/// With the headers that keep it from being framed by another site (its keys go to the guest),
+/// A file of qdw-web's pages. The console is the same whatever the VM, whether it exists or
+/// not: which VMs the host runs is said only to a client that signed in. With the headers
+/// that keep a page from being framed by another site (the console's keys go to the guest),
 /// and that let it run its own script and style only, and talk to this server only.
-async fn page(path: &'static str) -> impl IntoResponse {
+async fn page(path: impl AsRef<str>) -> Response {
     use axum::http::header;
-    let file = qdw_web::file(path).expect("a file of the page");
+    let Some(file) = qdw_web::file(path.as_ref()) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
     (
         [
             (header::CONTENT_TYPE, file.content_type),
@@ -96,12 +150,13 @@ async fn page(path: &'static str) -> impl IntoResponse {
         ],
         file.content,
     )
+        .into_response()
 }
 
 /// Whether a WebSocket upgrade comes from this server's own page, or from no page: a browser
 /// says the page's origin, which must be this server's; a native client says none. Another
 /// site's page, in the user's browser, must not reach the VMs (cross-site WebSocket hijacking).
-fn same_origin(headers: &axum::http::HeaderMap) -> bool {
+pub(super) fn same_origin(headers: &axum::http::HeaderMap) -> bool {
     let Some(origin) = headers.get(axum::http::header::ORIGIN) else {
         return true;
     };
@@ -116,14 +171,25 @@ fn same_origin(headers: &axum::http::HeaderMap) -> bool {
     }
 }
 
-/// What the pages and the signalling share.
+/// Whether a request that changes something (a sign-in, a sign-out) comes from this server's
+/// own page: browsers say the origin of every POST, and a request that does not say it is no
+/// page's.
+pub(super) fn from_this_page(headers: &axum::http::HeaderMap) -> bool {
+    headers.contains_key(axum::http::header::ORIGIN) && same_origin(headers)
+}
+
+/// What the pages, the portal and the signalling share.
 #[derive(Clone)]
-struct AppState {
-    vms: Arc<Vms>,
-    auth: Auth,
+pub(super) struct AppState {
+    pub(super) vms: Arc<Vms>,
+    pub(super) auth: Auth,
     /// Password checks at once: each takes 64 MiB and a CPU for a while (Argon2), so that many
     /// logins at once, an attacker's, wait their turn rather than exhaust the host.
-    checks: Arc<tokio::sync::Semaphore>,
+    pub(super) checks: Arc<tokio::sync::Semaphore>,
+    /// The portal's signed-in sessions.
+    pub(super) sessions: Arc<super::portal::Sessions>,
+    /// The VMs, for the portals open.
+    pub(super) catalog: Arc<super::portal::Catalog>,
 }
 
 /// How many password checks run at once.
@@ -136,8 +202,12 @@ async fn upgrade(
     headers: axum::http::HeaderMap,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(id): Path<String>,
-    State(AppState { vms, auth, checks }): State<AppState>,
+    State(state): State<AppState>,
 ) -> Response {
+    let signed_in = state.signed_in(&headers);
+    let AppState {
+        vms, auth, checks, ..
+    } = state;
     if !same_origin(&headers) {
         warn!(%peer, origin = ?headers.get(axum::http::header::ORIGIN), "WebSocket from another site refused");
         return (StatusCode::FORBIDDEN, "not from this server's page").into_response();
@@ -154,6 +224,7 @@ async fn upgrade(
             auth: &auth,
             checks: &checks,
             peer: peer.ip(),
+            signed_in,
         };
         if let Err(e) = open(Socket::direct(socket), &vms, admission, &id, stopping).await {
             warn!(%peer, id, error = %format!("{e:#}"), "viewer session ended");
@@ -165,6 +236,200 @@ async fn upgrade(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::Body;
+    use axum::http::{Request, header};
+    use tower::ServiceExt;
+
+    const HOST: &str = "vdi.example.com:8090";
+    const PASSWORD: &str = "correct horse battery staple, twice";
+
+    /// The server's routes, one account (alice, every VM) and no VM.
+    fn app() -> axum::Router {
+        let account = crate::host::access::Account::new(
+            "alice".into(),
+            crate::host::access::hash(PASSWORD).unwrap(),
+            crate::host::access::Grant::All,
+        )
+        .unwrap();
+        let accounts = crate::host::access::Accounts::new(vec![account]).unwrap();
+        let config = crate::config::parse(Vec::new()).unwrap();
+        let vms = Vms::new(crate::vms::providers::Providers::default(), config.vm);
+        let state = AppState {
+            catalog: super::super::portal::Catalog::new(vms.clone()),
+            vms,
+            auth: Auth::Password(accounts),
+            checks: Arc::new(tokio::sync::Semaphore::new(CHECKS_AT_ONCE)),
+            sessions: Arc::default(),
+        };
+        routes()
+            .with_state(state)
+            .layer(axum::extract::connect_info::MockConnectInfo(
+                SocketAddr::from(([192, 0, 2, 1], 50000)),
+            ))
+    }
+
+    async fn call(app: &axum::Router, request: Request<Body>) -> Response {
+        app.clone().oneshot(request).await.unwrap()
+    }
+
+    fn get(path: &str, cookie: Option<&str>) -> Request<Body> {
+        let mut request = Request::get(path).header(header::HOST, HOST);
+        if let Some(cookie) = cookie {
+            request = request.header(header::COOKIE, cookie);
+        }
+        request.body(Body::empty()).unwrap()
+    }
+
+    fn post(path: &str, origin: Option<&str>, cookie: Option<&str>, body: &str) -> Request<Body> {
+        let mut request = Request::post(path)
+            .header(header::HOST, HOST)
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(origin) = origin {
+            request = request.header(header::ORIGIN, origin);
+        }
+        if let Some(cookie) = cookie {
+            request = request.header(header::COOKIE, cookie);
+        }
+        request.body(Body::from(body.to_owned())).unwrap()
+    }
+
+    fn location(response: &Response) -> &str {
+        response.headers()[header::LOCATION].to_str().unwrap()
+    }
+
+    async fn text(response: Response) -> String {
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    /// Each page and file where the portal, its sign-in and the console look for it; the
+    /// former address of the console leads to the new one.
+    #[tokio::test]
+    async fn the_pages_and_their_files() {
+        let app = app();
+        for (path, content_type) in [
+            ("/portal/", "text/html; charset=utf-8"),
+            ("/portal/portal.js", "text/javascript; charset=utf-8"),
+            ("/portal/ui.js", "text/javascript; charset=utf-8"),
+            ("/portal/login.html", "text/html; charset=utf-8"),
+            ("/portal/patternfly/base.css", "text/css; charset=utf-8"),
+            (
+                "/portal/patternfly/assets/fonts/RedHatText/RedHatTextVF.woff2",
+                "font/woff2",
+            ),
+            ("/portal/desktop/win11/", "text/html; charset=utf-8"),
+            (
+                "/portal/desktop/win11/app.js",
+                "text/javascript; charset=utf-8",
+            ),
+            (
+                "/portal/desktop/win11/ui.js",
+                "text/javascript; charset=utf-8",
+            ),
+        ] {
+            let response = call(&app, get(path, None)).await;
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert_eq!(
+                response.headers()[header::CONTENT_TYPE],
+                content_type,
+                "{path}"
+            );
+            assert_eq!(
+                response.headers()[header::CONTENT_SECURITY_POLICY],
+                qdw_web::POLICY,
+                "{path}"
+            );
+        }
+        for path in [
+            "/portal/nothing.html",
+            "/portal/../Cargo.toml",
+            "/portal/desktop/x/y/z",
+        ] {
+            let response = call(&app, get(path, None)).await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+        }
+        for (path, to) in [
+            ("/", "/portal/"),
+            ("/portal", "/portal/"),
+            ("/portal/desktop/win11", "/portal/desktop/win11/"),
+            ("/vm/win11", "/portal/desktop/win11/"),
+            ("/vm/win11/", "/portal/desktop/win11/"),
+            ("/vm/a%2Fb/", "/portal/desktop/a%2Fb/"),
+            ("/auth/login", "/portal/login.html"),
+        ] {
+            let response = call(&app, get(path, None)).await;
+            assert!(response.status().is_redirection(), "{path}");
+            assert_eq!(location(&response), to, "{path}");
+        }
+        // The signalling, not a file: a WebSocket only.
+        for path in ["/portal/desktop/win11/signal", "/vm/win11/signal"] {
+            let response = call(&app, get(path, None)).await;
+            assert!(response.status().is_client_error(), "{path}");
+            assert_ne!(response.status(), StatusCode::NOT_FOUND, "{path}");
+        }
+    }
+
+    /// Signed out, the API says so; signed in, it answers; signed out again, the cookie no
+    /// longer opens anything. A sign-in or a sign-out from no page or another site is refused.
+    #[tokio::test]
+    async fn a_session_from_sign_in_to_sign_out() {
+        let app = app();
+        const ORIGIN: &str = "https://vdi.example.com:8090";
+        let origin = Some(ORIGIN);
+        for path in ["/auth/session", "/api/portal/vms"] {
+            let response = call(&app, get(path, None)).await;
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+        }
+        let body = format!(r#"{{"user": "alice", "password": "{PASSWORD}"}}"#);
+        for other in [None, Some("https://evil.example.org")] {
+            let response = call(&app, post("/auth/login", other, None, &body)).await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
+        let wrong = r#"{"user": "alice", "password": "not it"}"#;
+        let response = call(&app, post("/auth/login", origin, None, wrong)).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(!response.headers().contains_key(header::SET_COOKIE));
+        // In HTTP/2, the host is the request's authority, and no header says it.
+        let h2 = Request::post(format!("https://{HOST}/auth/login"))
+            .version(axum::http::Version::HTTP_2)
+            .header(header::ORIGIN, ORIGIN)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(wrong))
+            .unwrap();
+        assert_eq!(call(&app, h2).await.status(), StatusCode::UNAUTHORIZED);
+
+        let response = call(&app, post("/auth/login", origin, None, &body)).await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let set = response.headers()[header::SET_COOKIE].to_str().unwrap();
+        assert!(set.ends_with("; Max-Age=43200; Path=/; Secure; HttpOnly; SameSite=Strict"));
+        let cookie = set.split(';').next().unwrap().to_owned();
+        assert!(cookie.starts_with("__Host-qdw-session="));
+
+        let response = call(&app, get("/auth/session", Some(&cookie))).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(text(response).await, r#"{"name":"alice"}"#);
+        let response = call(&app, get("/api/portal/vms", Some(&cookie))).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(text(response).await, "[]");
+
+        let response = call(&app, post("/auth/logout", None, Some(&cookie), "")).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let response = call(&app, post("/auth/logout", origin, Some(&cookie), "")).await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert!(
+            response.headers()[header::SET_COOKIE]
+                .to_str()
+                .unwrap()
+                .starts_with("__Host-qdw-session=; Max-Age=0;")
+        );
+        for path in ["/auth/session", "/api/portal/vms"] {
+            let response = call(&app, get(path, Some(&cookie))).await;
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+        }
+    }
 
     #[test]
     fn websockets_from_this_server_or_no_page() {

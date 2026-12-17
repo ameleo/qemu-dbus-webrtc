@@ -5,7 +5,21 @@ What each release brings. The packages are on the
 
 ## Unreleased
 
+### Added
+
+- **The portal, on a server reached directly:** `https://<host>:8090/` signs in with the
+  server's accounts and lists the VMs the account may open, their state kept live; a console
+  opens from it, without asking for the password again. It is
+  [qdw-web](https://github.com/ameleo/qdw-web)'s portal, the one a connection broker serves:
+  the server answers the routes of its contract (`/auth/session`, `/auth/login`,
+  `/auth/logout`, `/api/portal/vms` and its events). The session is a cookie (`HttpOnly`,
+  `Secure`, `SameSite=Strict`) the server keeps in memory, for `[auth] session_hours`.
+
 ### Changed
+
+- **A VM's console is `/portal/desktop/<uuid>/`**; `/vm/<uuid>/` leads there. The native
+  client's signalling stays `/vm/<uuid>/signal`.
+- **qdw-web 0.2.0**: the pages' files are bytes, and the console loads `ui.js` beside `app.js`.
 
 - **The console page is in a repository of its own,
   [qdw-web](https://github.com/ameleo/qdw-web)**, with its history: the server depends on its
