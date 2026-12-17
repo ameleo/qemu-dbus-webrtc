@@ -9,12 +9,14 @@ use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
 use serde_json::{Value, json};
 
-/// How long QEMU has to answer, or to take what is written, on its QMP socket.
+/// How long QEMU has to answer a command (its greeting included), or to take what is written,
+/// on its QMP socket.
 const IO_TIME: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Name under which the display socket is handed to QEMU, then consumed by `add_client`.
@@ -23,6 +25,8 @@ const FD_NAME: &str = "qemu-dbus-webrtc";
 pub struct Qmp {
     stream: UnixStream,
     reader: BufReader<UnixStream>,
+    /// How long a command has to be answered, whatever comes meanwhile.
+    time: Duration,
 }
 
 impl Qmp {
@@ -30,17 +34,25 @@ impl Qmp {
     pub fn connect(path: &Path) -> Result<Self> {
         let stream = connect_within(path, IO_TIME)
             .with_context(|| format!("connecting to QMP at {}", path.display()))?;
-        // A QEMU that never answers fails the exchange rather than hold its thread for ever.
-        stream.set_read_timeout(Some(IO_TIME))?;
-        stream.set_write_timeout(Some(IO_TIME))?;
-        let reader = BufReader::new(stream.try_clone()?);
-        let mut qmp = Self { stream, reader };
-        let greeting = qmp.read_message()?;
+        let mut qmp = Self::over(stream, IO_TIME)?;
+        let greeting = qmp.read_message(Instant::now() + qmp.time)?;
         if greeting.get("QMP").is_none() {
             bail!("{} did not greet as QMP", path.display());
         }
         qmp.execute("qmp_capabilities", None, None)?;
         Ok(qmp)
+    }
+
+    /// A QMP client on `stream`, whose commands are given up after `time`.
+    fn over(stream: UnixStream, time: Duration) -> Result<Self> {
+        // A QEMU that never answers fails the exchange rather than hold its thread for ever.
+        stream.set_write_timeout(Some(time))?;
+        let reader = BufReader::new(stream.try_clone()?);
+        Ok(Self {
+            stream,
+            reader,
+            time,
+        })
     }
 
     /// Give QEMU one end of a socket pair as a new D-Bus display client. QEMU accepts one such
@@ -77,12 +89,15 @@ impl Qmp {
         }
         let mut bytes = serde_json::to_vec(&message)?;
         bytes.push(b'\n');
+        // One deadline for the whole command: events, or a reply that trickles in, do not
+        // extend it.
+        let deadline = Instant::now() + self.time;
         match fd {
             Some(fd) => self.send_with_fd(&bytes, fd)?,
             None => self.stream.write_all(&bytes)?,
         }
         loop {
-            let reply = self.read_message()?;
+            let reply = self.read_message(deadline)?;
             if reply.get("event").is_some() {
                 continue;
             }
@@ -117,11 +132,34 @@ impl Qmp {
         Ok(())
     }
 
-    fn read_message(&mut self) -> Result<Value> {
-        let mut line = String::new();
-        if self.reader.read_line(&mut line)? == 0 {
-            bail!("QMP connection closed");
+    /// The next message, a line, read whole by `deadline`.
+    fn read_message(&mut self, deadline: Instant) -> Result<Value> {
+        let mut line = Vec::new();
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                bail!("QMP: QEMU did not answer in time");
+            }
+            // The reader shares the socket, and so its receive timeout.
+            self.stream.set_read_timeout(Some(left))?;
+            let available = self.reader.fill_buf().context("reading QMP")?;
+            if available.is_empty() {
+                bail!("QMP connection closed");
+            }
+            match available.iter().position(|&b| b == b'\n') {
+                Some(end) => {
+                    line.extend_from_slice(&available[..=end]);
+                    self.reader.consume(end + 1);
+                    break;
+                }
+                None => {
+                    let read = available.len();
+                    line.extend_from_slice(available);
+                    self.reader.consume(read);
+                }
+            }
         }
+        let line = String::from_utf8_lossy(&line);
         serde_json::from_str(&line)
             .with_context(|| format!("unreadable QMP message: {}", line.trim_end()))
     }
@@ -171,5 +209,49 @@ mod tests {
         };
         assert!(failed.1 >= time && failed.1 < time * 10, "{failed:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A QMP client and a fake QEMU, on a socket pair, the client's commands given `time`.
+    fn pair(time: Duration) -> (Qmp, UnixStream) {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        (Qmp::over(ours, time).unwrap(), theirs)
+    }
+
+    /// Events before the reply are skipped.
+    #[test]
+    fn the_reply_after_events() {
+        let (mut qmp, mut qemu) = pair(Duration::from_secs(5));
+        let fake = std::thread::spawn(move || {
+            qemu.write_all(b"{\"event\": \"RESUME\"}\n{\"return\": {}}\n")
+                .unwrap();
+            qemu
+        });
+        qmp.command("cont").unwrap();
+        let _qemu = fake.join().unwrap();
+    }
+
+    /// Events that keep coming, or a reply that trickles in, do not hold a command past its
+    /// time.
+    #[test]
+    fn a_command_has_one_deadline() {
+        let time = Duration::from_millis(300);
+        for trickle in [&b"{\"event\": \"RTC_CHANGE\"}\n"[..], b"{"] {
+            let (mut qmp, mut qemu) = pair(time);
+            let fake = std::thread::spawn(move || {
+                // Until the client gives up, and closes its end.
+                while qemu.write_all(trickle).is_ok() {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            });
+            let started = Instant::now();
+            let error = qmp.command("cont").unwrap_err();
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed >= time && elapsed < time * 3,
+                "{elapsed:?} {error:#}"
+            );
+            drop(qmp);
+            fake.join().unwrap();
+        }
     }
 }

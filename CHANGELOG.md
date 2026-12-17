@@ -12,6 +12,19 @@ What each release brings. The packages are on the
   TURN relay, or directly on the host's own network, so that address is of no use, and the host
   contacts no third party. `stun = "host:port"` in `[listen]` still names one.
 
+### Fixed
+
+- **A QMP command has one deadline:** 10 seconds for the whole answer. Events that keep coming,
+  or a reply that trickles in, no longer hold it, and its thread, for ever.
+- **QEMU has 10 seconds to take a display, sound or microphone listener**, and a refusal fails
+  at once: a QEMU that never completed the handshake held the VM's attachment for ever.
+- **The sound resampler refuses an FFT beyond 65536 frames:** rubato sizes it from the rates'
+  ratio, and a rate QEMU announced near 2³² Hz would have taken tens of gigabytes.
+- **The sound kept its timing past 2³² frames** (about 497 days of encoding): the deadline
+  wrapped to the start, and the encoding thread spun without a frame.
+- **A framebuffer mapping no longer leaks when its DMA-BUF descriptor cannot be duplicated**
+  (out of descriptors): it is duplicated before the mapping.
+
 ## 0.10.0 — 2026-12-17
 
 A server reached directly serves the portal: one sign-in lists the VMs the account may open,

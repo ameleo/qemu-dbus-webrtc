@@ -169,6 +169,11 @@ fn next_frame(shared: &Mutex<Shared>) -> Vec<i16> {
         .collect()
 }
 
+/// When the `count`-th frame is due, from the start.
+fn frame_time(count: u64) -> Duration {
+    Duration::from_nanos(count.saturating_mul(FRAME.as_nanos() as u64))
+}
+
 /// The encoding thread: a frame every 10 ms, on time, until told to stop.
 fn run(
     mut encoder: opus::Encoder,
@@ -179,7 +184,9 @@ fn run(
     let start = Instant::now();
     let mut count: u64 = 0;
     while !stop.load(Ordering::Relaxed) {
-        let due = start + FRAME * count as u32;
+        // In nanoseconds on 64 bits: `FRAME * count as u32` wrapped after 2³² frames (about
+        // 497 days), the deadline then back near the start, for ever behind.
+        let due = start + frame_time(count);
         let now = Instant::now();
         if due > now {
             std::thread::sleep(due - now);
@@ -192,7 +199,7 @@ fn run(
         match encoder.encode(&samples) {
             Ok(packet) => sink(&OpusFrame {
                 data: packet.into(),
-                pts: Duration::from_nanos(count * FRAME.as_nanos() as u64),
+                pts: frame_time(count),
             }),
             Err(error) => warn!(%error, "sound not encoded"),
         }
@@ -203,6 +210,19 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Frames keep their time past 2³² of them (about 497 days).
+    #[test]
+    fn frames_keep_their_time() {
+        assert_eq!(frame_time(0), Duration::ZERO);
+        assert_eq!(frame_time(3), FRAME * 3);
+        let past = (1u64 << 32) + 5;
+        assert_eq!(
+            frame_time(past).as_nanos(),
+            FRAME.as_nanos() * u128::from(past)
+        );
+        assert!(frame_time(past) > frame_time(u64::from(u32::MAX)));
+    }
 
     fn shared() -> Mutex<Shared> {
         Mutex::new(Shared {

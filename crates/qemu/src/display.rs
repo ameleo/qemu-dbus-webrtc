@@ -444,11 +444,11 @@ pub async fn listen(
             },
         )
         .build();
-    // QEMU authenticates the listener connection before it answers RegisterListener: run both
-    // at once.
     let theirs: std::os::fd::OwnedFd = theirs.into();
-    let (connection, registered) =
-        tokio::join!(connection, console.register_listener(theirs.into()));
-    registered.with_context(|| format!("registering a listener on console {id}"))?;
-    Ok(connection?)
+    crate::take_listener(
+        connection,
+        console.register_listener(theirs.into()),
+        &format!("registering a listener on console {id}"),
+    )
+    .await
 }
