@@ -113,11 +113,13 @@ Without guest software:
   guest, with its own drivers; USB devices and printers from the native client.
 - Reset of a guest that no longer answers; metrics for Prometheus.
 
-With the optional guest agent (Linux and Windows): clipboard, file copy and paste, session lock
-when the user leaves, and shadowing with the user's consent.
+With the optional [guest agent](https://github.com/ameleo/qdw-agent) (Linux and Windows):
+clipboard, file copy and paste, session lock when the user leaves, and shadowing with the user's
+consent.
 
 Clients: the web page the server serves (Chrome, Firefox, Edge), and a native client based on
-libwebrtc, in development. The client protocol is defined in Protocol Buffers
+libwebrtc, [qdw-client](https://github.com/ameleo/qdw-client), in development (Windows first).
+The client protocol is defined in Protocol Buffers
 ([qdw.proto](crates/protocol/proto/qdw.proto)), so other clients can be built from it.
 
 Details in [docs/features.md](docs/features.md).
@@ -129,7 +131,7 @@ Details in [docs/features.md](docs/features.md).
 | Host GPU encoding | Intel Arc A380 (VA-API) | Intel integrated GPUs, AMD GPUs |
 | CPU encoding | VP9 with libvpx | |
 | VM manager | libvirt (its adapter), plain QEMU (static list) | Other VM managers, through an adapter of their own |
-| QEMU | 11.1 | Older versions |
+| QEMU | 11.1 | Older versions, Enterprise Linux 10's 10.1 included |
 | Host OS | Enterprise Linux 10 | Other distributions |
 | Guest | Windows 11, Fedora 44 (GNOME, KDE Plasma) | Other guests |
 | Browser | Chrome, Firefox, Edge | Safari |
@@ -143,10 +145,12 @@ Rust crate ([crates/adapter](crates/adapter)) and libvirt's adapter as the refer
 ## Getting started
 
 Requirements: a host with a VA-API GPU (or the CPU fallback), libvirt or plain QEMU with
-`-display dbus`; a stock QEMU works, and optional patches fix specific issues. The steps to
-prepare a VM, build and run are in [docs/quick-start.md](docs/quick-start.md). They use direct
-access, where the host serves its own page and accounts, meant for trials and testing. The
-recommended deployment puts the hosts behind a connection broker
+`-display dbus`; a stock QEMU works (on Enterprise Linux 10, with
+[two more packages](docs/quick-start.md#enterprise-linux-10)), and optional patches fix specific
+issues. The steps to prepare a VM, build and run are in
+[docs/quick-start.md](docs/quick-start.md). They use direct access, where the host serves its own
+page and accounts, meant for trials and testing: it is the way to try the project, as no broker is
+distributed with it. The recommended deployment puts the hosts behind a connection broker
 ([docs/configuration.md](docs/configuration.md#connection-broker)), and runs the packaged service
 ([docs/deployment.md](docs/deployment.md)).
 

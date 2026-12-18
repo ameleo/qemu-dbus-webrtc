@@ -62,12 +62,8 @@ The guest agent implements the
   control it too, once the user signed in to the guest agrees on their own desktop. The agent
   shows who watches, with a way to stop.
 
-Agents, both under the GPL version 3:
-
-- [qdw-agent-linux](https://github.com/ameleo/qdw-agent-linux) for Linux
-  guests;
-- [qdw-agent-win](https://github.com/ameleo/qdw-agent-win) for Windows
-  guests.
+The agents for Windows and Linux guests are in
+[qdw-agent](https://github.com/ameleo/qdw-agent), under the GPL version 3.
 
 ## Clients
 
@@ -75,7 +71,8 @@ Agents, both under the GPL version 3:
   Its toolbar slides down from the top: microphone, camera, all monitors, full screen,
   Ctrl+Alt+Del, connection details, disconnect. Files and folders dropped on it go to the guest's
   clipboard. It reconnects by itself after a lost connection.
-- **A native client** based on libwebrtc, in development.
+- **A native client** based on libwebrtc, [qdw-client](https://github.com/ameleo/qdw-client), in
+  development; Windows first.
 
 The client protocol is defined in Protocol Buffers
 ([qdw.proto](../crates/protocol/proto/qdw.proto)), so other clients can be built from it.

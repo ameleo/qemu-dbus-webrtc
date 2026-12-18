@@ -1,7 +1,8 @@
 # Quick start
 
 This quick start uses direct access: the host serves its own page and accounts. It is meant
-for trials and testing; the recommended deployment puts the hosts behind a connection broker
+for trials and testing, and is the way to try the project, as no broker is distributed with it.
+The recommended deployment puts the hosts behind a connection broker
 ([configuration.md](configuration.md#connection-broker)).
 
 ## Requirements
@@ -26,6 +27,27 @@ for trials and testing; the recommended deployment puts the hosts behind a conne
 **libvirt:** to run the service under its own account rather than root, libvirt needs the patch
 in [../packaging/libvirt](../packaging/libvirt) and `dbus_allowed_users = [ "qemu-dbus-webrtc" ]` in
 `/etc/libvirt/qemu.conf`.
+
+### Enterprise Linux 10
+
+Enterprise Linux 10's own QEMU (`qemu-kvm` 10.1) has the D-Bus display, but its two modules are
+not in the repositories enabled by default. On Rocky Linux and AlmaLinux they are in `devel`,
+which is meant for building packages: enable it for this command only.
+
+```
+dnf install --enablerepo=devel qemu-kvm-ui-dbus qemu-kvm-audio-dbus
+/usr/libexec/qemu-kvm -display help
+```
+
+`dbus` is then among the display types. The modules load into that QEMU, but no session has been
+tested with it yet: the project is tested with QEMU 11.1. It is built without virgl, so it has no
+`virtio-vga-gl`: set `accel3d='no'` below for a Linux guest too, which then draws its desktop on
+the CPU.
+
+With SELinux enforcing, the distribution's policy refuses libvirt's D-Bus display. Install the
+`qemu-dbus-webrtc-selinux` package of the
+[releases page](https://github.com/ameleo/qemu-dbus-webrtc/releases), even to run a server built
+from source ([deployment.md](deployment.md#selinux)).
 
 ## Prepare a VM
 
@@ -117,6 +139,10 @@ USB redirection, add `usb-redir` slots: see [guests.md](guests.md#usb-devices).
 6. Open `https://<host>:8090/`, sign in, and open a desktop from the list. A VM's console is
    also `https://<host>:8090/vm/<name>/`, where `<name>` is the libvirt domain's name, or its
    UUID (`virsh domuuid <name>` prints it). A domain that is off starts.
+
+The same address opens in the native client,
+[qdw-client](https://github.com/ameleo/qdw-client) (Windows, pre-release), which adds USB devices
+and printers.
 
 One server handles all the VMs of its host. It finds them through the VM managers' adapters
 (libvirt's domains with `<graphics type='dbus'/>`, or another manager's VMs), or a static list
