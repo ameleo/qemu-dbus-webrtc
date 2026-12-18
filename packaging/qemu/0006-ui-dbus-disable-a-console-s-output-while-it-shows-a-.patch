@@ -17,28 +17,171 @@ placeholder on the second output, and the pointer stops short of the
 first output's right edge.
 
 Call the listener's Disable when the console switches to a placeholder,
-as for a disabled GL scanout, and send none of its updates.
+as for a disabled GL scanout, and send none of its updates. Clear accumulated GL
+damage during surface switches so that a refresh cannot send updates
+from a previous surface after a resize.
 
 AI-used-for: code, docs
 Signed-off-by: Mickaël Bourneuf <mickael.bourneuf@ameleo.fr>
----
- ui/dbus-listener.c | 33 ++++++++++++++++++++++++++++++++-
- 1 file changed, 32 insertions(+), 1 deletion(-)
 
+Exercise the transition from Disable to a real scanout in the D-Bus tests.
+---
+ tests/qtest/dbus-display-test.c | 83 +++++++++++++++++++++++++++++------------
+ ui/dbus-listener.c              | 37 ++++++++++++++++--
+ 2 files changed, 92 insertions(+), 28 deletions(-)
+
+diff --git a/tests/qtest/dbus-display-test.c b/tests/qtest/dbus-display-test.c
+index eb81b9c..485d116 100644
+--- a/tests/qtest/dbus-display-test.c
++++ b/tests/qtest/dbus-display-test.c
+@@ -94,6 +94,8 @@ typedef struct TestDBusConsoleRegister {
+     GDBusConnection *listener_conn;
+     GDBusObjectManagerServer *server;
+     bool with_map;
++    bool disabled;
++    bool saw_scanout;
+     /* Scanout and Update calls received, and the first one after @watch */
+     guint messages;
+     bool watch;
+@@ -128,12 +130,25 @@ static gboolean listener_handle_scanout(
+     qemu_dbus_display1_listener_complete_scanout(object, invocation);
+
+     if (!test->with_map) {
++        test->saw_scanout = true;
+         g_main_loop_quit(test->loop);
+     }
+
+     return DBUS_METHOD_INVOCATION_HANDLED;
+ }
+
++static gboolean listener_handle_disable(
++    QemuDBusDisplay1Listener *object,
++    GDBusMethodInvocation *invocation,
++    TestDBusConsoleRegister *test)
++{
++    test->disabled = true;
++    qemu_dbus_display1_listener_complete_disable(object, invocation);
++    g_main_loop_quit(test->loop);
++
++    return DBUS_METHOD_INVOCATION_HANDLED;
++}
++
+ static gboolean listener_handle_update(
+     QemuDBusDisplay1Listener *object,
+     GDBusMethodInvocation *invocation,
+@@ -182,6 +197,7 @@ static gboolean listener_handle_scanout_map(
+     qemu_dbus_display1_listener_unix_map_complete_scanout_map(object, invocation,
+                                                               NULL);
+
++    test->saw_scanout = true;
+     g_main_loop_quit(test->loop);
+
+     close(fd);
+@@ -202,6 +218,7 @@ test_dbus_console_setup_listener(TestDBusConsoleRegister *test, bool with_map)
+     g_object_connect(iface,
+                      "signal::handle-scanout", listener_handle_scanout, test,
+                      "signal::handle-update", listener_handle_update, test,
++                     "signal::handle-disable", listener_handle_disable, test,
+                      NULL);
+     g_dbus_object_skeleton_add_interface(listener,
+                                          G_DBUS_INTERFACE_SKELETON(iface));
+@@ -341,21 +358,6 @@ test_dbus_console_cleanup(TestDBusConsoleRegister *test)
+     g_clear_pointer(&test->loop, g_main_loop_unref);
+ }
+
+-static void
+-test_dbus_display_console(const void *data)
+-{
+-    g_autoptr(GDBusConnection) conn = NULL;
+-    QTestState *qts = NULL;
+-    TestDBusConsoleRegister test = { 0, .with_map = GPOINTER_TO_INT(data) };
+-
+-    test_setup(&qts, &conn);
+-    test_dbus_console_register(qts, conn, &test);
+-
+-    test_dbus_console_cleanup(&test);
+-    g_clear_object(&conn);
+-    qtest_quit(qts);
+-}
+-
+ /* Handle whatever reaches the listener during the next @ms milliseconds. */
+ static void
+ test_dbus_console_turn(guint ms)
+@@ -394,16 +396,8 @@ vga_crtc_write(QTestState *qts, uint8_t index, uint8_t value)
+ }
+
+ static void
+-test_dbus_display_text_resize(void)
++vga_setup_text_mode(QTestState *qts)
+ {
+-    g_autoptr(GDBusConnection) conn = NULL;
+-    QTestState *qts = NULL;
+-    TestDBusConsoleRegister test = { 0 };
+-    gint64 end;
+-
+-    test_setup(&qts, &conn);
+-    test_dbus_console_register(qts, conn, &test);
+-
+     /* VGA text mode, 80x25 cells of 9x16 pixels: 720x400 */
+     qtest_outb(qts, 0x3c2, 0x67);       /* CRTC at 0x3d4 */
+     vga_crtc_write(qts, 0x01, 0x4f);    /* 80 columns */
+@@ -415,6 +409,47 @@ test_dbus_display_text_resize(void)
+     vga_crtc_write(qts, 0x13, 0x28);    /* 80 characters per row */
+     qtest_inb(qts, 0x3da);              /* attribute controller to index */
+     qtest_outb(qts, 0x3c0, 0x20);       /* display on */
++}
++
++static void
++test_dbus_display_console(const void *data)
++{
++    g_autoptr(GDBusConnection) conn = NULL;
++    QTestState *qts = NULL;
++    TestDBusConsoleRegister test = { 0, .with_map = GPOINTER_TO_INT(data) };
++
++    test_setup(&qts, &conn);
++    test_dbus_console_register(qts, conn, &test);
++
++    if (test.listener_conn) {
++        gint64 end = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
++
++        g_assert_true(test.disabled);
++        g_assert_false(test.saw_scanout);
++        vga_setup_text_mode(qts);
++        while (!test.saw_scanout && g_get_monotonic_time() < end) {
++            test_dbus_console_turn(10);
++        }
++        g_assert_true(test.saw_scanout);
++    }
++
++    test_dbus_console_cleanup(&test);
++    g_clear_object(&conn);
++    qtest_quit(qts);
++}
++
++static void
++test_dbus_display_text_resize(void)
++{
++    g_autoptr(GDBusConnection) conn = NULL;
++    QTestState *qts = NULL;
++    TestDBusConsoleRegister test = { 0 };
++    gint64 end;
++
++    test_setup(&qts, &conn);
++    test_dbus_console_register(qts, conn, &test);
++
++    vga_setup_text_mode(qts);
+     test_dbus_console_settle(&test);
+
+     /*
 diff --git a/ui/dbus-listener.c b/ui/dbus-listener.c
-index 5c0c289..7456757 100644
+index 26ed84d..71fe3cd 100644
 --- a/ui/dbus-listener.c
 +++ b/ui/dbus-listener.c
-@@ -116,6 +116,19 @@ static void ddl_discard_cursor_messages(DBusDisplayListener *ddl)
+@@ -118,16 +118,30 @@ static void ddl_discard_cursor_messages(DBusDisplayListener *ddl)
      g_atomic_int_set(&ddl->cursor_serial_to_discard, serial);
  }
- 
-+/*
-+ * A placeholder surface ("Display output is not active.", "Guest has not
-+ * initialized the display (yet).") is no output of the guest: tell the
-+ * client the output is off rather than send it as the guest's picture.
-+ */
-+static void ddl_disable_placeholder(DBusDisplayListener *ddl)
+
++static void ddl_disable(DBusDisplayListener *ddl)
 +{
 +    ddl_discard_display_messages(ddl);
 +
@@ -49,35 +192,53 @@ index 5c0c289..7456757 100644
  #ifdef CONFIG_OPENGL
  static void dbus_scanout_disable(DisplayChangeListener *dcl)
  {
-@@ -750,6 +763,15 @@ static void dbus_gl_refresh(DisplayChangeListener *dcl)
+     DBusDisplayListener *ddl = container_of(dcl, DBusDisplayListener, dcl);
+
+     ddl->scanout_dmabuf = NULL;
+-    ddl_discard_display_messages(ddl);
++    ddl_disable(ddl);
++}
+
+-    qemu_dbus_display1_listener_call_disable(
+-        ddl->proxy, G_DBUS_CALL_FLAGS_NONE, -1, NULL, NULL, NULL);
++static void ddl_clear_gl_damage(DBusDisplayListener *ddl)
++{
++#ifdef CONFIG_PIXMAN
++    pixman_region32_clear(&ddl->gl_damage);
++#else
++    ddl->gl_damage = 0;
++#endif
+ }
+
+ #ifdef WIN32
+@@ -748,6 +762,11 @@ static void dbus_gl_refresh(DisplayChangeListener *dcl)
          return;
      }
- 
+
 +    if (surface_is_placeholder(ddl->ds)) {
-+#ifdef CONFIG_PIXMAN
-+        pixman_region32_clear(&ddl->gl_damage);
-+#else
-+        ddl->gl_damage = 0;
-+#endif
++        ddl_clear_gl_damage(ddl);
 +        return;
 +    }
 +
  #ifdef CONFIG_PIXMAN
      int n_rects = pixman_region32_n_rects(&ddl->gl_damage);
- 
-@@ -859,6 +881,10 @@ static void dbus_gfx_update(DisplayChangeListener *dcl,
- 
+
+@@ -858,6 +877,10 @@ static void dbus_gfx_update(DisplayChangeListener *dcl,
+
      assert(ddl->ds);
- 
+
 +    if (surface_is_placeholder(ddl->ds)) {
 +        return;
 +    }
 +
      trace_dbus_update(x, y, w, h);
- 
+
      if (dbus_scanout_map(ddl)) {
-@@ -895,7 +921,9 @@ static void dbus_gl_gfx_switch(DisplayChangeListener *dcl,
- 
+@@ -894,9 +917,12 @@ static void dbus_gl_gfx_switch(DisplayChangeListener *dcl,
+
+     trace_dbus_gl_gfx_switch(new_surface);
+
++    ddl_clear_gl_damage(ddl);
      ddl->ds = new_surface;
      ddl->ds_share = SHARE_KIND_NONE;
 -    if (ddl->ds) {
@@ -86,16 +247,16 @@ index 5c0c289..7456757 100644
 +    } else if (ddl->ds) {
          int width = surface_width(ddl->ds);
          int height = surface_height(ddl->ds);
- 
-@@ -913,6 +941,9 @@ static void dbus_gfx_switch(DisplayChangeListener *dcl,
- 
+
+@@ -915,6 +941,9 @@ static void dbus_gfx_switch(DisplayChangeListener *dcl,
      ddl->ds = new_surface;
      ddl->ds_share = SHARE_KIND_NONE;
+     ddl->ds_scanout_pending = true;
 +    if (ddl->ds && surface_is_placeholder(ddl->ds)) {
-+        ddl_disable_placeholder(ddl);
++        ddl_disable(ddl);
 +    }
  }
- 
+
  static void dbus_mouse_set(DisplayChangeListener *dcl,
 -- 
 2.52.1
