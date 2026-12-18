@@ -6,10 +6,8 @@ peer-to-peer D-Bus session on it and one versioned interface per feature. The cr
 interfaces as [zbus](https://crates.io/crates/zbus) proxies, documented method by method: the
 host uses them to call the agent, and the agent uses them to call the host back.
 
-Known agents, both under the GPL version 3:
-[qdw-agent-win](https://github.com/ameleo/qdw-agent-win) for Windows
-guests, and [qdw-agent-linux](https://github.com/ameleo/qdw-agent-linux)
-for Linux guests.
+Known agents: [qdw-agent](https://github.com/ameleo/qdw-agent), for Windows and Linux guests, under
+the GPL version 3.
 
 ## QEMU setup
 

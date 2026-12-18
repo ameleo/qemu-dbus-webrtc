@@ -70,7 +70,8 @@ The server's modules:
 | `host` | Accounts, the server's certificate, the connection broker and the host's attested certificate |
 | `metrics` | The metrics and their `/metrics` endpoint |
 
-The native client lives in a separate repository and implements the same protocol.
+The native client, [qdw-client](https://github.com/ameleo/qdw-client), lives in a separate
+repository and implements the same protocol.
 
 ## VMs
 
