@@ -458,16 +458,15 @@ impl Peer {
             .send(Command::Send(channel, message, Some(held)));
     }
 
-    /// What the client reports of its reception is logged as it comes, at debug level.
-    pub fn report_reception(&self) {}
-
-    pub fn apply_answer(&self, sdp: &str) -> Result<()> {
+    /// The client's answer to the last offer. The peer's task applies it: an answer it cannot
+    /// parse or accept ends the session there.
+    pub fn apply_answer(&self, sdp: &str) {
         let _ = self.commands.send(Command::Answer(sdp.to_owned()));
-        Ok(())
     }
 
-    /// A candidate of the client: str0m takes it for the whole bundle, whatever its m-line.
-    pub fn add_ice_candidate(&self, _mline_index: u32, candidate: &str) {
+    /// A candidate of the client: str0m takes it for the whole bundle, so its m-line does not
+    /// matter.
+    pub fn add_ice_candidate(&self, candidate: &str) {
         let _ = self.commands.send(Command::Candidate(candidate.to_owned()));
     }
 }
@@ -1371,8 +1370,8 @@ mod tests {
             .sdp_api()
             .accept_offer(str0m::change::SdpOffer::from_sdp_string(&offer).unwrap())
             .unwrap();
-        peer.apply_answer(&answer.to_sdp_string()).unwrap();
-        peer.add_ice_candidate(0, &candidate.to_sdp_string());
+        peer.apply_answer(&answer.to_sdp_string());
+        peer.add_ice_candidate(&candidate.to_sdp_string());
 
         // Frames flow from the start: those before the connection are lost.
         let feeder = std::thread::spawn({
@@ -1536,8 +1535,8 @@ mod tests {
             .sdp_api()
             .accept_offer(str0m::change::SdpOffer::from_sdp_string(offer).unwrap())
             .unwrap();
-        peer.apply_answer(&answer.to_sdp_string()).unwrap();
-        peer.add_ice_candidate(0, &candidate.to_sdp_string());
+        peer.apply_answer(&answer.to_sdp_string());
+        peer.add_ice_candidate(&candidate.to_sdp_string());
         let mut buffer = vec![0; 2048];
         let mut video = 0;
         let deadline = Instant::now() + Duration::from_secs(10);
