@@ -420,10 +420,9 @@ async fn start_in(
     let mut sizes: HashMap<u32, (u32, u32)> = HashMap::new();
     // The framebuffers QEMU copies in its calls rather than share, by console.
     let mut copies: HashMap<u32, copied::Copied> = HashMap::new();
-    // An update that comes sooner than the encoder's frame interval after the last frame is
-    // not dropped:
-    // the console waits in `due`, and its latest framebuffer is encoded as soon as the frame
-    // rate allows, so the last picture always goes out.
+    // An update that comes before the encoder's next frame slot is not dropped:
+    // the console waits in `due`, and its latest framebuffer is encoded at that slot,
+    // so the last picture always goes out.
     let mut due: std::collections::HashSet<u32> = std::collections::HashSet::new();
     // Consoles with a new framebuffer not encoded yet. A scanout comes with its full content,
     // so it is encoded on its own, but only once no other event is waiting: when a listener
@@ -444,11 +443,9 @@ async fn start_in(
         let next_due = due
             .iter()
             .map(|console| {
-                encoders.get(console).map_or(Duration::ZERO, |encoder| {
-                    encoder
-                        .frame_interval()
-                        .saturating_sub(encoder.since_last_frame())
-                })
+                encoders
+                    .get(console)
+                    .map_or(Duration::ZERO, Encoder::until_next_frame)
             })
             .min();
         let event = tokio::select! {
@@ -834,7 +831,7 @@ async fn start_in(
             if wanted(console)
                 && let Some(encoder) = encoders.get(&console)
             {
-                if encoder.since_last_frame() < encoder.frame_interval() {
+                if !encoder.until_next_frame().is_zero() {
                     due.insert(console);
                 } else if let Err(e) = encoder.frame() {
                     warn!(console, error = %e, "frame not encoded");
