@@ -31,7 +31,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use super::usbredir::{
-    MAX_PACKET, OUR_CAPS, Packet, encode, hello, packet, status, string_descriptor, take_packets,
+    ControlTransfer, MAX_PACKET, OUR_CAPS, Packet, bulk_header, common_answer, encode, hello,
+    packet, short_control_answer, status, string_descriptor, take_packets,
 };
 use anyhow::{Result, bail};
 use qdw_video_vaapi::H264Decoder;
@@ -638,6 +639,9 @@ impl Device {
 
     /// A packet of the usb-guest: the packets to answer it with.
     fn packet(&mut self, packet: Packet) -> Result<Vec<Vec<u8>>> {
+        if let Some((kind, answer)) = common_answer(packet.kind, &packet.body, self.configuration) {
+            return Ok(vec![self.out(kind, packet.id, &answer)]);
+        }
         let id = packet.id;
         let body = packet.body;
         let byte = |i: usize| body.get(i).copied().unwrap_or(0);
@@ -667,11 +671,6 @@ impl Device {
                 ));
                 out
             }
-            packet::GET_CONFIGURATION => vec![self.out(
-                packet::CONFIGURATION_STATUS,
-                id,
-                &[status::SUCCESS, self.configuration],
-            )],
             packet::SET_ALT_SETTING => {
                 let (interface, alt) = (byte(0), byte(1));
                 if interface == 1 {
@@ -686,26 +685,6 @@ impl Device {
                 let status = if ok { status::SUCCESS } else { status::STALL };
                 out.push(self.out(packet::ALT_SETTING_STATUS, id, &[status, interface, 0]));
                 out
-            }
-            packet::GET_ALT_SETTING => {
-                vec![self.out(
-                    packet::ALT_SETTING_STATUS,
-                    id,
-                    &[status::SUCCESS, byte(0), 0],
-                )]
-            }
-            packet::START_ISO_STREAM | packet::STOP_ISO_STREAM => {
-                vec![self.out(packet::ISO_STREAM_STATUS, id, &[status::INVAL, byte(0)])]
-            }
-            packet::START_INTERRUPT_RECEIVING | packet::STOP_INTERRUPT_RECEIVING => vec![self.out(
-                packet::INTERRUPT_RECEIVING_STATUS,
-                id,
-                &[status::INVAL, byte(0)],
-            )],
-            packet::ALLOC_BULK_STREAMS | packet::FREE_BULK_STREAMS => {
-                let mut reply = body.get(..4).unwrap_or(&[0; 4]).to_vec();
-                reply.extend_from_slice(&[0, 0, 0, 0, status::INVAL]);
-                vec![self.out(packet::BULK_STREAMS_STATUS, id, &reply)]
             }
             packet::CANCEL_DATA_PACKET => match self.requests.iter().position(|r| r.id == id) {
                 Some(at) => {
@@ -744,11 +723,7 @@ impl Device {
     }
 
     fn bulk_reply_on(&self, endpoint: u8, id: u64, status: u8, data: &[u8]) -> Vec<u8> {
-        let length = data.len() as u32;
-        let mut body = vec![endpoint, status];
-        body.extend_from_slice(&(length as u16).to_le_bytes());
-        body.extend_from_slice(&0u32.to_le_bytes());
-        body.extend_from_slice(&((length >> 16) as u16).to_le_bytes());
+        let mut body = bulk_header(endpoint, status, data.len());
         body.extend_from_slice(data);
         self.out(packet::BULK_PACKET, id, &body)
     }
@@ -756,55 +731,33 @@ impl Device {
     /// A control transfer: its answer, the same header with a status and a length, and the
     /// data read for an IN transfer.
     fn control(&mut self, id: u64, body: &[u8]) -> Vec<u8> {
-        if body.len() < 10 {
-            let mut header = body.to_vec();
-            header.resize(10, 0);
-            header[3] = status::INVAL;
-            return self.out(packet::CONTROL_PACKET, id, &header);
-        }
-        let (request, request_type) = (body[1], body[2]);
-        let value = u16::from_le_bytes([body[4], body[5]]);
-        let index = u16::from_le_bytes([body[6], body[7]]);
-        let length = usize::from(u16::from_le_bytes([body[8], body[9]]));
-        let data = &body[10..];
-        let answer: Result<Vec<u8>, u8> = if request_type & 0x80 != 0 {
+        let Some(transfer) = ControlTransfer::parse(body) else {
+            return self.out(packet::CONTROL_PACKET, id, &short_control_answer(body));
+        };
+        let ControlTransfer {
+            request_type,
+            request,
+            value,
+            index,
+            ..
+        } = transfer;
+        let answer: Result<Vec<u8>, u8> = if transfer.is_in() {
             self.control_in(request_type, request, value, index)
-                .map(|mut d| {
-                    d.truncate(length);
-                    d
-                })
         } else {
-            self.control_out(request_type, request, value, index, data)
+            self.control_out(request_type, request, value, index, transfer.data)
                 .map(|()| Vec::new())
         };
         // A class request sets the request error code control, success included.
         if request_type & 0x60 == 0x20 {
             self.request_error = *answer.as_ref().err().unwrap_or(&0);
         }
-        let mut header = body[..10].to_vec();
-        match &answer {
-            Ok(read) => {
-                header[3] = status::SUCCESS;
-                let written = if request_type & 0x80 != 0 {
-                    read.len()
-                } else {
-                    data.len()
-                };
-                header[8..10].copy_from_slice(&(written as u16).to_le_bytes());
-            }
-            Err(code) => {
-                debug!(
-                    request_type,
-                    request, value, index, code, "control transfer stalled"
-                );
-                header[3] = status::STALL;
-                header[8..10].copy_from_slice(&0u16.to_le_bytes());
-            }
+        if let Err(code) = answer {
+            debug!(
+                request_type,
+                request, value, index, code, "control transfer stalled"
+            );
         }
-        if let Ok(read) = answer {
-            header.extend_from_slice(&read);
-        }
-        self.out(packet::CONTROL_PACKET, id, &header)
+        self.out(packet::CONTROL_PACKET, id, &transfer.answer(answer.ok()))
     }
 
     fn control_in(
@@ -1929,5 +1882,71 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0][12 + 1], status::CANCELLED);
         assert!(device.requests.is_empty());
+    }
+
+    /// The answers to the packets every device handles alike, byte for byte: a change of the
+    /// shared framing in usbredir shows here.
+    #[test]
+    fn common_packets_answer_byte_for_byte() {
+        let mut device = Device::new("cam".into(), "1".into(), sizes(), Vec::new(), false);
+        let control = |request_type: u8, request: u8, value: u16, length: u16, data: &[u8]| {
+            let mut body = vec![0, request, request_type, 0];
+            body.extend_from_slice(&value.to_le_bytes());
+            body.extend_from_slice(&0u16.to_le_bytes());
+            body.extend_from_slice(&length.to_le_bytes());
+            body.extend_from_slice(data);
+            body
+        };
+        let packets = [
+            (packet::GET_CONFIGURATION, vec![]),
+            (packet::GET_ALT_SETTING, vec![1]),
+            (packet::START_ISO_STREAM, vec![0x81, 0, 0]),
+            (packet::STOP_INTERRUPT_RECEIVING, vec![0x82]),
+            (packet::ALLOC_BULK_STREAMS, vec![1, 2, 3, 4, 5]),
+            (packet::FREE_BULK_STREAMS, vec![]),
+            (packet::CONTROL_PACKET, vec![0, 6]),
+            // The device descriptor, cut to 8 bytes.
+            (packet::CONTROL_PACKET, control(0x80, 6, 0x0100, 8, &[])),
+            // The languages.
+            (packet::CONTROL_PACKET, control(0x80, 6, 0x0300, 255, &[])),
+            (packet::CONTROL_PACKET, control(0x80, 6, 0x7700, 64, &[])),
+            (packet::CONTROL_PACKET, control(0x00, 1, 0, 3, &[1, 2, 3])),
+            (packet::CONTROL_PACKET, control(0x40, 9, 0, 0, &[])),
+            (packet::BULK_PACKET, vec![0x05, 0, 4, 0, 0, 0, 0, 0, 1, 0]),
+        ];
+        let mut answers = Vec::new();
+        for (id, (kind, body)) in packets.into_iter().enumerate() {
+            for answer in device
+                .packet(Packet {
+                    kind,
+                    id: id as u64,
+                    body,
+                })
+                .unwrap()
+            {
+                answers.push(
+                    answer
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>(),
+                );
+            }
+        }
+        let expected = [
+            "0800000002000000000000000000",
+            "0b0000000300000001000000000100",
+            "0e00000002000000020000000281",
+            "1100000002000000030000000282",
+            "140000000900000004000000010203040000000002",
+            "140000000900000005000000000000000000000002",
+            "640000000a0000000600000000060002000000000000",
+            "6400000012000000070000000006800000010000080012010002ef020140",
+            "640000000e000000080000000006800000030000040004030904",
+            "640000000a0000000900000000068004007700000000",
+            "640000000a0000000a00000000010000000000000300",
+            "640000000a0000000b00000000094004000000000000",
+            "650000000a0000000c00000005040000000000000000",
+        ];
+        assert_eq!(answers, expected);
     }
 }
