@@ -12,7 +12,7 @@ Command-line options override the file.
 | `--codec av1\|vp9\|hevc` | Video codec |
 | `--chroma 420\|444` | Chroma subsampling (VP9 and HEVC) |
 | `--software` | Encode on the CPU (VP9) |
-| `--bitrate <kbit/s>` | Maximum bitrate |
+| `--bitrate <kbit/s>` | Maximum bitrate off the host's own networks (`[bitrate] max`) |
 | `--listen <address:port>` | Listening address |
 | `--tls <cert.pem> <key.pem>` | Certificate and key, unless set in the file |
 | `--record <path prefix>` | Record each screen's stream to a file |

@@ -3,6 +3,24 @@
 What each release brings. The packages are on the
 [releases page](https://github.com/ameleo/qemu-dbus-webrtc/releases).
 
+## Unreleased
+
+### Changed
+
+- **A client on the host's own network goes up to the codec's highest level.** `[bitrate] max`
+  now bounds the clients off the host's networks only. A client whose media do not go through
+  a relay, at an address in the network of one of the host's interfaces (same IPv4 subnet or
+  IPv6 prefix), may go up to 160 Mbit/s in AV1, 240 Mbit/s in HEVC, 480 Mbit/s in HEVC 4:4:4
+  or VP9. The AV1 and HEVC streams therefore say the codec's highest level, which a decoder
+  must take: the native Windows client and Chrome's web client decode them; other decoders
+  are UNTESTED.
+
+### Fixed
+
+- **A maximum bitrate beyond the codec's highest level no longer blanks the screen** (qdw-video
+  0.3.1): the encoder refused to open, at 200 Mbit/s in AV1 or 500 Mbit/s in HEVC 4:4:4; the
+  bitrate is now brought down to the codec's ceiling.
+
 ## 0.11.0 — 2026-12-21
 
 Each screen's frame rate is a setting, up to 240 frames a second, and the guest is asked for

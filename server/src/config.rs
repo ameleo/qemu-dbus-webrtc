@@ -434,7 +434,13 @@ pub fn parse(args: Vec<String>) -> Result<Config> {
     }
     let max = max_bitrate.unwrap_or(MAX_BITRATE).max(min);
     let start = bitrate.start.unwrap_or(START_BITRATE).clamp(min, max);
-    let bitrates = transport::Bitrates { min, start, max };
+    // The LAN's bound is the codec's, known once the codec is settled (`main`).
+    let bitrates = transport::Bitrates {
+        min,
+        start,
+        max,
+        lan: max,
+    };
 
     // A host with a broker serves its VMs through it only: the broker is the deployment's one
     // entry point (its bastion). Nothing that opens the host's own pages, nor a relay of the
