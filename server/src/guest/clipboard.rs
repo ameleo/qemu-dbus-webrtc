@@ -431,6 +431,69 @@ struct Waiting<R> {
     most: usize,
 }
 
+/// A piece of the viewer's answer to a request.
+struct Piece<'a> {
+    id: u32,
+    data: &'a [u8],
+    last: bool,
+    /// The viewer could not answer: what came is dropped.
+    failed: bool,
+}
+
+/// What a piece of an answer did to its request.
+enum Received<R> {
+    /// No such request: none was made, or the guest gave it up.
+    Unknown,
+    /// More is to come.
+    Partial,
+    /// Refused, and answered with nothing: the viewer failed, gave more than asked, or its
+    /// answers would take more than `WAITING_BUDGET`.
+    Refused,
+    /// The request, answered whole, taken out of the requests waiting.
+    Whole(Waiting<R>),
+}
+
+/// Take `piece` for its request among `requests`, counting what it adds to `waiting_bytes`:
+/// a request that ends, answered whole or refused, leaves the requests waiting and gives back
+/// the bytes it held. `what` the request is, for the logs.
+fn receive<T>(
+    requests: &mut HashMap<u32, Waiting<oneshot::Sender<Option<T>>>>,
+    waiting_bytes: &mut usize,
+    piece: Piece,
+    what: &str,
+) -> Received<oneshot::Sender<Option<T>>> {
+    let id = piece.id;
+    let Some(waiting) = requests.get_mut(&id) else {
+        return Received::Unknown;
+    };
+    let fits = match waiting_bytes.checked_add(piece.data.len()) {
+        Some(total) if total <= WAITING_BUDGET => {
+            *waiting_bytes = total;
+            waiting.received.extend_from_slice(piece.data);
+            true
+        }
+        _ => false,
+    };
+    let refused = piece.failed || !fits || waiting.received.len() > waiting.most;
+    if !refused && !piece.last {
+        return Received::Partial;
+    }
+    let Some(waiting) = requests.remove(&id) else {
+        return Received::Unknown;
+    };
+    *waiting_bytes -= waiting.received.len();
+    if !refused {
+        return Received::Whole(waiting);
+    }
+    if !fits {
+        warn!(id, "{what} refused: the viewer's answers take too much");
+    } else if !piece.failed {
+        warn!(id, "{what} refused: the viewer gave more than asked");
+    }
+    let _ = waiting.reply.send(None);
+    Received::Refused
+}
+
 /// A message to the client, with what it holds of its viewer's `READ_BUDGET` until the data
 /// channel takes it.
 pub type Held = (Vec<u8>, Option<OwnedSemaphorePermit>);
@@ -521,17 +584,6 @@ impl ViewerClipboard {
             keep
         });
         self.waiting_bytes -= freed;
-    }
-
-    /// Whether `bytes` more of an answer fit `WAITING_BUDGET`; counted if they do.
-    fn take_waiting(&mut self, bytes: usize) -> bool {
-        match self.waiting_bytes.checked_add(bytes) {
-            Some(total) if total <= WAITING_BUDGET => {
-                self.waiting_bytes = total;
-                true
-            }
-            _ => false,
-        }
     }
 
     /// The guest asks for what this viewer copied: ask the client.
@@ -725,26 +777,18 @@ impl ViewerClipboard {
             }) => {
                 // A request the guest gave up is forgotten, and what still comes for it with it.
                 self.forget_abandoned();
-                if !self.data.contains_key(&id) {
-                    return Ok(Vec::new());
-                }
-                let fits = self.take_waiting(data.len());
-                let Some(waiting) = self.data.get_mut(&id) else {
-                    return Ok(Vec::new());
-                };
-                if fits {
-                    waiting.received.extend_from_slice(&data);
-                }
-                if !fits || waiting.received.len() > waiting.most {
-                    if !fits {
-                        warn!(id, "paste refused: the viewer's answers take too much");
-                    }
-                    if let Some(waiting) = self.data.remove(&id) {
-                        self.waiting_bytes -= waiting.received.len();
-                        let _ = waiting.reply.send(None);
-                    }
-                } else if last && let Some(waiting) = self.data.remove(&id) {
-                    self.waiting_bytes -= waiting.received.len();
+                let received = receive(
+                    &mut self.data,
+                    &mut self.waiting_bytes,
+                    Piece {
+                        id,
+                        data: &data,
+                        last,
+                        failed: false,
+                    },
+                    "paste",
+                );
+                if let Received::Whole(waiting) = received {
                     let converted = client_data(&mime, waiting.received);
                     if let Some((_, _, Some(kept))) = &converted {
                         self.file_index = Some(kept.clone());
@@ -770,36 +814,31 @@ impl ViewerClipboard {
                     "file answer from the viewer"
                 );
                 self.forget_abandoned();
-                if !self.files.contains_key(&id) {
-                    debug!(id, "file answer to no request, or to one the guest gave up");
-                    return Ok(Vec::new());
-                }
-                let fits = self.take_waiting(data.len());
-                let Some(waiting) = self.files.get_mut(&id) else {
-                    return Ok(Vec::new());
-                };
-                if fits {
-                    waiting.received.extend_from_slice(&data);
-                }
-                if failed || !fits || waiting.received.len() > waiting.most {
-                    if !fits {
-                        warn!(id, "file read refused: the viewer's answers take too much");
-                    } else if !failed {
-                        warn!(id, "the viewer gave more than asked: refused");
+                let received = receive(
+                    &mut self.files,
+                    &mut self.waiting_bytes,
+                    Piece {
+                        id,
+                        data: &data,
+                        last,
+                        failed,
+                    },
+                    "file read",
+                );
+                match received {
+                    Received::Unknown => {
+                        debug!(id, "file answer to no request, or to one the guest gave up");
                     }
-                    if let Some(waiting) = self.files.remove(&id) {
-                        self.waiting_bytes -= waiting.received.len();
-                        let _ = waiting.reply.send(None);
+                    Received::Whole(waiting) => {
+                        // A size goes to the agent as 8 bytes, little endian.
+                        let answer = if waiting.size {
+                            size.to_le_bytes().to_vec()
+                        } else {
+                            waiting.received
+                        };
+                        let _ = waiting.reply.send(Some(answer));
                     }
-                } else if last && let Some(waiting) = self.files.remove(&id) {
-                    self.waiting_bytes -= waiting.received.len();
-                    // A size goes to the agent as 8 bytes, little endian.
-                    let answer = if waiting.size {
-                        size.to_le_bytes().to_vec()
-                    } else {
-                        waiting.received
-                    };
-                    let _ = waiting.reply.send(Some(answer));
+                    Received::Partial | Received::Refused => {}
                 }
             }
         }
@@ -1390,6 +1429,97 @@ mod tests {
         give(&mut viewer, id, vec![0], true).await;
         assert_eq!(answer.await.unwrap(), None);
         assert_eq!(viewer.waiting_bytes, WAITING_BUDGET);
+    }
+
+    /// Where the guest gets a viewer's file answer.
+    type Read = oneshot::Receiver<Option<Vec<u8>>>;
+
+    /// The guest asks this viewer for its first file's size, or `length` bytes of it: the
+    /// request's id, and where the answer comes.
+    fn read_file(viewer: &mut ViewerClipboard, size: bool, length: u32) -> (u32, Read) {
+        viewer.file_index.get_or_insert_with(|| vec![0]);
+        let (reply, answer) = oneshot::channel();
+        let id = viewer.next_request;
+        let request = FilePiece {
+            index: 0,
+            size,
+            offset: 0,
+            length,
+            clip_data_id: None,
+        };
+        viewer.host_call(HostCall::File { request, reply });
+        (id, answer)
+    }
+
+    /// A piece of the viewer's file answer.
+    async fn give_file(
+        viewer: &mut ViewerClipboard,
+        id: u32,
+        data: Vec<u8>,
+        size: u64,
+        last: bool,
+        failed: bool,
+    ) {
+        let message = encode(Message::FileData(ClipboardFileData {
+            id,
+            size,
+            data,
+            last,
+            failed,
+        }));
+        viewer.message(&message).await.unwrap();
+    }
+
+    /// Every way a file answer ends gives back the bytes it held: taken whole, failed, longer
+    /// than asked, beyond the budget, given up by the guest.
+    #[tokio::test]
+    async fn file_answers_give_their_bytes_back() {
+        let mut viewer = viewer();
+        // Taken whole, in two pieces.
+        let (id, mut answer) = read_file(&mut viewer, false, 8);
+        give_file(&mut viewer, id, vec![1; 4], 0, false, false).await;
+        assert_eq!(viewer.waiting_bytes, 4);
+        give_file(&mut viewer, id, vec![2; 4], 0, true, false).await;
+        assert_eq!(answer.try_recv().unwrap(), Some([[1; 4], [2; 4]].concat()));
+        assert_eq!(viewer.waiting_bytes, 0);
+        // A size: 8 bytes, little endian.
+        let (id, mut answer) = read_file(&mut viewer, true, 0);
+        give_file(&mut viewer, id, Vec::new(), 1234, true, false).await;
+        assert_eq!(
+            answer.try_recv().unwrap(),
+            Some(1234u64.to_le_bytes().to_vec())
+        );
+        assert_eq!(viewer.waiting_bytes, 0);
+        // Failed after a piece.
+        let (id, mut answer) = read_file(&mut viewer, false, 8);
+        give_file(&mut viewer, id, vec![1; 4], 0, false, false).await;
+        give_file(&mut viewer, id, Vec::new(), 0, true, true).await;
+        assert_eq!(answer.try_recv().unwrap(), None);
+        assert_eq!(viewer.waiting_bytes, 0);
+        // Longer than asked, over two pieces.
+        let (id, mut answer) = read_file(&mut viewer, false, 4);
+        give_file(&mut viewer, id, vec![1; 3], 0, false, false).await;
+        give_file(&mut viewer, id, vec![1; 2], 0, true, false).await;
+        assert_eq!(answer.try_recv().unwrap(), None);
+        assert_eq!(viewer.waiting_bytes, 0);
+        // Beyond the budget, which two pastes fill but for 2 bytes.
+        let (first, _first) = paste(&mut viewer);
+        let (second, _second) = paste(&mut viewer);
+        give(&mut viewer, first, vec![0; MAX_CLIPBOARD], false).await;
+        give(&mut viewer, second, vec![0; MAX_CLIPBOARD - 2], false).await;
+        let (id, mut answer) = read_file(&mut viewer, false, 8);
+        give_file(&mut viewer, id, vec![1], 0, false, false).await;
+        assert_eq!(viewer.waiting_bytes, WAITING_BUDGET - 1);
+        give_file(&mut viewer, id, vec![1; 2], 0, true, false).await;
+        assert_eq!(answer.try_recv().unwrap(), None);
+        assert_eq!(viewer.waiting_bytes, WAITING_BUDGET - 2);
+        // Given up by the guest: its bytes go with the next message.
+        let (id, answer) = read_file(&mut viewer, false, 8);
+        give_file(&mut viewer, id, vec![1], 0, false, false).await;
+        drop(answer);
+        give_file(&mut viewer, id, vec![1], 0, true, false).await;
+        assert!(viewer.files.is_empty());
+        assert_eq!(viewer.waiting_bytes, WAITING_BUDGET - 2);
     }
 
     /// The entries of a file list are counted as prost would decode them, without decoding.
