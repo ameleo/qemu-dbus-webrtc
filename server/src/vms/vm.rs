@@ -497,9 +497,11 @@ async fn start_in(
                     share(&encoders, &sizes, &in_use, &in_layout, settings.bitrate);
                 }
                 // A frame pushed just after a tick is a bit less than one interval old at the
-                // next one: hence the margin, or every other tick would be skipped.
+                // next one: hence the margin, or every other tick would be skipped. No more
+                // often than the frame rate either, below 4 frames a second.
                 for (console, encoder) in &encoders {
-                    if watched(*console) && encoder.since_last_frame() >= STILL_FRAME_INTERVAL.mul_f32(0.8)
+                    let still_after = STILL_FRAME_INTERVAL.mul_f32(0.8).max(encoder.frame_interval());
+                    if watched(*console) && encoder.since_last_frame() >= still_after
                         && let Err(e) = encoder.frame()
                     {
                         warn!(console, error = %e, "still frame not encoded");

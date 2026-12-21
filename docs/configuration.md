@@ -232,6 +232,11 @@ default. The server also asks QEMU for that refresh rate for each guest screen
 as often. A QEMU without that interface gets the screen's size only (`SetUIInfo`), and its guest
 stays at QEMU's 75 Hz. The guest must take the EDID's preferred mode: GNOME on virgl does.
 
+HEVC streams are at most at level 6.2, which allows 4,278,190,080 luma samples a second
+(H.265, table A.8): a screen of 7680x4320 or more at more than about 128 frames a second is
+beyond it, and the encoder refuses it, so that screen shows nothing. 3440x1440 and 3840x2160 stay
+within it up to 240.
+
 The encoder must keep up. Measured on an Arc A380, HEVC 4:4:4 at 3440x1440 and 120 Hz: the guest
 drew 117 to 120 frames a second, and some 111 were encoded, at 8 ms each, against 8.3 ms a frame
 has at that rate.
