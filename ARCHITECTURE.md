@@ -398,7 +398,18 @@ congestion control feedback. GCC also paces the packets and probes up to the max
 | Video bitrate | 85 % of the controlling client's estimate, minus the audio |
 | Minimum | 4 Mbit/s |
 | Start | 10 Mbit/s |
-| Maximum | 30 Mbit/s (`--bitrate`) |
+| Maximum | 30 Mbit/s (`--bitrate`); on the host's own networks, the codec's highest level |
+
+A client is on the host's own networks when its media do not go through a relay and its
+address is in the network of one of the host's interfaces: the same IPv4 subnet or IPv6
+prefix, whatever the kind of its ICE candidate (a client of the host's /64 often comes with a
+global IPv6 address, or as a peer reflexive candidate). There the estimate may go up to the
+codec's highest level in the Main tier: 160 Mbit/s in AV1, 240 Mbit/s in HEVC, 480 Mbit/s in
+HEVC 4:4:4, and 480 Mbit/s in VP9, whose streams say no level (the WebM project's level 6.2,
+a convention). The encoders open with that
+bound, so the streams' level allows it. The session takes the bound of its path from the first
+statistics on (every 5 s), and the maximum until then; a client on another site, even at a
+private address, keeps the maximum, as nothing tells its link's capacity.
 
 The bitrate is shared by all viewers. When an encoder runs ahead of its bitrate, a leaky-bucket
 frame dropper skips frames rather than letting the sender's queue grow. Bitrate changes apply on

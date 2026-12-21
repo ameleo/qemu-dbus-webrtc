@@ -2311,13 +2311,13 @@ dependencies = [
 
 [[package]]
 name = "qdw-video"
-version = "0.3.0"
-source = "git+https://github.com/ameleo/qdw-video?tag=v0.3.0#0da3227fb5bc509d09027967df3db2f7b20159df"
+version = "0.3.1"
+source = "git+https://github.com/ameleo/qdw-video?tag=v0.3.1#846f9330a0666820ed87dff7aa0e476f4ec80f75"
 
 [[package]]
 name = "qdw-video-software"
-version = "0.3.0"
-source = "git+https://github.com/ameleo/qdw-video?tag=v0.3.0#0da3227fb5bc509d09027967df3db2f7b20159df"
+version = "0.3.1"
+source = "git+https://github.com/ameleo/qdw-video?tag=v0.3.1#846f9330a0666820ed87dff7aa0e476f4ec80f75"
 dependencies = [
  "bindgen",
  "pkg-config",
@@ -2326,8 +2326,8 @@ dependencies = [
 
 [[package]]
 name = "qdw-video-vaapi"
-version = "0.3.0"
-source = "git+https://github.com/ameleo/qdw-video?tag=v0.3.0#0da3227fb5bc509d09027967df3db2f7b20159df"
+version = "0.3.1"
+source = "git+https://github.com/ameleo/qdw-video?tag=v0.3.1#846f9330a0666820ed87dff7aa0e476f4ec80f75"
 dependencies = [
  "bindgen",
  "pkg-config",

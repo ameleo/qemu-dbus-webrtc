@@ -89,12 +89,16 @@ impl Channel {
 }
 
 /// The bounds of the bandwidth estimation, in kbit/s: the estimate starts at `start` and stays
-/// within `min` and `max`.
+/// within `min` and `max`, or `lan` on a path within the host's own networks (see
+/// `peer::on_lan`).
 #[derive(Debug, Clone, Copy)]
 pub struct Bitrates {
     pub min: u32,
     pub start: u32,
     pub max: u32,
+    /// The most on the host's own networks: the codec's highest level (see
+    /// `qdw_screen::encode::Settings::codec_ceiling`). Never under `max`.
+    pub lan: u32,
 }
 
 /// How clients reach the host's UDP sockets, beyond its own addresses.

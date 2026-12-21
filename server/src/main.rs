@@ -76,6 +76,15 @@ async fn serve() -> Result<()> {
     if vm.settings.software && !vm.codec_given {
         vm.settings.codec = Codec::Vp9;
     }
+    // On the host's own networks, the codec's highest level bounds the bitrate, not [bitrate]
+    // max; the encoders open with it, so that the stream's level allows it.
+    vm.bitrates.lan = vm.settings.codec_ceiling().max(vm.bitrates.max);
+    vm.settings.max_bitrate = vm.bitrates.lan;
+    info!(
+        wan_kbit_per_second = vm.bitrates.max,
+        lan_kbit_per_second = vm.bitrates.lan,
+        "most video bitrate"
+    );
     // Fail now, saying why, rather than at the first frame.
     gpus::check(&found, &vm.settings)?;
     metrics::video(&vm.settings);

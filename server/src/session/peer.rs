@@ -362,6 +362,8 @@ impl Peer {
             keyframe: Box::new(keyframe),
             paused: paused.clone(),
             bitrates,
+            max: bitrates.max,
+            subnets: host_subnets(),
             estimate: None,
             start: Instant::now(),
             mic,
@@ -580,6 +582,56 @@ pub(crate) fn host_addresses() -> Result<Vec<IpAddr>> {
         .collect())
 }
 
+/// The host's networks: each address of its interfaces, loopback aside, with its prefix
+/// length. None if they cannot be listed: every path is then the WAN's.
+fn host_subnets() -> Vec<(IpAddr, u8)> {
+    match if_addrs::get_if_addrs() {
+        Ok(interfaces) => interfaces
+            .into_iter()
+            .filter(|interface| !interface.is_loopback())
+            .map(|interface| match interface.addr {
+                if_addrs::IfAddr::V4(v4) => (IpAddr::V4(v4.ip), v4.prefixlen),
+                if_addrs::IfAddr::V6(v6) => (IpAddr::V6(v6.ip), v6.prefixlen),
+            })
+            .collect(),
+        Err(e) => {
+            warn!(error = %e, "the host's networks not listed: every path bounded as the WAN's");
+            Vec::new()
+        }
+    }
+}
+
+/// Whether the media take a path within the host's own networks: not through a relay, to a
+/// client address in the network of one of the host's interfaces (the same IPv4 subnet, the
+/// same IPv6 prefix). A client on another site, even at a private address, is not: nothing
+/// tells the link's capacity there.
+fn on_lan(path: Path, subnets: &[(IpAddr, u8)]) -> bool {
+    path.kind != CandidateKind::Relayed
+        && subnets
+            .iter()
+            .any(|&(network, prefix)| same_network(path.remote.ip(), network, prefix))
+}
+
+/// Whether `a` and `b` share their first `prefix` bits (an IPv4-mapped IPv6 address as its
+/// IPv4 address).
+fn same_network(a: IpAddr, b: IpAddr, prefix: u8) -> bool {
+    match (a.to_canonical(), b.to_canonical()) {
+        (IpAddr::V4(a), IpAddr::V4(b)) => {
+            let mask = u32::MAX
+                .checked_shl(32 - u32::from(prefix.min(32)))
+                .unwrap_or(0);
+            u32::from(a) & mask == u32::from(b) & mask
+        }
+        (IpAddr::V6(a), IpAddr::V6(b)) => {
+            let mask = u128::MAX
+                .checked_shl(128 - u32::from(prefix.min(128)))
+                .unwrap_or(0);
+            u128::from(a) & mask == u128::from(b) & mask
+        }
+        _ => false,
+    }
+}
+
 /// The video's fmtp line of the offer, for HEVC: with the parameters str0m does not write
 /// (profile-compatibility-indicator, interop-constraints: see `Codec::hevc_fmtp`).
 fn with_hevc_fmtp(sdp: String, fmtp: HevcFmtp) -> String {
@@ -664,6 +716,11 @@ struct State {
     keyframe: Box<dyn Fn(usize) + Send + Sync>,
     paused: Arc<AtomicBool>,
     bitrates: Bitrates,
+    /// The estimate's bound now, in kbit/s: `bitrates.lan` on a path within the host's own
+    /// networks, `bitrates.max` otherwise and until the path is known.
+    max: u32,
+    /// The host's networks, by an address and its prefix length (`on_lan`).
+    subnets: Vec<(IpAddr, u8)>,
     /// The last estimate given, in kbit/s.
     estimate: Option<u32>,
     /// The origin of the video's RTP timestamps.
@@ -957,6 +1014,32 @@ impl State {
         Ok(false)
     }
 
+    /// Bound the estimate by the path the media take: the LAN's bound within the host's own
+    /// networks, the WAN's otherwise. The estimation probes up to it, and an estimate above
+    /// a lower bound comes down at once.
+    fn bound_to(&mut self, path: Path) {
+        let lan = on_lan(path, &self.subnets);
+        let max = if lan {
+            self.bitrates.lan
+        } else {
+            self.bitrates.max
+        };
+        if max == self.max {
+            return;
+        }
+        self.max = max;
+        info!(lan, max_kbit_per_second = max, "video bitrate bound");
+        self.rtc
+            .bwe()
+            .set_bitrate(Bitrate::ZERO, Bitrate::kbps(u64::from(max)));
+        if let Some(estimate) = self.estimate
+            && estimate > max
+        {
+            self.estimate = Some(max);
+            let _ = self.signals.send(Signal::Estimate(max));
+        }
+    }
+
     fn camera_keyframe(&mut self, mid: &str) {
         let Some(&mid) = self.camera_mids.iter().find(|m| m.to_string() == mid) else {
             return;
@@ -1000,7 +1083,7 @@ impl State {
             }
             Event::EgressBitrateEstimate(BweKind::Twcc { estimate, .. }) => {
                 let kbps = (estimate.as_u64() / 1000) as u32;
-                let kbps = kbps.clamp(self.bitrates.min, self.bitrates.max);
+                let kbps = kbps.clamp(self.bitrates.min, self.max);
                 if self.estimate != Some(kbps) {
                     self.estimate = Some(kbps);
                     let _ = self.signals.send(Signal::Estimate(kbps));
@@ -1063,6 +1146,7 @@ impl State {
                         self.path = Some(path);
                         info!(kind = %path.kind, %remote, "media path");
                         let _ = self.signals.send(Signal::Path(path));
+                        self.bound_to(path);
                     }
                 }
             }
@@ -1267,6 +1351,7 @@ mod tests {
                         min: 1000,
                         start: 2000,
                         max: 4000,
+                        lan: 4000,
                     },
                     udp_ports: None,
                     mux: None,
@@ -1318,6 +1403,7 @@ mod tests {
                     min: 1000,
                     start: 2000,
                     max: 4000,
+                    lan: 4000,
                 },
                 udp_ports: None,
                 mux: None,
@@ -1492,6 +1578,73 @@ mod tests {
     }
 
     /// A pair's client side the candidates listed takes their kind; another is peer reflexive.
+    /// The LAN: no relay, a client in one of the host's networks, IPv4 or IPv6, whatever the
+    /// kind of its candidate.
+    #[test]
+    fn paths_on_the_lan() {
+        let subnets = [
+            ("192.168.1.87".parse().unwrap(), 24),
+            ("2a01:e0a:9db:60e0:8aae:ddff:fe84:ef8c".parse().unwrap(), 64),
+        ];
+        let path = |kind, remote: &str| Path {
+            kind,
+            remote: remote.parse().unwrap(),
+        };
+        // The bench's own client: a global IPv6 address of the host's /64, a private IPv4
+        // address found by the checks.
+        assert!(on_lan(
+            path(
+                CandidateKind::Host,
+                "[2a01:e0a:9db:60e0:83f5:a042:2632:32f6]:60538"
+            ),
+            &subnets
+        ));
+        assert!(on_lan(
+            path(CandidateKind::PeerReflexive, "192.168.1.185:59810"),
+            &subnets
+        ));
+        assert!(on_lan(
+            path(CandidateKind::Host, "[::ffff:192.168.1.185]:59810"),
+            &subnets
+        ));
+        // Through a relay, even one on the host's network: the WAN.
+        assert!(!on_lan(
+            path(CandidateKind::Relayed, "192.168.1.87:3478"),
+            &subnets
+        ));
+        // Another network, private or not: the WAN.
+        assert!(!on_lan(
+            path(CandidateKind::Host, "192.168.2.10:5000"),
+            &subnets
+        ));
+        assert!(!on_lan(
+            path(CandidateKind::Host, "10.0.0.5:5000"),
+            &subnets
+        ));
+        assert!(!on_lan(
+            path(
+                CandidateKind::ServerReflexive,
+                "[2a01:e0a:9db:60e1::1]:5000"
+            ),
+            &subnets
+        ));
+        assert!(!on_lan(
+            path(CandidateKind::Host, "192.168.1.185:5000"),
+            &[]
+        ));
+    }
+
+    #[test]
+    fn networks_by_prefix() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert!(same_network(ip("10.1.2.3"), ip("10.9.9.9"), 8));
+        assert!(!same_network(ip("10.1.2.3"), ip("11.1.2.3"), 8));
+        assert!(!same_network(ip("10.1.2.3"), ip("10.1.2.4"), 32));
+        assert!(same_network(ip("1.2.3.4"), ip("5.6.7.8"), 0));
+        assert!(same_network(ip("fe80::1"), ip("fe80::2"), 64));
+        assert!(!same_network(ip("10.1.2.3"), ip("::1"), 0));
+    }
+
     #[test]
     fn path_kinds() {
         let relay: SocketAddr = "203.0.113.5:3478".parse().unwrap();
@@ -1575,6 +1728,7 @@ mod tests {
                 min: 1000,
                 start: 2000,
                 max: 4000,
+                lan: 4000,
             },
             udp_ports: None,
             mux: Some(mux.clone()),
@@ -1644,6 +1798,7 @@ mod tests {
                     min: 1000,
                     start: 2000,
                     max: 4000,
+                    lan: 4000,
                 },
                 udp_ports: Some((47100, 47199)),
                 mux: None,

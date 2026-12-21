@@ -123,7 +123,10 @@ framerate = 60
 # record = "/var/tmp/qdw"
 
 [bitrate]
-# Bandwidth estimate bounds per client, in kbit/s: initial value and range.
+# Bandwidth estimate bounds per client, in kbit/s: initial value and range. `max` bounds the
+# clients off the host's own networks (WAN); a client in the network of one of the host's
+# interfaces, not through a relay, goes up to the codec's highest level (AV1 160 Mbit/s, HEVC
+# 240 Mbit/s, 480 in 4:4:4, VP9 480).
 min = 4000
 start = 10000
 max = 30000

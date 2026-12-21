@@ -207,6 +207,19 @@ pub struct Settings {
     pub framerate: u32,
 }
 
+impl Settings {
+    /// The highest bitrate the codec's levels allow in this chroma, in kbit/s (8 bits: the
+    /// lower bound when 10 bits may be negotiated); for VP9, whose streams say no level, the
+    /// WebM project's highest. A higher `max_bitrate` is brought down to it by the encoders.
+    pub fn codec_ceiling(&self) -> u32 {
+        let settings = qdw_video::Settings {
+            full_chroma: self.full_chroma,
+            ..qdw_video::Settings::new(self.codec.hw(), 1)
+        };
+        settings.codec_ceiling() / 1000
+    }
+}
+
 /// The most frames a second [`Settings::framerate`] may say: the encoders' own bound.
 pub const MAX_FRAMERATE: u32 = qdw_video::MAX_FRAMERATE;
 
@@ -566,6 +579,28 @@ impl Encoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The codecs' highest levels, in kbit/s: AV1 160 Mbit/s, HEVC 240 (twice in 4:4:4), VP9
+    /// 480.
+    #[test]
+    fn codec_ceilings() {
+        let ceiling = |codec, full_chroma| {
+            Settings {
+                codec,
+                full_chroma,
+                bitrate: 1000,
+                ten_bits: false,
+                software: false,
+                max_bitrate: 4000,
+                framerate: 60,
+            }
+            .codec_ceiling()
+        };
+        assert_eq!(ceiling(Codec::Av1, false), 160_000);
+        assert_eq!(ceiling(Codec::Hevc, false), 240_000);
+        assert_eq!(ceiling(Codec::Hevc, true), 480_000);
+        assert_eq!(ceiling(Codec::Vp9, true), 480_000);
+    }
 
     /// The dropper lets the bitrate through, a burst of `WINDOW` beyond it, and drops while the
     /// encoder is ahead; a still screen saves no room.

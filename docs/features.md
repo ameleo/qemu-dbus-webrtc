@@ -16,7 +16,8 @@ overview.
 - **Software fallback:** VP9 with libvpx, in 4:2:0 or 4:4:4 (`--software`). It is selected
   automatically when the host has no hardware encoder.
 - **Congestion control:** the bitrate follows a Google Congestion Control (GCC) estimate, between
-  4 and 30 Mbit/s. On a constrained link, frames are dropped rather than queued.
+  4 and 30 Mbit/s, or up to the codec's highest level for a client on the host's own network.
+  On a constrained link, frames are dropped rather than queued.
 - **Through NATs and firewalls:** ICE with STUN, so most clients connect without any port
   forwarding. TURN relays (coturn or a TURN service) cover the networks where no direct path
   works.
