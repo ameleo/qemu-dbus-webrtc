@@ -223,6 +223,41 @@ impl Settings {
 /// The most frames a second [`Settings::framerate`] may say: the encoders' own bound.
 pub const MAX_FRAMERATE: u32 = qdw_video::MAX_FRAMERATE;
 
+/// When the next frame may go: on a grid of frame intervals, not one interval after the last
+/// frame. A frame the guest draws a little early waits for its slot, and the timer that wakes
+/// for it is late by up to a millisecond or two (tokio's timers tick by the millisecond):
+/// counted from that late frame, the next one would wait as well, the phase would drift, and
+/// two frames would fall in one wait, the first one lost. Measured at 240 frames a second, the
+/// guest drawing 240: the timer 1.0 ms late (median), 11 % of the frames lost. On the grid, a
+/// frame late by up to an interval keeps the next slot where it was; a frame sent before its
+/// slot (a keyframe, a new framebuffer) or long after it starts the grid again.
+#[derive(Debug, Clone, Copy)]
+struct Grid {
+    next: std::time::Instant,
+}
+
+impl Grid {
+    fn new(now: std::time::Instant) -> Self {
+        Self { next: now }
+    }
+
+    /// A frame went at `now`.
+    fn sent(&mut self, now: std::time::Instant, interval: std::time::Duration) {
+        let late = now.saturating_duration_since(self.next);
+        let base = if now < self.next || late > interval {
+            now
+        } else {
+            self.next
+        };
+        self.next = base + interval;
+    }
+
+    /// How long from `now` until the next frame may go.
+    fn wait(&self, now: std::time::Instant) -> std::time::Duration {
+        self.next.saturating_duration_since(now)
+    }
+}
+
 /// The time between two frames at `framerate` frames a second (at least 1).
 fn interval(framerate: u32) -> std::time::Duration {
     std::time::Duration::from_nanos(1_000_000_000 / u64::from(framerate.max(1)))
@@ -365,6 +400,8 @@ pub struct Encoder {
     counters: Counters,
     /// When the last frame went into the encoder.
     last_frame: std::cell::Cell<std::time::Instant>,
+    /// When the next frame may go (`Grid`).
+    grid: std::cell::Cell<Grid>,
     /// The bitrate it was last set to, in kbit/s.
     bitrate: std::sync::atomic::AtomicU32,
     /// The shortest time between two frames, from [`Settings::framerate`].
@@ -388,6 +425,7 @@ impl Encoder {
             framebuffer: None,
             counters,
             last_frame: std::cell::Cell::new(std::time::Instant::now()),
+            grid: std::cell::Cell::new(Grid::new(std::time::Instant::now())),
             bitrate: settings.bitrate.into(),
             interval: interval(settings.framerate),
             dropper: std::cell::RefCell::new(FrameDropper::new(std::time::Instant::now())),
@@ -502,7 +540,11 @@ impl Encoder {
             stride: fb.stride,
             bottom_up: fb.bottom_up,
         });
-        self.last_frame.set(std::time::Instant::now());
+        let now = std::time::Instant::now();
+        self.last_frame.set(now);
+        let mut grid = self.grid.get();
+        grid.sent(now, self.interval);
+        self.grid.set(grid);
         Ok(())
     }
 
@@ -515,6 +557,11 @@ impl Encoder {
     /// How long ago the last frame went into the encoder.
     pub fn since_last_frame(&self) -> std::time::Duration {
         self.last_frame.get().elapsed()
+    }
+
+    /// How long until the next frame may go: zero if it may now (see `Grid`).
+    pub fn until_next_frame(&self) -> std::time::Duration {
+        self.grid.get().wait(std::time::Instant::now())
     }
 
     /// Make the next frame a keyframe, and encode the framebuffer now: a new viewer, or one
@@ -579,6 +626,71 @@ impl Encoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A guest drawing at the frame rate, its early frames sent by a timer 1 ms late: on the
+    /// grid, every frame goes, and never faster than the frame rate on average.
+    #[test]
+    fn the_grid_keeps_the_guests_frames() {
+        use std::time::{Duration, Instant};
+        let interval = interval(240);
+        let start = Instant::now();
+        let mut grid = Grid::new(start);
+        let (mut sent, mut lost) = (0u32, 0u32);
+        let mut waiting: Option<Instant> = None;
+        let mut first_sent = None;
+        let mut last_sent = start;
+        for k in 0..2400u32 {
+            // The guest's frames, a little irregular: +-0.3 ms.
+            let jitter = Duration::from_micros(u64::from(k % 7) * 100);
+            let drawn = start + interval * k + jitter;
+            // The timer of a frame waiting fires 1 ms after its slot, if before this one.
+            if let Some(at) = waiting
+                && at <= drawn
+            {
+                grid.sent(at, interval);
+                sent += 1;
+                last_sent = at;
+                waiting = None;
+            }
+            if grid.wait(drawn).is_zero() {
+                grid.sent(drawn, interval);
+                sent += 1;
+                first_sent.get_or_insert(drawn);
+                last_sent = drawn;
+            } else if waiting
+                .replace(drawn + grid.wait(drawn) + Duration::from_millis(1))
+                .is_some()
+            {
+                lost += 1;
+            }
+        }
+        assert!(lost <= 24, "{lost} of 2400 lost, {sent} sent");
+        let span = last_sent - first_sent.unwrap();
+        assert!(f64::from(sent - 1) / span.as_secs_f64() <= 241.0);
+    }
+
+    /// A frame before its slot, or long after it, starts the grid again from itself.
+    #[test]
+    fn the_grid_starts_again() {
+        use std::time::{Duration, Instant};
+        let interval = Duration::from_millis(10);
+        let t = Instant::now();
+        let mut grid = Grid::new(t);
+        grid.sent(t, interval);
+        assert_eq!(grid.wait(t), interval);
+        // 2 ms late: the next slot stays on the grid, 8 ms on.
+        grid.sent(t + Duration::from_millis(12), interval);
+        assert_eq!(
+            grid.wait(t + Duration::from_millis(12)),
+            Duration::from_millis(8)
+        );
+        // Early (a keyframe): one interval from it.
+        grid.sent(t + Duration::from_millis(15), interval);
+        assert_eq!(grid.wait(t + Duration::from_millis(15)), interval);
+        // Long after: one interval from it.
+        grid.sent(t + Duration::from_millis(100), interval);
+        assert_eq!(grid.wait(t + Duration::from_millis(100)), interval);
+    }
 
     /// The codecs' highest levels, in kbit/s: AV1 160 Mbit/s, HEVC 240 (twice in 4:4:4), VP9
     /// 480.
