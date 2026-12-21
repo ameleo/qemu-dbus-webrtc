@@ -405,20 +405,20 @@ frame dropper skips frames rather than letting the sender's queue grow. Bitrate 
 the next frame, without a keyframe.
 
 The data channels share one SCTP association, which GCC does not count and str0m does not pace
-(`session/priority.rs`). So that a transfer neither delays the user's input nor takes the
-video's bandwidth:
+(`session/priority.rs`). So that a transfer does not delay the user's input:
 
 - the `pointer`, `control`, `input` and `camera` channels go first, as soon as the association
   takes them;
 - the `clipboard`, `ipp` and `usb` channels follow in turn, only while the association holds
-  less than 64 KiB, and within a budget: 90 % of the estimate less what the video and the sound
-  sent over the last second, 1 Mbit/s at least, in bursts of 10 ms at most.
+  less than 64 KiB;
 - the clipboard's own messages (a copy, a paste request, a lock) go ahead of the data queued
-  on its channel, outside the budget, after the user's channels: a paste request the guest
-  waits on does not wait behind a large copy.
+  on its channel, after the user's channels: a paste request the guest waits on does not wait
+  behind a large copy.
 
-A transfer therefore goes no faster than the estimate leaves it, and, as the 64 KiB include
-what is not yet acknowledged, at most 64 KiB per round trip.
+Past that, SCTP's own congestion control paces a transfer, and, as the 64 KiB include what is
+not yet acknowledged, at most 64 KiB per round trip. A transfer is not held to the bandwidth
+estimate: on a still screen the estimate falls to its floor at the first delay increase, as it
+is cut to 0.85 times the media's received rate, and stays there.
 
 Each client receives on the `control` channel:
 
