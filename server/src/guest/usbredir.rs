@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! The usb-host side of usbredir, for the devices the server plays itself on a usb-redir slot
-//! (a camera): the packet framing and the hellos. It follows the protocol
-//! description, version 0.7 (usbredir's usb-redirection-protocol.md).
+//! (a camera, a printer): the packet framing, the hellos, and the answers that do not depend
+//! on the device. It follows the protocol description, version 0.7 (usbredir's
+//! usb-redirection-protocol.md).
 
 use anyhow::{Result, bail};
 
@@ -136,6 +137,115 @@ pub fn hello() -> Vec<u8> {
     body[..version.len()].copy_from_slice(version.as_bytes());
     body.extend_from_slice(&OUR_CAPS.to_le_bytes());
     encode(packet::HELLO, 0, false, &body)
+}
+
+/// The answer to a packet that every device here answers alike, if `kind` is one, as the kind
+/// and body to encode: the configuration and alt setting queries (each interface has alt
+/// setting 0 only), and refusals of iso streams, interrupt receiving and bulk streams, which
+/// the devices do not have.
+pub fn common_answer(kind: u32, body: &[u8], configuration: u8) -> Option<(u32, Vec<u8>)> {
+    let byte = |i: usize| body.get(i).copied().unwrap_or(0);
+    Some(match kind {
+        packet::GET_CONFIGURATION => (
+            packet::CONFIGURATION_STATUS,
+            vec![status::SUCCESS, configuration],
+        ),
+        packet::GET_ALT_SETTING => (
+            packet::ALT_SETTING_STATUS,
+            vec![status::SUCCESS, byte(0), 0],
+        ),
+        packet::START_ISO_STREAM | packet::STOP_ISO_STREAM => {
+            (packet::ISO_STREAM_STATUS, vec![status::INVAL, byte(0)])
+        }
+        packet::START_INTERRUPT_RECEIVING | packet::STOP_INTERRUPT_RECEIVING => (
+            packet::INTERRUPT_RECEIVING_STATUS,
+            vec![status::INVAL, byte(0)],
+        ),
+        // The endpoints asked, no stream.
+        packet::ALLOC_BULK_STREAMS | packet::FREE_BULK_STREAMS => {
+            let mut answer = body.get(..4).unwrap_or(&[0; 4]).to_vec();
+            answer.extend_from_slice(&[0, 0, 0, 0, status::INVAL]);
+            (packet::BULK_STREAMS_STATUS, answer)
+        }
+        _ => return None,
+    })
+}
+
+/// The header of a bulk packet (usb_redir_bulk_packet_header): no stream, and the length's
+/// high 16 bits last, as the usb-guest has the bulk_length_32bits capability (take_packets
+/// checks).
+pub fn bulk_header(endpoint: u8, status: u8, length: usize) -> Vec<u8> {
+    let length = length as u32;
+    let mut header = vec![endpoint, status];
+    header.extend_from_slice(&(length as u16).to_le_bytes());
+    header.extend_from_slice(&0u32.to_le_bytes());
+    header.extend_from_slice(&((length >> 16) as u16).to_le_bytes());
+    header
+}
+
+/// A control transfer of the usb-guest: a control packet's body, its header
+/// (usb_redir_control_packet_header) then, for an OUT transfer, the data written.
+pub struct ControlTransfer<'a> {
+    header: &'a [u8],
+    pub request: u8,
+    pub request_type: u8,
+    pub value: u16,
+    pub index: u16,
+    /// The bytes the usb-guest reads at most, for an IN transfer.
+    pub length: usize,
+    /// The bytes written, for an OUT transfer.
+    pub data: &'a [u8],
+}
+
+impl<'a> ControlTransfer<'a> {
+    /// The transfer in control packet `body`; `None` if it is shorter than its header.
+    pub fn parse(body: &'a [u8]) -> Option<Self> {
+        let (header, data) = body.split_at_checked(10)?;
+        Some(Self {
+            header,
+            request: header[1],
+            request_type: header[2],
+            value: u16::from_le_bytes([header[4], header[5]]),
+            index: u16::from_le_bytes([header[6], header[7]]),
+            length: usize::from(u16::from_le_bytes([header[8], header[9]])),
+            data,
+        })
+    }
+
+    /// Whether the usb-guest reads (device to host).
+    pub fn is_in(&self) -> bool {
+        self.request_type & 0x80 != 0
+    }
+
+    /// The answer's body: the transfer's header with its status and the length done, then for
+    /// an IN transfer the bytes `read`, cut to the length asked. `None`: the device stalls.
+    pub fn answer(&self, read: Option<Vec<u8>>) -> Vec<u8> {
+        let mut answer = self.header.to_vec();
+        let done = match &read {
+            Some(read) if self.is_in() => read.len().min(self.length),
+            Some(_) => self.data.len(),
+            None => 0,
+        };
+        answer[3] = if read.is_some() {
+            status::SUCCESS
+        } else {
+            status::STALL
+        };
+        answer[8..10].copy_from_slice(&(done as u16).to_le_bytes());
+        if let Some(read) = read.filter(|_| self.is_in()) {
+            answer.extend_from_slice(&read[..done]);
+        }
+        answer
+    }
+}
+
+/// The answer to control packet `body` shorter than its header: the header filled with zeros,
+/// INVAL.
+pub fn short_control_answer(body: &[u8]) -> Vec<u8> {
+    let mut answer = body.to_vec();
+    answer.resize(10, 0);
+    answer[3] = status::INVAL;
+    answer
 }
 
 /// A USB string descriptor (USB 2.0, 9.6.7): UTF-16LE, at most 126 code units.
