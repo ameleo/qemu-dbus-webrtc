@@ -105,13 +105,17 @@ impl Layout {
         self.shown.subscribe()
     }
 
-    /// Guest screen `screen` shows at this size now.
+    /// Guest screen `screen` shows at this size now. The watchers hear of a change only: with
+    /// virgl, QEMU sends a scanout with every frame, at the same size.
     pub fn shown(&self, screen: usize, width: u32, height: u32) {
-        self.shown.send_modify(|shown| {
-            if let Some(s) = shown.get_mut(screen) {
-                *s = (width, height);
-            }
-        });
+        self.shown
+            .send_if_modified(|shown| match shown.get_mut(screen) {
+                Some(s) if *s != (width, height) => {
+                    *s = (width, height);
+                    true
+                }
+                _ => false,
+            });
     }
 }
 
@@ -140,12 +144,15 @@ fn describe(screens: &[Size]) -> String {
         .join(", ")
 }
 
-/// Whether the guest shows `screens` at their sizes.
+/// Whether the guest shows `screens` at their sizes. A screen the guest does not have counts as
+/// not shown: the layout asked never names more screens than the guest has today, and this stays
+/// right if one ever does.
 fn matches(screens: &[Size], shown: &[(u32, u32)]) -> bool {
-    screens
-        .iter()
-        .zip(shown)
-        .all(|(s, &shown)| shown == (s.width, s.height))
+    screens.len() <= shown.len()
+        && screens
+            .iter()
+            .zip(shown)
+            .all(|(s, &shown)| shown == (s.width, s.height))
 }
 
 /// When to look whether the guest missed `goal`: only while it shows other sizes and requests
@@ -291,6 +298,11 @@ mod tests {
         assert!(!matches(
             &[size(1920, 1080), size(1280, 720)],
             &[(1920, 1080), (0, 0)]
+        ));
+        // More screens than the guest has.
+        assert!(!matches(
+            &[size(1920, 1080), size(1280, 720)],
+            &[(1920, 1080)]
         ));
     }
 }
