@@ -1930,4 +1930,70 @@ mod tests {
         assert_eq!(out[0][12 + 1], status::CANCELLED);
         assert!(device.requests.is_empty());
     }
+
+    /// The answers to the packets every device handles alike, byte for byte: a change of the
+    /// shared framing in usbredir shows here.
+    #[test]
+    fn common_packets_answer_byte_for_byte() {
+        let mut device = Device::new("cam".into(), "1".into(), sizes(), Vec::new(), false);
+        let control = |request_type: u8, request: u8, value: u16, length: u16, data: &[u8]| {
+            let mut body = vec![0, request, request_type, 0];
+            body.extend_from_slice(&value.to_le_bytes());
+            body.extend_from_slice(&0u16.to_le_bytes());
+            body.extend_from_slice(&length.to_le_bytes());
+            body.extend_from_slice(data);
+            body
+        };
+        let packets = [
+            (packet::GET_CONFIGURATION, vec![]),
+            (packet::GET_ALT_SETTING, vec![1]),
+            (packet::START_ISO_STREAM, vec![0x81, 0, 0]),
+            (packet::STOP_INTERRUPT_RECEIVING, vec![0x82]),
+            (packet::ALLOC_BULK_STREAMS, vec![1, 2, 3, 4, 5]),
+            (packet::FREE_BULK_STREAMS, vec![]),
+            (packet::CONTROL_PACKET, vec![0, 6]),
+            // The device descriptor, cut to 8 bytes.
+            (packet::CONTROL_PACKET, control(0x80, 6, 0x0100, 8, &[])),
+            // The languages.
+            (packet::CONTROL_PACKET, control(0x80, 6, 0x0300, 255, &[])),
+            (packet::CONTROL_PACKET, control(0x80, 6, 0x7700, 64, &[])),
+            (packet::CONTROL_PACKET, control(0x00, 1, 0, 3, &[1, 2, 3])),
+            (packet::CONTROL_PACKET, control(0x40, 9, 0, 0, &[])),
+            (packet::BULK_PACKET, vec![0x05, 0, 4, 0, 0, 0, 0, 0, 1, 0]),
+        ];
+        let mut answers = Vec::new();
+        for (id, (kind, body)) in packets.into_iter().enumerate() {
+            for answer in device
+                .packet(Packet {
+                    kind,
+                    id: id as u64,
+                    body,
+                })
+                .unwrap()
+            {
+                answers.push(
+                    answer
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>(),
+                );
+            }
+        }
+        let expected = [
+            "0800000002000000000000000000",
+            "0b0000000300000001000000000100",
+            "0e00000002000000020000000281",
+            "1100000002000000030000000282",
+            "140000000900000004000000010203040000000002",
+            "140000000900000005000000000000000000000002",
+            "640000000a0000000600000000060002000000000000",
+            "6400000012000000070000000006800000010000080012010002ef020140",
+            "640000000e000000080000000006800000030000040004030904",
+            "640000000a0000000900000000068004007700000000",
+            "640000000a0000000a00000000010000000000000300",
+            "640000000a0000000b00000000094004000000000000",
+            "650000000a0000000c00000005040000000000000000",
+        ];
+        assert_eq!(answers, expected);
+    }
 }
