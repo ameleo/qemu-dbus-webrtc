@@ -370,7 +370,9 @@ the GPU first.
 `qdw-video` writes the AV1 and HEVC headers itself (the VP9 driver writes its own). As a result,
 keyframe requests and bitrate changes apply on the next frame, and the streams signal their color
 description. Each screen runs at up to `[video] framerate` frames a second (60 by default, 240
-at most). The encoders measure the guest's frame rate and spread the bitrate over it.
+at most), on a fixed grid of the frame interval: an update that comes before the next slot waits
+for it, so a late timer does not push the following slots back. The encoders measure the guest's
+frame rate and spread the bitrate over it.
 
 ### One encoder per screen
 

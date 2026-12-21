@@ -20,6 +20,10 @@ What each release brings. The packages are on the
 - **A maximum bitrate beyond the codec's highest level no longer blanks the screen** (qdw-video
   0.3.1): the encoder refused to open, at 200 Mbit/s in AV1 or 500 Mbit/s in HEVC 4:4:4; the
   bitrate is now brought down to the codec's ceiling.
+- **Every guest frame goes out at high frame rates.** The next frame was timed from the last
+  one actually sent, and the timer fires about 1 ms late, so updates were merged: at 240 Hz
+  about 212 of 240 frames a second were sent. Frames now go out on a fixed grid of the frame
+  interval, and all 240 are sent.
 
 ## 0.11.0 — 2026-12-21
 
