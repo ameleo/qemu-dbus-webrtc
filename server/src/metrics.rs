@@ -607,6 +607,7 @@ mod tests {
             ten_bits: false,
             software: false,
             max_bitrate: 40_000,
+            framerate: 60,
         });
     }
 

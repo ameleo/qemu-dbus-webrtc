@@ -302,7 +302,15 @@ async fn start_in(
     let usb = crate::guest::usb::Usb::new(vm_connection.clone());
     let consents = crate::guest::consent::Consents::new();
     // The guest's screens at the size and place of the user's monitors.
-    let layout = layout::Layout::start(graphic.into_iter().map(|(_, _, c)| c).collect());
+    let mut layout_screens = Vec::new();
+    for (_, id, console) in graphic {
+        let ui_info =
+            display::ui_info(&vm_connection, &format!("/org/qemu/Display1/Console_{id}")).await;
+        layout_screens.push(layout::Screen { console, ui_info });
+    }
+    // The guest's screens refreshed as often as the video is encoded.
+    let refresh = config.settings.framerate.saturating_mul(1000);
+    let layout = layout::Layout::start(layout_screens, refresh);
     // The connection to the guest agent, while there is one: what tells the guest its user left.
     let (agent_link, agent) = tokio::sync::watch::channel(None);
     let agent_task = Aborted(tokio::spawn(

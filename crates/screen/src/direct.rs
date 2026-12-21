@@ -22,10 +22,6 @@ use tracing::{info, warn};
 
 use crate::encode::{Codec, Counters, EncodedFrame, PixelFormat, Settings, Sink};
 
-/// The most frames a second a console sends. The encoders measure how many really come, and
-/// spread the bitrate over them.
-pub(crate) const FRAMERATE: u32 = 60;
-
 /// `DMA_BUF_IOCTL_SYNC` (linux/dma-buf.h): brackets the CPU's reads of a DMA-BUF.
 const DMA_BUF_SYNC_READ: u64 = 1;
 const DMA_BUF_SYNC_START: u64 = 0;
@@ -200,7 +196,7 @@ impl Engine {
             ten_bits: settings.ten_bits,
             bitrate,
             max_bitrate: settings.max_bitrate.saturating_mul(1000).max(bitrate),
-            framerate: FRAMERATE,
+            framerate: settings.framerate,
             // Variable bitrate: Intel's CBR pads every frame up to bitrate / frame rate, a still
             // screen included. Measured on an Arc A380, HEVC 4:4:4 at 3440x1440 and 25 Mbit/s,
             // still frames at 4 fps: 25 Mbit/s of filler in CBR, 0.5 Mbit/s in VBR after a few
