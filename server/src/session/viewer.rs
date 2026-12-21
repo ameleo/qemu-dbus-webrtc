@@ -634,7 +634,6 @@ async fn run(
     };
     // The "ipp" channel's messages, put back together from their fragments.
     let mut ipp_in = Reassembler::<IppMessage>::default();
-    let mut reception = tokio::time::interval(std::time::Duration::from_secs(5));
     // The power actions under way answer here.
     let (power_done_tx, mut power_done) = mpsc::unbounded_channel::<(PowerAction, Result<()>)>();
     // A shadow client: the consent it watches by, and the one it controls by. A request for
@@ -704,7 +703,6 @@ async fn run(
                     _ => send(socket, server_message::Message::Control(Control { granted: false })).await?,
                 }
             }
-            _ = reception.tick() => session.report_reception(),
             signal = signals.recv() => match signal {
                 Some(Signal::Offer(sdp)) => {
                     send(socket, server_message::Message::Offer(SessionDescription {
@@ -952,10 +950,10 @@ async fn run(
                 send(socket, server_message::Message::PowerDone(PowerDone { action: action.into(), error })).await?;
             }
             message = receive(socket) => match message? {
-                Some(client_message::Message::Answer(SessionDescription { sdp, .. })) => session.apply_answer(&sdp)?,
+                Some(client_message::Message::Answer(SessionDescription { sdp, .. })) => session.apply_answer(&sdp),
                 // An empty candidate marks the end of the client's candidates.
                 Some(client_message::Message::Ice(ice)) if !ice.candidate.is_empty() => {
-                    session.add_ice_candidate(ice.sdp_mline_index, &ice.candidate)
+                    session.add_ice_candidate(&ice.candidate)
                 }
                 Some(client_message::Message::Ice(_)) => {}
                 Some(client_message::Message::Hello(_)) => anyhow::bail!("a second hello"),
