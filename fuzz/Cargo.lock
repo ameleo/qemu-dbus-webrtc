@@ -675,14 +675,14 @@ dependencies = [
 
 [[package]]
 name = "qdw-agent-protocol"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "zbus",
 ]
 
 [[package]]
 name = "qdw-audio"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "bindgen",
@@ -693,7 +693,7 @@ dependencies = [
 
 [[package]]
 name = "qdw-protocol"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "prost",
  "prost-build",
@@ -702,12 +702,13 @@ dependencies = [
 
 [[package]]
 name = "qdw-qemu"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "futures-util",
  "qdw-agent-protocol",
  "rustix",
+ "serde",
  "serde_json",
  "tokio",
  "zbus",

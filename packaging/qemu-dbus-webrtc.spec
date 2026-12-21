@@ -4,7 +4,7 @@
 # the CI's container has the network. The tarball's top directory is %{name}-%{version}.
 
 Name:           qemu-dbus-webrtc
-Version:        0.10.0
+Version:        0.11.0
 Release:        1%{?dist}
 Summary:        WebRTC console for QEMU virtual machines
 License:        MPL-2.0
@@ -156,6 +156,12 @@ install -D -m 0644 packaging/selinux/qemu-dbus-webrtc.if %{buildroot}%{_datadir}
 %{_datadir}/selinux/devel/include/distributed/qemu-dbus-webrtc.if
 
 %changelog
+* Mon Dec 21 2026 Mickaël Bourneuf <mickael.bourneuf@ameleo.fr> - 0.11.0-1
+- [video] framerate, from 1 to 240, and the guest's refresh rate through UIInfo.Apply
+- Transfers hold what the link drains in 40 ms, from 64 KiB to 1 MiB, not the estimate
+- The QEMU patches apply to QEMU 11.2.0; no STUN by default with a broker
+- Bounds on clipboard reads, file lists and QMP answers
+
 * Thu Dec 17 2026 Mickaël Bourneuf <mickael.bourneuf@ameleo.fr> - 0.10.0-1
 - A server reached directly serves qdw-web's portal, signed in by a session cookie
 - The portal's native client button links to the server (qdwc://connect?server=)

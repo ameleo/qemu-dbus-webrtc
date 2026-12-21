@@ -3,7 +3,11 @@
 What each release brings. The packages are on the
 [releases page](https://github.com/ameleo/qemu-dbus-webrtc/releases).
 
-## Unreleased
+## 0.11.0 — 2026-12-21
+
+Each screen's frame rate is a setting, up to 240 frames a second, and the guest is asked for
+that refresh rate; transfers to USB devices go faster, holding what the link drains in 40 ms;
+the QEMU patches move to QEMU 11.2.0.
 
 ### Added
 
