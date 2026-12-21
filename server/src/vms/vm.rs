@@ -390,7 +390,8 @@ async fn start_in(
     // How many screens the user's client shows (its monitor layout), once it said: the guest
     // may keep a screen on that the client asked off (viogpu ignores it), and a screen nobody
     // sees is not encoded.
-    // `usize::MAX` until the client says.
+    // `usize::MAX` until the client says. An atomic, though one task uses it: `in_layout` holds
+    // it across awaits, and the task must stay `Send`, which a `Cell` held there would break.
     let shown_screens = std::sync::atomic::AtomicUsize::new(usize::MAX);
     let mut layout_wanted = layout.wanted();
     let in_layout = |console: u32| {
