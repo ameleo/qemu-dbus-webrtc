@@ -13,12 +13,10 @@ The recommended deployment puts the hosts behind a connection broker
 | Build | The same libraries' development files, and libclang for the generated bindings |
 
 **QEMU:** a stock QEMU works; no patch is required. The patches in
-[../packaging/qemu](../packaging/qemu) fix specific issues:
+[../packaging/qemu](../packaging/qemu), for QEMU 11.2.0, fix specific issues:
 
 | Patch | Needed for | Without it | Upstream |
 |---|---|---|---|
-| 0001 | A 2D virtio-vga with `blob=on` | The picture freezes | Yes, in QEMU 11.2 |
-| 0002 | A Windows guest with a GL virtio-gpu | QEMU aborts when the guest reloads its display driver | No |
 | 0003 | Windows with several monitors | Windows cannot tell the screens apart | No |
 | 0004 | Windows at 3840x2160 | Windows may drop the requested mode | No |
 | 0005 | Several monitors | The pointer reaches the first screen only | No |
@@ -40,7 +38,7 @@ dnf install --enablerepo=devel qemu-kvm-ui-dbus qemu-kvm-audio-dbus
 ```
 
 `dbus` is then among the display types. The modules load into that QEMU, but no session has been
-tested with it yet: the project is tested with QEMU 11.1. It is built without virgl, so it has no
+tested with it yet: the project is tested with QEMU 11.2. It is built without virgl, so it has no
 `virtio-vga-gl`: set `accel3d='no'` below for a Linux guest too, which then draws its desktop on
 the CPU.
 

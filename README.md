@@ -131,7 +131,7 @@ Details in [docs/features.md](docs/features.md).
 | Host GPU encoding | Intel Arc A380 (VA-API) | Intel integrated GPUs, AMD GPUs |
 | CPU encoding | VP9 with libvpx | |
 | VM manager | libvirt (its adapter), plain QEMU (static list) | Other VM managers, through an adapter of their own |
-| QEMU | 11.1 | Older versions, Enterprise Linux 10's 10.1 included |
+| QEMU | 11.2, 11.1 | Older versions, Enterprise Linux 10's 10.1 included |
 | Host OS | Enterprise Linux 10 | Other distributions |
 | Guest | Windows 11, Fedora 44 (GNOME, KDE Plasma) | Other guests |
 | Browser | Chrome, Firefox, Edge | Safari |
