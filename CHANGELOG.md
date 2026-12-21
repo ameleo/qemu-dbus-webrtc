@@ -18,6 +18,13 @@ What each release brings. The packages are on the
   TURN relay, or directly on the host's own network, so that address is of no use, and the host
   contacts no third party. `stun = "host:port"` in `[listen]` still names one.
 
+- **Transfers are no longer held to the bandwidth estimate.** The clipboard, printer and USB
+  channels went within a budget of what the estimate left the media. On a still screen the
+  estimate falls to its floor (4 Mbit/s by default) at the first delay increase and stays
+  there, so a copy to a USB disk went at some 0.4 MB/s on a LAN. Without the budget it goes at
+  5 MB/s, and the video lost fewer frames during it. The user's channels still go first, and a
+  transfer still enters the association only while it holds less than 64 KiB.
+
 ### Fixed
 
 - **The clipboard's reads and pastes are bounded per viewer.** A read of the guest's clipboard
