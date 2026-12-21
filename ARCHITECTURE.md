@@ -410,13 +410,20 @@ The data channels share one SCTP association, which GCC does not count and str0m
 - the `pointer`, `control`, `input` and `camera` channels go first, as soon as the association
   takes them;
 - the `clipboard`, `ipp` and `usb` channels follow in turn, only while the association holds
-  less than 64 KiB;
+  less than what it drains in 40 ms, between 64 KiB and 1 MiB;
 - the clipboard's own messages (a copy, a paste request, a lock) go ahead of the data queued
   on its channel, after the user's channels: a paste request the guest waits on does not wait
   behind a large copy.
 
-Past that, SCTP's own congestion control paces a transfer, and, as the 64 KiB include what is
-not yet acknowledged, at most 64 KiB per round trip. A transfer is not held to the bandwidth
+The drain is what the client acknowledges, measured over 50 ms while a transfer waits for room
+and averaged over a few measurements. The 40 ms are a target, not a bound: a message of the
+user's channels may find the limit plus one bulk message (about 64 KiB) ahead of it, and the
+limit follows a change of the link a few measurements late. Below some 13 Mbit/s acknowledged
+(64 KiB in 40 ms) the floor holds, as before: up to some 128 KiB ahead, half a second at
+2 Mbit/s. With a fixed 64 KiB, a client acknowledging in bursts every few milliseconds held a
+copy to a USB disk near 12 MB/s on a LAN; with the drain, it went at 16.7 MB/s, against 17.3
+MB/s with 1 MiB (measured). Past that limit, SCTP's own congestion control paces a transfer. A
+transfer is not held to the bandwidth
 estimate: on a still screen the estimate falls to its floor at the first delay increase, as it
 is cut to 0.85 times the media's received rate, and stays there.
 

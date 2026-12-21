@@ -31,8 +31,16 @@ What each release brings. The packages are on the
   channels went within a budget of what the estimate left the media. On a still screen the
   estimate falls to its floor (4 Mbit/s by default) at the first delay increase and stays
   there, so a copy to a USB disk went at some 0.4 MB/s on a LAN. Without the budget it goes at
-  5 MB/s, and the video lost fewer frames during it. The user's channels still go first, and a
-  transfer still enters the association only while it holds less than 64 KiB.
+  5 MB/s, and the video lost fewer frames during it. The user's channels still go first.
+
+- **Transfers may hold what the link drains in 40 ms.** A transfer entered the association
+  only while it held less than 64 KiB, which held a copy to a USB disk near 12 MB/s on a LAN.
+  It now may hold what the client acknowledges in 40 ms, measured while the transfer waits for
+  room, from 64 KiB to 1 MiB: the same copy goes at 16.7 MB/s. A pointer or keyboard message
+  finds some 40 ms of a transfer ahead of it, plus one bulk message, the limit following a
+  change of the link a few measurements late; below some 13 Mbit/s the 64 KiB floor holds, as
+  before. The latency of the pointer and the video during a copy, and the behaviour on a WAN
+  link, are UNTESTED.
 
 ### Fixed
 
