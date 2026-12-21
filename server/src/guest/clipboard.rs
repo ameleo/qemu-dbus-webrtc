@@ -1392,6 +1392,97 @@ mod tests {
         assert_eq!(viewer.waiting_bytes, WAITING_BUDGET);
     }
 
+    /// Where the guest gets a viewer's file answer.
+    type Read = oneshot::Receiver<Option<Vec<u8>>>;
+
+    /// The guest asks this viewer for its first file's size, or `length` bytes of it: the
+    /// request's id, and where the answer comes.
+    fn read_file(viewer: &mut ViewerClipboard, size: bool, length: u32) -> (u32, Read) {
+        viewer.file_index.get_or_insert_with(|| vec![0]);
+        let (reply, answer) = oneshot::channel();
+        let id = viewer.next_request;
+        let request = FilePiece {
+            index: 0,
+            size,
+            offset: 0,
+            length,
+            clip_data_id: None,
+        };
+        viewer.host_call(HostCall::File { request, reply });
+        (id, answer)
+    }
+
+    /// A piece of the viewer's file answer.
+    async fn give_file(
+        viewer: &mut ViewerClipboard,
+        id: u32,
+        data: Vec<u8>,
+        size: u64,
+        last: bool,
+        failed: bool,
+    ) {
+        let message = encode(Message::FileData(ClipboardFileData {
+            id,
+            size,
+            data,
+            last,
+            failed,
+        }));
+        viewer.message(&message).await.unwrap();
+    }
+
+    /// Every way a file answer ends gives back the bytes it held: taken whole, failed, longer
+    /// than asked, beyond the budget, given up by the guest.
+    #[tokio::test]
+    async fn file_answers_give_their_bytes_back() {
+        let mut viewer = viewer();
+        // Taken whole, in two pieces.
+        let (id, mut answer) = read_file(&mut viewer, false, 8);
+        give_file(&mut viewer, id, vec![1; 4], 0, false, false).await;
+        assert_eq!(viewer.waiting_bytes, 4);
+        give_file(&mut viewer, id, vec![2; 4], 0, true, false).await;
+        assert_eq!(answer.try_recv().unwrap(), Some([[1; 4], [2; 4]].concat()));
+        assert_eq!(viewer.waiting_bytes, 0);
+        // A size: 8 bytes, little endian.
+        let (id, mut answer) = read_file(&mut viewer, true, 0);
+        give_file(&mut viewer, id, Vec::new(), 1234, true, false).await;
+        assert_eq!(
+            answer.try_recv().unwrap(),
+            Some(1234u64.to_le_bytes().to_vec())
+        );
+        assert_eq!(viewer.waiting_bytes, 0);
+        // Failed after a piece.
+        let (id, mut answer) = read_file(&mut viewer, false, 8);
+        give_file(&mut viewer, id, vec![1; 4], 0, false, false).await;
+        give_file(&mut viewer, id, Vec::new(), 0, true, true).await;
+        assert_eq!(answer.try_recv().unwrap(), None);
+        assert_eq!(viewer.waiting_bytes, 0);
+        // Longer than asked, over two pieces.
+        let (id, mut answer) = read_file(&mut viewer, false, 4);
+        give_file(&mut viewer, id, vec![1; 3], 0, false, false).await;
+        give_file(&mut viewer, id, vec![1; 2], 0, true, false).await;
+        assert_eq!(answer.try_recv().unwrap(), None);
+        assert_eq!(viewer.waiting_bytes, 0);
+        // Beyond the budget, which two pastes fill but for 2 bytes.
+        let (first, _first) = paste(&mut viewer);
+        let (second, _second) = paste(&mut viewer);
+        give(&mut viewer, first, vec![0; MAX_CLIPBOARD], false).await;
+        give(&mut viewer, second, vec![0; MAX_CLIPBOARD - 2], false).await;
+        let (id, mut answer) = read_file(&mut viewer, false, 8);
+        give_file(&mut viewer, id, vec![1], 0, false, false).await;
+        assert_eq!(viewer.waiting_bytes, WAITING_BUDGET - 1);
+        give_file(&mut viewer, id, vec![1; 2], 0, true, false).await;
+        assert_eq!(answer.try_recv().unwrap(), None);
+        assert_eq!(viewer.waiting_bytes, WAITING_BUDGET - 2);
+        // Given up by the guest: its bytes go with the next message.
+        let (id, answer) = read_file(&mut viewer, false, 8);
+        give_file(&mut viewer, id, vec![1], 0, false, false).await;
+        drop(answer);
+        give_file(&mut viewer, id, vec![1], 0, true, false).await;
+        assert!(viewer.files.is_empty());
+        assert_eq!(viewer.waiting_bytes, WAITING_BUDGET - 2);
+    }
+
     /// The entries of a file list are counted as prost would decode them, without decoding.
     #[test]
     fn file_list_entries_counted() {
