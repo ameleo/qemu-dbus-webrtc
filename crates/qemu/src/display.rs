@@ -70,6 +70,53 @@ pub trait Console {
     fn height(&self) -> zbus::Result<u32>;
 }
 
+/// A console's UI info, which also takes the guest screen's refresh rate: on the same object
+/// as its [`Console`], in the QEMU versions that have it.
+#[zbus::proxy(interface = "org.qemu.Display1.UIInfo", default_service = "org.qemu")]
+pub trait UiInfo {
+    /// Ask the guest for the screen `ui_info` says.
+    fn apply(&self, ui_info: UiInfoDict) -> zbus::Result<()>;
+}
+
+/// A guest screen for [`UiInfoProxy::apply`]: QEMU's `a{sv}` dictionary, every key given.
+#[derive(zbus::SerializeDict, zbus::Type, Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[zbus(signature = "a{sv}")]
+pub struct UiInfoDict {
+    pub width_mm: u16,
+    pub height_mm: u16,
+    /// Its place among the other screens, in pixels.
+    pub xoff: i32,
+    pub yoff: i32,
+    /// Its size in pixels: 0 by 0 turns it off.
+    pub width: u32,
+    pub height: u32,
+    /// In millihertz.
+    pub refresh_rate: u32,
+}
+
+/// The UI info of the console at `path`, if QEMU has the interface.
+pub async fn ui_info(vm: &zbus::Connection, path: &str) -> Option<UiInfoProxy<'static>> {
+    let introspect = async {
+        let proxy = zbus::fdo::IntrospectableProxy::builder(vm)
+            .destination("org.qemu")
+            .path(path.to_owned())
+            .build()
+            .await?;
+        zbus::Result::Ok(proxy.introspect().await?)
+    };
+    if !introspect
+        .await
+        .is_ok_and(|xml| xml.contains("\"org.qemu.Display1.UIInfo\""))
+    {
+        return None;
+    }
+    UiInfoProxy::builder(vm)
+        .path(path.to_owned())
+        .build()
+        .await
+        .ok()
+}
+
 /// Connect to the VM's display.
 pub async fn attach(how: &Attach) -> Result<zbus::Connection> {
     match how {
@@ -451,4 +498,48 @@ pub async fn listen(
         &format!("registering a listener on console {id}"),
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The keys and types QEMU's `UIInfo.Apply` looks up (ui/dbus-console.c).
+    #[test]
+    fn ui_info_has_the_keys_and_types_qemu_reads() {
+        let dict = UiInfoDict {
+            width_mm: 910,
+            height_mm: 381,
+            xoff: -1920,
+            yoff: 0,
+            width: 3440,
+            height: 1440,
+            refresh_rate: 120_000,
+        };
+        let ctxt = zbus::wire::serialized::Context::new(zbus::wire::LE, 0);
+        let data = zbus::wire::to_bytes(ctxt, &dict).unwrap();
+        let (read, _): (std::collections::HashMap<String, zbus::OwnedVariant>, _) =
+            data.deserialize().unwrap();
+        let mut keys: Vec<(String, String)> = read
+            .iter()
+            .map(|(k, v)| (k.clone(), v.value_signature().to_string()))
+            .collect();
+        keys.sort();
+        let expected = [
+            ("height", "u"),
+            ("height_mm", "q"),
+            ("refresh_rate", "u"),
+            ("width", "u"),
+            ("width_mm", "q"),
+            ("xoff", "i"),
+            ("yoff", "i"),
+        ];
+        let expected: Vec<(String, String)> = expected
+            .iter()
+            .map(|(k, s)| ((*k).into(), (*s).into()))
+            .collect();
+        assert_eq!(keys, expected);
+        assert_eq!(u32::try_from(&*read["refresh_rate"]).unwrap(), 120_000);
+        assert_eq!(i32::try_from(&*read["xoff"]).unwrap(), -1920);
+    }
 }

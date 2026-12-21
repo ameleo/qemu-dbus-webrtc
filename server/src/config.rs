@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use qdw_screen::encode::{Codec, Settings};
+use qdw_screen::encode::{Codec, MAX_FRAMERATE, Settings};
 use serde::Deserialize;
 
 use crate::network::turn;
@@ -34,6 +34,9 @@ const DEFAULT_LISTEN: &str = "127.0.0.1:8090";
 const MIN_BITRATE: u32 = 4_000;
 const START_BITRATE: u32 = 10_000;
 const MAX_BITRATE: u32 = 30_000;
+/// The most frames a second a screen sends, and the refresh rate its guest screen is asked
+/// for, by default.
+const FRAMERATE: u32 = 60;
 
 /// The STUN server by default, as WebRTC clients commonly use: without one, a client outside
 /// the host's network, behind a NAT, reaches no session unless the router forwards ports to it.
@@ -196,6 +199,7 @@ struct Video {
     codec: Option<String>,
     chroma: Option<String>,
     software: Option<bool>,
+    framerate: Option<u32>,
     record: Option<String>,
 }
 
@@ -418,6 +422,10 @@ pub fn parse(args: Vec<String>) -> Result<Config> {
     if full_chroma && !codec.has_full_chroma() {
         bail!("{codec:?} has no 4:4:4 on the hardware encoders");
     }
+    let framerate = video.framerate.unwrap_or(FRAMERATE);
+    if !(1..=MAX_FRAMERATE).contains(&framerate) {
+        bail!("[video] framerate {framerate}: from 1 to {MAX_FRAMERATE}");
+    }
 
     let min = bitrate.min.unwrap_or(MIN_BITRATE);
     // The bitrate follows the estimate by its relative changes: from 0, it never would.
@@ -597,6 +605,7 @@ pub fn parse(args: Vec<String>) -> Result<Config> {
                 ten_bits: false,
                 software,
                 max_bitrate: max,
+                framerate,
             },
             codec_given,
             bitrates,
@@ -855,6 +864,37 @@ mod tests {
         assert_eq!(c.vm.bitrates.max, 20_000);
         assert_eq!(c.providers.statics.0.len(), 2);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The video settings of a configuration file with `video`, the [video] section's.
+    fn parse_file_video(video: &str) -> Result<Config> {
+        let dir = std::env::temp_dir().join(format!(
+            "qdw-config-video-{}-{}",
+            std::process::id(),
+            video.len()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("host.toml");
+        std::fs::write(&path, format!("[video]\n{video}")).unwrap();
+        let config = parse(vec!["--config".into(), path.display().to_string()]);
+        std::fs::remove_dir_all(&dir).unwrap();
+        config
+    }
+
+    #[test]
+    fn the_framerate_is_60_unless_set_from_1_to_240() {
+        let framerate = |video: &str| parse_file_video(video).map(|c| c.vm.settings.framerate);
+        assert_eq!(framerate("").unwrap(), 60);
+        assert_eq!(framerate("framerate = 120").unwrap(), 120);
+        assert_eq!(framerate("framerate = 1").unwrap(), 1);
+        assert_eq!(framerate("framerate = 240").unwrap(), 240);
+        for wrong in ["framerate = 0", "framerate = 241"] {
+            let error = framerate(wrong).unwrap_err();
+            assert!(
+                error.to_string().contains("from 1 to 240"),
+                "{wrong}: {error}"
+            );
+        }
     }
 
     #[test]

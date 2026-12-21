@@ -223,3 +223,20 @@ leaves, or about a minute after a lost connection, so that the client can reconn
 4:2:0 subsampling halves the chroma resolution. Black-on-white text stays sharp, but colored text
 and thin colored lines blur. In HEVC 4:4:4, the Arc A380 corrupts the colors of the top 8 rows.
 See [ARCHITECTURE.md](../ARCHITECTURE.md#codecs) for measurements and the patent situation.
+
+## Frame rate
+
+`[video] framerate` is the most frames a second each screen sends, from 1 to 240, 60 by
+default. The server also asks QEMU for that refresh rate for each guest screen
+(`org.qemu.Display1.UIInfo.Apply`), which QEMU puts in the screen's EDID, so that the guest draws
+as often. A QEMU without that interface gets the screen's size only (`SetUIInfo`), and its guest
+stays at QEMU's 75 Hz. The guest must take the EDID's preferred mode: GNOME on virgl does.
+
+HEVC streams are at most at level 6.2, which allows 4,278,190,080 luma samples a second
+(H.265, table A.8): a screen of 7680x4320 or more at more than about 128 frames a second is
+beyond it, and the encoder refuses it, so that screen shows nothing. 3440x1440 and 3840x2160 stay
+within it up to 240.
+
+The encoder must keep up. Measured on an Arc A380, HEVC 4:4:4 at 3440x1440 and 120 Hz: the guest
+drew 117 to 120 frames a second, and some 111 were encoded, at 8 ms each, against 8.3 ms a frame
+has at that rate.

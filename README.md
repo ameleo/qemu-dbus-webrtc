@@ -105,7 +105,8 @@ host, or through a TURN relay. Details in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 Without guest software:
 
-- Hardware video encoding (VA-API: AV1, HEVC, VP9), up to 60 fps, with a CPU fallback (VP9).
+- Hardware video encoding (VA-API: AV1, HEVC, VP9), at 60 fps by default and up to 240, with a
+  CPU fallback (VP9).
 - Congestion control, and clients behind NATs and firewalls (ICE, STUN, TURN).
 - Up to four monitors, following the client's layout; the resolution follows the client window.
 - Keyboard by scancode, so the guest applies its own layout; audio and microphone.

@@ -232,6 +232,7 @@ mod tests {
             ten_bits: false,
             software,
             max_bitrate: 1000,
+            framerate: 60,
         };
         let gpus = [gpu(vec![
             Support {

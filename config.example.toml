@@ -116,6 +116,9 @@ chroma = "420"
 # Software encoding on the CPU (VP9). Default: false, or true when the host has no hardware
 # encoder.
 software = false
+# The most frames a second each screen sends, from 1 to 240, and the refresh rate its guest
+# screen is asked for (with QEMU's org.qemu.Display1.UIInfo). Default: 60.
+framerate = 60
 # Record each screen's stream to <prefix>-<vm uuid>-<console>.<extension>.
 # record = "/var/tmp/qdw"
 

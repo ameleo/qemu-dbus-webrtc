@@ -369,8 +369,8 @@ the GPU first.
 
 `qdw-video` writes the AV1 and HEVC headers itself (the VP9 driver writes its own). As a result,
 keyframe requests and bitrate changes apply on the next frame, and the streams signal their color
-description. Each screen runs at up to 60 fps. The encoders measure the guest's frame rate and
-spread the bitrate over it.
+description. Each screen runs at up to `[video] framerate` frames a second (60 by default, 240
+at most). The encoders measure the guest's frame rate and spread the bitrate over it.
 
 ### One encoder per screen
 
@@ -531,7 +531,10 @@ permission).
 The guest resolution follows the user's window:
 
 1. Once the window size has been stable for 300 ms, the server requests it from the guest
-   (`SetUIInfo`), rounded to even values between 200 and 8192 pixels.
+   (`UIInfo.Apply`, or `SetUIInfo` on a QEMU without it), rounded to even values between 200
+   and 8192 pixels. With `UIInfo.Apply`, it also asks for a refresh rate of `[video] framerate`
+   Hz, which QEMU puts in the screen's EDID: the guest then draws as often as the video is
+   encoded.
 2. A request sent while the guest boots is lost, because its display driver restores the mode
    Windows remembered. If the guest still shows another size 3 s later, the server requests it
    again, up to three times.
@@ -543,8 +546,8 @@ only the client scales.
 ### Several monitors
 
 The native client supports several monitors. It sends its monitor layout with each monitor's
-position. The guest gets one screen per monitor, in order, at its size and position (`SetUIInfo`
-with offsets), and its other screens are disabled. The guest desktop mirrors the client's layout,
+position. The guest gets one screen per monitor, in order, at its size and position (with
+offsets), and its other screens are disabled. The guest desktop mirrors the client's layout,
 and the pointer moves between screens as on the client.
 
 Each guest screen (one graphic console per head, up to four) has its own encoder and video track.

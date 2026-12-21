@@ -5,7 +5,8 @@
 //! The user's client says the monitors it shows the guest on (`MonitorLayout`): their sizes, and
 //! where they are among each other, the first at 0, 0. Once the layout has settled (a window
 //! being resized sends many), the guest is asked for it, one guest screen per monitor in order
-//! (`SetUIInfo`), and its other screens are turned off: the guest arranges its desktop as the
+//! (`UIInfo.Apply`, with the refresh rate the video is encoded at, or `SetUIInfo` on a QEMU
+//! without it), and its other screens are turned off: the guest arranges its desktop as the
 //! client's, and the pointer goes from one screen to the next as on the client. A request can
 //! be lost: sent while the guest is still booting, before its display driver can apply a mode,
 //! it is ignored, and the driver then restores the mode Windows remembered. So the layout stays
@@ -15,7 +16,7 @@
 use std::time::Duration;
 
 use qdw_protocol::v1::Monitor;
-use qdw_qemu::display::ConsoleProxy;
+use qdw_qemu::display::{ConsoleProxy, UiInfoDict, UiInfoProxy};
 use tokio::sync::watch;
 use tokio::time::Instant;
 use tracing::{info, warn};
@@ -34,6 +35,12 @@ const MAX_SIZE: u32 = 8192;
 /// the user's monitor. A guest screen at the monitor's real density would have Windows offer to
 /// scale it up on a dense monitor, on top of the client's own scaling.
 const DPI: u32 = 96;
+
+/// A guest screen: its console, and the console's UI info if QEMU has it.
+pub struct Screen {
+    pub console: ConsoleProxy<'static>,
+    pub ui_info: Option<UiInfoProxy<'static>>,
+}
 
 /// A guest screen's size and place.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,12 +88,12 @@ pub struct Layout {
 }
 
 impl Layout {
-    /// Follow the wanted layout of the screens of `consoles` (in screen order) until the
-    /// program ends.
-    pub fn start(consoles: Vec<ConsoleProxy<'static>>) -> std::sync::Arc<Self> {
+    /// Follow the wanted layout of `screens` (in screen order) until the program ends, each
+    /// asked for a refresh rate of `refresh` millihertz.
+    pub fn start(screens: Vec<Screen>, refresh: u32) -> std::sync::Arc<Self> {
         let (wanted, wanted_rx) = watch::channel(None);
-        let (shown, shown_rx) = watch::channel(vec![(0, 0); consoles.len()]);
-        tokio::spawn(run(consoles, wanted_rx, shown_rx));
+        let (shown, shown_rx) = watch::channel(vec![(0, 0); screens.len()]);
+        tokio::spawn(run(screens, refresh, wanted_rx, shown_rx));
         std::sync::Arc::new(Self { wanted, shown })
     }
 
@@ -119,20 +126,43 @@ impl Layout {
     }
 }
 
-/// Ask the guest for `screens`, and turn its other screens off, in one go.
-async fn apply(consoles: &[ConsoleProxy<'static>], screens: &[Size]) {
-    for (i, console) in consoles.iter().enumerate() {
-        let result = match screens.get(i) {
-            Some(s) => {
-                console
+/// Ask the guest for `sizes` at `refresh` millihertz, and turn its other screens off, in one
+/// go.
+async fn apply(screens: &[Screen], sizes: &[Size], refresh: u32) {
+    for (i, screen) in screens.iter().enumerate() {
+        let s = sizes.get(i).copied().unwrap_or(Size {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+            width_mm: 0,
+            height_mm: 0,
+        });
+        let result = match &screen.ui_info {
+            Some(ui_info) => ui_info.apply(properties(&s, refresh)).await,
+            None => {
+                screen
+                    .console
                     .set_ui_info(s.width_mm, s.height_mm, s.x, s.y, s.width, s.height)
                     .await
             }
-            None => console.set_ui_info(0, 0, 0, 0, 0, 0).await,
         };
         if let Err(e) = result {
             warn!(screen = i, error = %e, "guest screen size not requested");
         }
+    }
+}
+
+/// What `UIInfo.Apply` takes for a screen of size `s` at `refresh` millihertz.
+fn properties(s: &Size, refresh: u32) -> UiInfoDict {
+    UiInfoDict {
+        width_mm: s.width_mm,
+        height_mm: s.height_mm,
+        xoff: s.x,
+        yoff: s.y,
+        width: s.width,
+        height: s.height,
+        refresh_rate: refresh,
     }
 }
 
@@ -164,7 +194,8 @@ fn check_at(goal: Option<&(Vec<Size>, Instant, u8)>, shown: &[(u32, u32)]) -> Op
 }
 
 async fn run(
-    consoles: Vec<ConsoleProxy<'static>>,
+    consoles: Vec<Screen>,
+    refresh: u32,
     mut wanted: watch::Receiver<Option<Vec<Size>>>,
     mut shown: watch::Receiver<Vec<(u32, u32)>>,
 ) {
@@ -184,7 +215,7 @@ async fn run(
                     continue;
                 }
                 info!(screens = %describe(&screens), "guest screens requested");
-                apply(&consoles, &screens).await;
+                apply(&consoles, &screens, refresh).await;
                 goal = Some((screens, Instant::now(), RETRIES));
             }
             changed = shown.changed() => {
@@ -207,7 +238,7 @@ async fn run(
                 left = *left,
                 "the guest screens are not at the requested sizes: requested again"
             );
-            apply(&consoles, screens).await;
+            apply(&consoles, screens, refresh).await;
             *sent = Instant::now();
         }
     }

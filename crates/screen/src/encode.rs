@@ -16,7 +16,7 @@ use anyhow::{Context, Result, bail};
 pub use qdw_video::PixelFormat;
 use qdw_video_vaapi as hw;
 
-use crate::direct::{Direct, FRAMERATE, Mapping, Picture, Source};
+use crate::direct::{Direct, Mapping, Picture, Source};
 
 /// The video codec.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -202,6 +202,17 @@ pub struct Settings {
     /// The highest bitrate the stream will be set to, in kbit/s: what an AV1 or HEVC stream
     /// says of itself, from its start (its level).
     pub max_bitrate: u32,
+    /// The most frames a second a console sends, from 1 to [`MAX_FRAMERATE`]. The encoders
+    /// measure how many really come, and spread the bitrate over them.
+    pub framerate: u32,
+}
+
+/// The most frames a second [`Settings::framerate`] may say: the encoders' own bound.
+pub const MAX_FRAMERATE: u32 = qdw_video::MAX_FRAMERATE;
+
+/// The time between two frames at `framerate` frames a second (at least 1).
+fn interval(framerate: u32) -> std::time::Duration {
+    std::time::Duration::from_nanos(1_000_000_000 / u64::from(framerate.max(1)))
 }
 
 /// Our own copy of `fd`, and its size, which must hold `height` rows of `stride` bytes from
@@ -343,6 +354,8 @@ pub struct Encoder {
     last_frame: std::cell::Cell<std::time::Instant>,
     /// The bitrate it was last set to, in kbit/s.
     bitrate: std::sync::atomic::AtomicU32,
+    /// The shortest time between two frames, from [`Settings::framerate`].
+    interval: std::time::Duration,
     dropper: std::cell::RefCell<FrameDropper>,
 }
 
@@ -363,6 +376,7 @@ impl Encoder {
             counters,
             last_frame: std::cell::Cell::new(std::time::Instant::now()),
             bitrate: settings.bitrate.into(),
+            interval: interval(settings.framerate),
             dropper: std::cell::RefCell::new(FrameDropper::new(std::time::Instant::now())),
         })
     }
@@ -371,6 +385,7 @@ impl Encoder {
     /// encoded now from the current framebuffer, is a keyframe.
     pub fn restart(&mut self, settings: &Settings) -> Result<()> {
         self.direct.restart(settings)?;
+        self.interval = interval(settings.framerate);
         self.frame()
     }
 
@@ -478,10 +493,10 @@ impl Encoder {
         Ok(())
     }
 
-    /// The shortest time between two frames: the encoders take up to [`FRAMERATE`] frames a
-    /// second, and measure how many really come.
+    /// The shortest time between two frames: the encoders take up to [`Settings::framerate`]
+    /// frames a second, and measure how many really come.
     pub fn frame_interval(&self) -> std::time::Duration {
-        std::time::Duration::from_nanos(1_000_000_000 / u64::from(FRAMERATE))
+        self.interval
     }
 
     /// How long ago the last frame went into the encoder.
@@ -612,6 +627,7 @@ mod tests {
             ten_bits: false,
             software,
             max_bitrate: 4000,
+            framerate: 60,
         };
         let (tx, rx) = std::sync::mpsc::channel();
         let Ok(mut encoder) = Encoder::new(&settings, move |frame: &EncodedFrame| {

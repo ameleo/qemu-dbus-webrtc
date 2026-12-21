@@ -5,6 +5,15 @@ What each release brings. The packages are on the
 
 ## Unreleased
 
+### Added
+
+- **`[video] framerate`:** the most frames a second each screen sends, from 1 to 240, 60 by
+  default (it was fixed at 60). The server also asks QEMU for that refresh rate for each guest
+  screen (`org.qemu.Display1.UIInfo.Apply`, which QEMU puts in the screen's EDID), so that the
+  guest draws as often; on a QEMU without that interface, `SetUIInfo` as before, and the guest
+  keeps QEMU's 75 Hz. With the default, a guest screen's EDID therefore says 60 Hz instead of
+  QEMU's 75 Hz, which the encoders did not send anyway.
+
 ### Changed
 
 - **QEMU 11.2.0:** the patches in `packaging/qemu` now apply to QEMU 11.2.0. The DMA-BUF release
