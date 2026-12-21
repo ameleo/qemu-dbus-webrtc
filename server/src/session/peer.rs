@@ -357,6 +357,7 @@ impl Peer {
             outgoing: HashMap::new(),
             ahead: HashMap::new(),
             next_bulk: 0,
+            bulk: priority::Bulk::new(Instant::now()),
             signals: signals.clone(),
             keyframe: Box::new(keyframe),
             paused: paused.clone(),
@@ -657,6 +658,8 @@ struct State {
     ahead: HashMap<Channel, VecDeque<Vec<u8>>>,
     /// The bulk channel to try first next, in turn (`priority`).
     next_bulk: usize,
+    /// What the association may hold for a bulk message to go in (`priority`).
+    bulk: priority::Bulk,
     signals: mpsc::UnboundedSender<Signal>,
     keyframe: Box<dyn Fn(usize) + Send + Sync>,
     paused: Arc<AtomicBool>,
@@ -912,7 +915,9 @@ impl State {
             let Some(queue) = self.outgoing.get_mut(&channel) else {
                 continue;
             };
-            if write_front(&mut self.rtc, &self.open, channel, queue, |m| &m.0)?.is_some() {
+            if let Some(length) = write_front(&mut self.rtc, &self.open, channel, queue, |m| &m.0)?
+            {
+                self.bulk.wrote(length);
                 return Ok(true);
             }
         }
@@ -920,12 +925,13 @@ impl State {
             let Some(queue) = self.ahead.get_mut(&channel) else {
                 continue;
             };
-            if write_front(&mut self.rtc, &self.open, channel, queue, |m| m)?.is_some() {
+            if let Some(length) = write_front(&mut self.rtc, &self.open, channel, queue, |m| m)? {
+                self.bulk.wrote(length);
                 return Ok(true);
             }
         }
         let bulk = priority::BULK;
-        let mut held = None;
+        let mut room = None;
         for i in 0..bulk.len() {
             let channel = bulk[(self.next_bulk + i) % bulk.len()];
             let Some(queue) = self.outgoing.get_mut(&channel) else {
@@ -934,11 +940,16 @@ impl State {
             if queue.is_empty() || !self.open.contains_key(&channel) {
                 continue;
             }
-            let held = *held.get_or_insert_with(|| buffered(&mut self.rtc, &self.open));
-            if held >= priority::BULK_BUFFERED {
+            let room = *room.get_or_insert_with(|| {
+                let held = buffered(&mut self.rtc, &self.open);
+                self.bulk.room(Instant::now(), held)
+            });
+            if !room {
                 break;
             }
-            if write_front(&mut self.rtc, &self.open, channel, queue, |m| &m.0)?.is_some() {
+            if let Some(length) = write_front(&mut self.rtc, &self.open, channel, queue, |m| &m.0)?
+            {
+                self.bulk.wrote(length);
                 self.next_bulk = (self.next_bulk + i + 1) % bulk.len();
                 return Ok(true);
             }
