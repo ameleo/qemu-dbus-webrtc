@@ -258,8 +258,6 @@ impl Config {
         )
     }
 
-    /// Whether the host serves its own pages: with a broker, only when it has both accounts and
-    /// a certificate; without one, always (and `auth` and `tls` say what is missing).
     /// Whether the host serves its own pages: never with a broker, which serves them.
     pub fn serves_pages(&self) -> bool {
         self.broker.is_none()

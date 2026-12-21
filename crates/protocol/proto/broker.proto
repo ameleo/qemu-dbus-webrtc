@@ -29,10 +29,12 @@ service Broker {
 // Control stream.
 
 message HostMessage {
+  // Was the console page the host served: the broker serves its own (qdw-web).
+  reserved 3;
+  reserved "page";
   oneof message {
     Hello hello = 1;
     Inventory inventory = 2;
-    Page page = 3;
     ConnectFailed connect_failed = 4;
     Metrics metrics = 5;
   }
@@ -80,22 +82,6 @@ enum VmState {
   VM_STATE_PAUSED = 3;
   VM_STATE_STARTING = 4;
   VM_STATE_STOPPING = 5;
-}
-
-// The console page the host serves, after the Hello and again if it changes (a new version).
-// Deprecated: hosts no longer send it, and a broker must not serve it. On the broker's origin, a page from one compromised host
-// would run its script for every user of the broker, with access to the other hosts' VMs. The
-// broker serves the page of the qdw-web crate it is built with instead. To be removed.
-message Page {
-  repeated File files = 1;
-}
-
-message File {
-  // Relative to the VM's page, without a leading "/": "index.html".
-  string path = 1;
-  // Its media type, "text/html; charset=utf-8".
-  string content_type = 2;
-  bytes content = 3;
 }
 
 // The broker asks the host to call `Relay` for a user who opens a VM. The broker has checked the
