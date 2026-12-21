@@ -7,6 +7,12 @@ What each release brings. The packages are on the
 
 ### Changed
 
+- **QEMU 11.2.0:** the patches in `packaging/qemu` now apply to QEMU 11.2.0. The DMA-BUF release
+  fix (0001) is in QEMU 11.2.0. The patch that kept a GL virtio-gpu reset from aborting QEMU
+  (0002) is dropped: 0006 now disables the output before the texture export, so QEMU's own
+  assertion stays. 0004 also lowers the range limits' minima for a preferred mode below them,
+  and 0006 clears the GL damage on each surface switch.
+
 - **No STUN by default with a connection broker:** a host with `[broker]` no longer asks
   Google's STUN server for its public address. Its clients reach it through the deployment's
   TURN relay, or directly on the host's own network, so that address is of no use, and the host

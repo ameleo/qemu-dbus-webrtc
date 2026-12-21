@@ -1,7 +1,7 @@
 From b5720bd5b9cc30c690873ade149848a40e22a66a Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Micka=C3=ABl=20Bourneuf?= <mickael.bourneuf@ameleo.fr>
 Date: Thu, 10 Dec 2026 19:00:41 +0100
-Subject: [PATCH 5/5] ui/dbus: add Mouse.SetAbsPositionIn
+Subject: [PATCH] ui/dbus: add Mouse.SetAbsPositionIn
 
 SetAbsPosition takes a position in the console's surface, and refuses
 one outside of it, so a D-Bus client cannot reach the guest's other
@@ -14,12 +14,12 @@ AI-used-for: code, docs
 Signed-off-by: Mickaël Bourneuf <mickael.bourneuf@ameleo.fr>
 ---
  ui/dbus-console.c    | 35 +++++++++++++++++++++++++++++++++++
- ui/dbus-display1.xml | 26 ++++++++++++++++++++++++++
+ ui/dbus-display1.xml | 28 ++++++++++++++++++++++++++++
  ui/trace-events      |  1 +
- 3 files changed, 62 insertions(+)
+ 3 files changed, 64 insertions(+)
 
 diff --git a/ui/dbus-console.c b/ui/dbus-console.c
-index 947c3b3a..69b732b0 100644
+index 947c3b3..2462fe5 100644
 --- a/ui/dbus-console.c
 +++ b/ui/dbus-console.c
 @@ -484,6 +484,39 @@ dbus_mouse_set_pos(DBusDisplayConsole *ddc,
@@ -48,7 +48,7 @@ index 947c3b3a..69b732b0 100644
 +            "Invalid mouse position");
 +        return DBUS_METHOD_INVOCATION_HANDLED;
 +    }
-+    /* The area's last pixel is the device's last value. */
++    /* A single-pixel axis is mapped to the midpoint by QEMU input. */
 +    qemu_input_queue_abs(ddc->dcl.con, INPUT_AXIS_X, x, 0, width - 1);
 +    qemu_input_queue_abs(ddc->dcl.con, INPUT_AXIS_Y, y, 0, height - 1);
 +    qemu_input_event_sync();
@@ -72,10 +72,10 @@ index 947c3b3a..69b732b0 100644
          "swapped-signal::handle-press", dbus_mouse_press, ddc,
          "swapped-signal::handle-release", dbus_mouse_release, ddc,
 diff --git a/ui/dbus-display1.xml b/ui/dbus-display1.xml
-index a23ca0b8..72036b54 100644
+index a23ca0b..eed9e18 100644
 --- a/ui/dbus-display1.xml
 +++ b/ui/dbus-display1.xml
-@@ -255,6 +255,32 @@
+@@ -255,6 +255,34 @@
        <arg type="u" name="y" direction="in"/>
      </method>
  
@@ -91,8 +91,10 @@ index a23ca0b8..72036b54 100644
 +
 +        The absolute pointer device covers its whole range with the area: (0,
 +        0) and (@width - 1, @height - 1) are the ends of the range. So
-+        the position is not limited to the console. With several consoles, a
-+        caller can thus give positions in the guest's whole desktop. How the
++        the position is not limited to the console. A dimension of one
++        maps its only coordinate to the midpoint of the device's axis.
++        With several consoles, a caller can give positions in the
++        guest's whole desktop. How the
 +        guest lays out the range over its monitors is up to the guest.
 +
 +        Returns an error if not :dbus:prop:`IsAbsolute`, or if the position
@@ -109,7 +111,7 @@ index a23ca0b8..72036b54 100644
          RelMotion:
          @dx: X-delta, in pixels.
 diff --git a/ui/trace-events b/ui/trace-events
-index f5f82c75..e24de017 100644
+index f5f82c7..e24de01 100644
 --- a/ui/trace-events
 +++ b/ui/trace-events
 @@ -196,6 +196,7 @@ dbus_kbd_release(unsigned int keycode) "keycode %u"
@@ -121,5 +123,5 @@ index f5f82c75..e24de017 100644
  dbus_touch_send_event(unsigned int kind, uint32_t num_slot, uint32_t x, uint32_t y) "kind=%u, num_slot=%u, x=%d, y=%d"
  dbus_update(int x, int y, int w, int h) "x=%d, y=%d, w=%d, h=%d"
 -- 
-2.52.0
+2.52.1
 
