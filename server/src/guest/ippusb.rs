@@ -1395,10 +1395,18 @@ impl Device {
     }
 
     fn describe(&self) -> Vec<Vec<u8>> {
+        let mut out = self.endpoints();
+        out.push(self.out(packet::DEVICE_CONNECT, 0, &device_connect()));
+        out
+    }
+
+    /// The device's endpoints, then its interfaces: also what the usb-host sends after a
+    /// configuration or alt setting set, before its status (usbredir 0.7,
+    /// usb_redir_configuration_status and usb_redir_alt_setting_status).
+    fn endpoints(&self) -> Vec<Vec<u8>> {
         vec![
             self.out(packet::EP_INFO, 0, &ep_info(self.scanner())),
             self.out(packet::INTERFACE_INFO, 0, &interface_info(self.scanner())),
-            self.out(packet::DEVICE_CONNECT, 0, &device_connect()),
         ]
     }
 
@@ -1470,12 +1478,14 @@ impl Device {
                 if ok {
                     self.configuration = byte(0);
                 }
+                let mut out = if ok { self.endpoints() } else { Vec::new() };
                 let status = if ok { status::SUCCESS } else { status::STALL };
-                vec![self.out(
+                out.push(self.out(
                     packet::CONFIGURATION_STATUS,
                     id,
                     &[status, self.configuration],
-                )]
+                ));
+                out
             }
             packet::SET_ALT_SETTING => {
                 let (interface, alt) = (byte(0), byte(1));
@@ -1483,8 +1493,10 @@ impl Device {
                 if ok {
                     self.reset(Some(usize::from(interface)));
                 }
+                let mut out = if ok { self.endpoints() } else { Vec::new() };
                 let status = if ok { status::SUCCESS } else { status::STALL };
-                vec![self.out(packet::ALT_SETTING_STATUS, id, &[status, interface, 0])]
+                out.push(self.out(packet::ALT_SETTING_STATUS, id, &[status, interface, 0]));
+                out
             }
             packet::CANCEL_DATA_PACKET => {
                 let mut out = Vec::new();
@@ -2898,6 +2910,38 @@ mod tests {
         );
         assert!(receive(&mut device, 0, 4096).starts_with("HTTP/1.1 501 Not Implemented\r\n"));
         assert!(device.events.is_empty());
+    }
+
+    /// A configuration or alt setting set gives the endpoints and interfaces before its status
+    /// (usbredir 0.7); one refused, its status only.
+    #[test]
+    fn a_set_gives_the_endpoints_first() {
+        let mut device = scanner();
+        let kinds = |device: &mut Device, kind, body: Vec<u8>| -> Vec<u32> {
+            device
+                .packet(Packet { kind, id: 1, body })
+                .unwrap()
+                .iter()
+                .map(|p| u32::from_le_bytes(p[..4].try_into().unwrap()))
+                .collect()
+        };
+        let set = |status| vec![packet::EP_INFO, packet::INTERFACE_INFO, status];
+        assert_eq!(
+            kinds(&mut device, packet::SET_CONFIGURATION, vec![1]),
+            set(packet::CONFIGURATION_STATUS)
+        );
+        assert_eq!(
+            kinds(&mut device, packet::SET_ALT_SETTING, vec![2, 0]),
+            set(packet::ALT_SETTING_STATUS)
+        );
+        assert_eq!(
+            kinds(&mut device, packet::SET_CONFIGURATION, vec![2]),
+            [packet::CONFIGURATION_STATUS]
+        );
+        assert_eq!(
+            kinds(&mut device, packet::SET_ALT_SETTING, vec![3, 0]),
+            [packet::ALT_SETTING_STATUS]
+        );
     }
 
     /// The answers to the packets every device handles alike, byte for byte: a change of the
