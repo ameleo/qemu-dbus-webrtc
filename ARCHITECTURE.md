@@ -415,9 +415,12 @@ The data channels share one SCTP association, which GCC does not count and str0m
   on its channel, after the user's channels: a paste request the guest waits on does not wait
   behind a large copy.
 
-The drain is what the client acknowledges, measured over 50 ms while a transfer waits for room:
-a message of the user's channels finds at most some 40 ms of a transfer ahead of it, whatever
-the link. With a fixed 64 KiB, a client acknowledging in bursts every few milliseconds held a
+The drain is what the client acknowledges, measured over 50 ms while a transfer waits for room
+and averaged over a few measurements. The 40 ms are a target, not a bound: a message of the
+user's channels may find the limit plus one bulk message (about 64 KiB) ahead of it, and the
+limit follows a change of the link a few measurements late. Below some 13 Mbit/s acknowledged
+(64 KiB in 40 ms) the floor holds, as before: up to some 128 KiB ahead, half a second at
+2 Mbit/s. With a fixed 64 KiB, a client acknowledging in bursts every few milliseconds held a
 copy to a USB disk near 12 MB/s on a LAN; with the drain, it went at 16.7 MB/s, against 17.3
 MB/s with 1 MiB (measured). Past that limit, SCTP's own congestion control paces a transfer. A
 transfer is not held to the bandwidth

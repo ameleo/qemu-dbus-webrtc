@@ -10,8 +10,9 @@
 //! (`Bulk`), in turn; past that, SCTP's own congestion control paces them.
 //!
 //! How little is what the association drains in `BULK_DELAY`, as measured while the bulk
-//! channels wait for room, between `BULK_FLOOR` and `BULK_CEILING`: what a message of the
-//! user's channels finds ahead of it. A fixed 64 KiB held a copy to a USB disk near 12 MB/s on
+//! channels wait for room, between `BULK_FLOOR` and `BULK_CEILING`: about what a message of
+//! the user's channels finds ahead of it, plus one bulk message, the limit following a change
+//! of the link a few measurements late. A fixed 64 KiB held a copy to a USB disk near 12 MB/s on
 //! a LAN, a client acknowledging in bursts every few milliseconds; 1 MiB let it go at 17 MB/s
 //! (measured), but would hold the pointer for most of a second behind a copy on a 10 Mbit/s
 //! link.
@@ -45,8 +46,9 @@ pub const BULK_FLOOR: usize = 64 * 1024;
 /// The most the association may hold for a bulk message to go in, whatever it drains.
 pub const BULK_CEILING: usize = 1024 * 1024;
 
-/// How long a message of the user's channels may wait behind the bulk ones, at the rate the
-/// association drains.
+/// How long a message of the user's channels should wait behind the bulk ones, at the rate
+/// the association drains: a target, not a bound (see `Bulk`), and the floor holds below some
+/// 13 Mbit/s.
 pub const BULK_DELAY: Duration = Duration::from_millis(40);
 
 /// How long each measurement of the drain lasts.

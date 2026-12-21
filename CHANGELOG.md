@@ -36,9 +36,11 @@ What each release brings. The packages are on the
 - **Transfers may hold what the link drains in 40 ms.** A transfer entered the association
   only while it held less than 64 KiB, which held a copy to a USB disk near 12 MB/s on a LAN.
   It now may hold what the client acknowledges in 40 ms, measured while the transfer waits for
-  room, from 64 KiB to 1 MiB: the same copy goes at 16.7 MB/s, and a pointer or keyboard
-  message waits at most some 40 ms behind a transfer, on a slow link too. The latency of the
-  pointer and the video during a copy, and the behaviour on a WAN link, are UNTESTED.
+  room, from 64 KiB to 1 MiB: the same copy goes at 16.7 MB/s. A pointer or keyboard message
+  finds some 40 ms of a transfer ahead of it, plus one bulk message, the limit following a
+  change of the link a few measurements late; below some 13 Mbit/s the 64 KiB floor holds, as
+  before. The latency of the pointer and the video during a copy, and the behaviour on a WAN
+  link, are UNTESTED.
 
 ### Fixed
 
