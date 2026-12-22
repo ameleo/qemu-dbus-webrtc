@@ -254,6 +254,7 @@ server process still does not get the host.
 | Document | Contents |
 |---|---|
 | [docs/features.md](docs/features.md) | Everything the server and its clients do, in detail |
+| [docs/video-quality.md](docs/video-quality.md) | Video quality against bitrate, per encoder, measured against H.264 |
 | [docs/quick-start.md](docs/quick-start.md) | Prepare a VM, build and run, for trials and testing |
 | [docs/configuration.md](docs/configuration.md) | Command-line options, accounts, network, TURN relay, connection broker, metrics, codecs |
 | [docs/deployment.md](docs/deployment.md) | The RPM and systemd service, certificates, TPM sealing, certbot renewal |

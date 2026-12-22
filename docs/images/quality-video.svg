@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 420" width="720" height="420" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" role="img" aria-label="Video: perceived quality against bitrate">
+<rect width="720" height="420" rx="8" fill="#ffffff"/>
+<text x="64" y="28" font-size="16" font-weight="600" fill="#191919">Video: perceived quality against bitrate</text>
+<text x="64" y="47" font-size="12" fill="#666666">Sintel trailer, 1080p, 24 fps, constant bitrate. Higher is better.</text>
+<line x1="64" x2="570" y1="364.0" y2="364.0" stroke="#e6e6e6" stroke-width="1"/>
+<text x="56" y="368.0" font-size="11" fill="#666666" text-anchor="end">80</text>
+<line x1="64" x2="570" y1="289.0" y2="289.0" stroke="#e6e6e6" stroke-width="1"/>
+<text x="56" y="293.0" font-size="11" fill="#666666" text-anchor="end">85</text>
+<line x1="64" x2="570" y1="214.0" y2="214.0" stroke="#e6e6e6" stroke-width="1"/>
+<text x="56" y="218.0" font-size="11" fill="#666666" text-anchor="end">90</text>
+<line x1="64" x2="570" y1="139.0" y2="139.0" stroke="#e6e6e6" stroke-width="1"/>
+<text x="56" y="143.0" font-size="11" fill="#666666" text-anchor="end">95</text>
+<line x1="64" x2="570" y1="64.0" y2="64.0" stroke="#e6e6e6" stroke-width="1"/>
+<text x="56" y="68.0" font-size="11" fill="#666666" text-anchor="end">100</text>
+<text x="145.2" y="382" font-size="11" fill="#666666" text-anchor="middle">2 Mbit/s</text>
+<text x="341.0" y="382" font-size="11" fill="#666666" text-anchor="middle">4 Mbit/s</text>
+<text x="536.7" y="382" font-size="11" fill="#666666" text-anchor="middle">8 Mbit/s</text>
+<text x="317.0" y="408" font-size="11" fill="#666666" text-anchor="middle">Bitrate actually used (log scale)</text>
+<text x="16" y="214.0" font-size="11" fill="#666666" text-anchor="middle" transform="rotate(-90 16 214.0)">VMAF</text>
+<path d="M108.7,100.8 L283.8,84.7 L479.4,78.7" fill="none" stroke="#257de0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="108.7" cy="100.8" r="4.5" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>AV1: 97.5 VMAF at 1.8 Mbit/s</title></circle>
+<circle cx="283.8" cy="84.7" r="4.5" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>AV1: 98.6 VMAF at 3.3 Mbit/s</title></circle>
+<circle cx="479.4" cy="78.7" r="4.5" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>AV1: 99.0 VMAF at 6.5 Mbit/s</title></circle>
+<path d="M134.7,120.9 L327.6,83.2 L517.6,78.1" fill="none" stroke="#f47230" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="134.7" cy="120.9" r="4.5" fill="#f47230" stroke="#ffffff" stroke-width="2"><title>HEVC: 96.2 VMAF at 1.9 Mbit/s</title></circle>
+<circle cx="327.6" cy="83.2" r="4.5" fill="#f47230" stroke="#ffffff" stroke-width="2"><title>HEVC: 98.7 VMAF at 3.8 Mbit/s</title></circle>
+<circle cx="517.6" cy="78.1" r="4.5" fill="#f47230" stroke="#ffffff" stroke-width="2"><title>HEVC: 99.1 VMAF at 7.5 Mbit/s</title></circle>
+<path d="M128.2,122.2 L326.6,90.9 L519.9,81.3" fill="none" stroke="#00b894" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="128.2" cy="122.2" r="4.5" fill="#00b894" stroke="#ffffff" stroke-width="2"><title>VP9: 96.1 VMAF at 1.9 Mbit/s</title></circle>
+<circle cx="326.6" cy="90.9" r="4.5" fill="#00b894" stroke="#ffffff" stroke-width="2"><title>VP9: 98.2 VMAF at 3.8 Mbit/s</title></circle>
+<circle cx="519.9" cy="81.3" r="4.5" fill="#00b894" stroke="#ffffff" stroke-width="2"><title>VP9: 98.8 VMAF at 7.5 Mbit/s</title></circle>
+<path d="M135.3,133.9 L331.1,87.5 L519.9,79.7" fill="none" stroke="#f2a600" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="135.3" cy="133.9" r="4.5" fill="#f2a600" stroke="#ffffff" stroke-width="2"><title>HEVC 4:4:4: 95.3 VMAF at 1.9 Mbit/s</title></circle>
+<circle cx="331.1" cy="87.5" r="4.5" fill="#f2a600" stroke="#ffffff" stroke-width="2"><title>HEVC 4:4:4: 98.4 VMAF at 3.9 Mbit/s</title></circle>
+<circle cx="519.9" cy="79.7" r="4.5" fill="#f2a600" stroke="#ffffff" stroke-width="2"><title>HEVC 4:4:4: 99.0 VMAF at 7.5 Mbit/s</title></circle>
+<path d="M129.7,141.3 L323.5,95.4 L521.8,83.4" fill="none" stroke="#ee7fac" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="129.7" cy="141.3" r="4.5" fill="#ee7fac" stroke="#ffffff" stroke-width="2"><title>VP9 4:4:4: 94.8 VMAF at 1.9 Mbit/s</title></circle>
+<circle cx="323.5" cy="95.4" r="4.5" fill="#ee7fac" stroke="#ffffff" stroke-width="2"><title>VP9 4:4:4: 97.9 VMAF at 3.8 Mbit/s</title></circle>
+<circle cx="521.8" cy="83.4" r="4.5" fill="#ee7fac" stroke="#ffffff" stroke-width="2"><title>VP9 4:4:4: 98.7 VMAF at 7.6 Mbit/s</title></circle>
+<path d="M111.4,278.0 L319.8,117.5 L525.3,83.5" fill="none" stroke="#666666" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="6 4"/>
+<circle cx="111.4" cy="278.0" r="4.5" fill="#666666" stroke="#ffffff" stroke-width="2"><title>H.264 (x264): 85.7 VMAF at 1.8 Mbit/s</title></circle>
+<circle cx="319.8" cy="117.5" r="4.5" fill="#666666" stroke="#ffffff" stroke-width="2"><title>H.264 (x264): 96.4 VMAF at 3.7 Mbit/s</title></circle>
+<circle cx="525.3" cy="83.5" r="4.5" fill="#666666" stroke="#ffffff" stroke-width="2"><title>H.264 (x264): 98.7 VMAF at 7.7 Mbit/s</title></circle>
+<line x1="523.6" y1="78.1" x2="580" y2="78.1" stroke="#e6e6e6" stroke-width="1"/>
+<circle cx="586" cy="78.1" r="4" fill="#f47230"/>
+<text x="594" y="82.1" font-size="12" fill="#191919">HEVC <tspan fill="#666666">99.1</tspan></text>
+<line x1="485.4" y1="78.7" x2="580" y2="93.1" stroke="#e6e6e6" stroke-width="1"/>
+<circle cx="586" cy="93.1" r="4" fill="#257de0"/>
+<text x="594" y="97.1" font-size="12" fill="#191919">AV1 <tspan fill="#666666">99.0</tspan></text>
+<line x1="525.9" y1="79.7" x2="580" y2="108.1" stroke="#e6e6e6" stroke-width="1"/>
+<circle cx="586" cy="108.1" r="4" fill="#f2a600"/>
+<text x="594" y="112.1" font-size="12" fill="#191919">HEVC 4:4:4 <tspan fill="#666666">99.0</tspan></text>
+<line x1="525.9" y1="81.3" x2="580" y2="123.1" stroke="#e6e6e6" stroke-width="1"/>
+<circle cx="586" cy="123.1" r="4" fill="#00b894"/>
+<text x="594" y="127.1" font-size="12" fill="#191919">VP9 <tspan fill="#666666">98.8</tspan></text>
+<line x1="527.8" y1="83.4" x2="580" y2="138.1" stroke="#e6e6e6" stroke-width="1"/>
+<circle cx="586" cy="138.1" r="4" fill="#ee7fac"/>
+<text x="594" y="142.1" font-size="12" fill="#191919">VP9 4:4:4 <tspan fill="#666666">98.7</tspan></text>
+<line x1="531.3" y1="83.5" x2="580" y2="153.1" stroke="#e6e6e6" stroke-width="1"/>
+<circle cx="586" cy="153.1" r="4" fill="#666666"/>
+<text x="594" y="157.1" font-size="12" fill="#191919">H.264 (x264) <tspan fill="#666666">98.7</tspan></text>
+</svg>
