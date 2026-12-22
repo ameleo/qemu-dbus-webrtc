@@ -9,9 +9,14 @@ audio to a web browser or a native client.
   input, audio, USB devices, cameras and printers all go through QEMU's virtual hardware. A
   guest agent is optional, for what needs the guest OS's cooperation: clipboard, file copy,
   session lock, shadowing.
-- **Network-independent access.** The guest needs no network path to its user, nor any network
-  at all: the server reaches the VM's display through QEMU, on the host. A VM in an isolated or
-  micro-segmented network, or without one, is still used remotely.
+- **No network needed in the guest.** The guest needs no network path to its user, nor any
+  network at all: the server reaches the VM's display through QEMU, on the host. A VM in an
+  isolated or micro-segmented network, or without one, is still used remotely.
+- **No directory needed.** Remote access does not depend on Active Directory or any other
+  directory: users sign in to the connection broker, and the guest is not reached over the
+  network. Each guest joins Active Directory, Microsoft Entra ID, or neither, as its owner
+  chooses. Hosting several organizations needs no domain of the provider's, and nothing to
+  federate: see [Identity and directories](#identity-and-directories).
 - **Native peripheral redirection.** Security keys (FIDO2) and smart cards, webcams and the
   client's network printers reach the guest as standard USB devices (USB redirection, a UVC
   webcam, an IPP-over-USB printer), handled by the guest's own drivers.
@@ -103,27 +108,51 @@ host, or through a TURN relay. Details in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Features
 
-Without guest software:
+| | Feature | Agentless |
+|:---:|---|:---:|
+| 🎬 | **Smooth, sharp video:** AV1, HEVC or VP9 encoded on the host's GPU, up to 240 fps, 4:4:4 for crisp text | ✅ |
+| 🖥️ | **Up to four monitors,** following the client's layout; the resolution follows the window | ✅ |
+| ⌨️ | **Keyboard and mouse:** the guest's own keyboard layout; the pointer across all monitors (QEMU patch) | ✅ |
+| 🔊 | **Sound and microphone** | ✅ |
+| 🔑 | **Security keys and smart cards:** FIDO2, smart card, OTP, with the guest's own drivers (native client) | ✅ |
+| 📷 | **Webcams,** with their controls: focus, zoom, brightness | ✅ |
+| 🖨️ | **Printers and scanners,** with no driver to install in the guest (native client) | ✅ |
+| ⚡ | **From power-on:** UEFI firmware, boot menu, OS installation, updates at boot, recovery | ✅ |
+| 🌍 | **Any network:** through NATs and firewalls, a TURN relay if needed; full bitrate on the LAN | ✅ |
+| 🔄 | **Reset** of a guest that no longer answers | ✅ |
+| 📊 | **Metrics** for Prometheus | ✅ |
+| 📋 | **Clipboard:** text and images, both ways | Agent |
+| 📁 | **Files:** copy and paste, both ways (native client) | Agent |
+| 🔒 | **Session lock** when the user leaves | Agent |
+| 👀 | **Shadowing,** with the signed-in user's consent | Agent |
 
-- Hardware video encoding (VA-API: AV1, HEVC, VP9), at 60 fps by default and up to 240, with a
-  CPU fallback (VP9).
-- Congestion control, and clients behind NATs and firewalls (ICE, STUN, TURN).
-- Up to four monitors, following the client's layout; the resolution follows the client window.
-- Keyboard by scancode, so the guest applies its own layout; audio and microphone.
-- USB devices (FIDO2, smart cards), cameras (UVC) and network printers (IPP over USB) in the
-  guest, with its own drivers; USB devices and printers from the native client.
-- Reset of a guest that no longer answers; metrics for Prometheus.
-
-With the optional [guest agent](https://github.com/ameleo/qdw-agent) (Linux and Windows):
-clipboard, file copy and paste, session lock when the user leaves, and shadowing with the user's
-consent.
+Eleven of the fifteen work with nothing installed in the guest. The other four need the optional
+guest agent, for Linux and Windows: [qdw-agent](https://github.com/ameleo/qdw-agent). Codecs,
+limits and settings are in [docs/features.md](docs/features.md).
 
 Clients: the web page the server serves (Chrome, Firefox, Edge), and a native client based on
 libwebrtc, [qdw-client](https://github.com/ameleo/qdw-client), in development (Windows first).
 The client protocol is defined in Protocol Buffers
 ([qdw.proto](crates/protocol/proto/qdw.proto)), so other clients can be built from it.
 
-Details in [docs/features.md](docs/features.md).
+## Identity and directories
+
+The access path and the guest's own sign-in are separate:
+
+| | Who handles it | Directory |
+|---|---|---|
+| Signing in to the service | The connection broker (or, in direct access, the host's accounts) | The broker's identity provider |
+| Reaching the VM | The host, through QEMU; the guest is not reached over the network | None |
+| Signing in to the guest | The guest OS, as on a physical PC | Whatever the guest joined: Active Directory, Microsoft Entra ID, or local accounts |
+
+As a result:
+
+- **The guest's directory is its owner's choice.** A VM joins an on-premises Active Directory,
+  Microsoft Entra ID, or no directory at all, and the remote access works the same. The guest
+  reaches its directory over its own network, if it joins one.
+- **Hosting several organizations needs nothing shared.** Each organization's VMs join that
+  organization's own directory. The provider runs no domain for its customers, its hosts belong
+  to none of their directories, and there is no trust or federation to set up between them.
 
 ## Tested with
 
