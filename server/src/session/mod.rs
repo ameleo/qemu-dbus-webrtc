@@ -5,6 +5,7 @@
 
 pub mod audio;
 pub mod http;
+pub mod inbox;
 pub mod input;
 pub mod layout;
 pub mod peer;

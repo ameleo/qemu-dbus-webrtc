@@ -40,6 +40,7 @@ use qdw_screen::encode::{Codec, HevcFmtp};
 use crate::network::mux::{Datagram, Registration};
 use crate::network::stun;
 use crate::session::audio::Mic;
+use crate::session::inbox;
 use crate::session::priority;
 use crate::session::transport::{
     Bitrates, Channel, MAX_SCREENS, Path, Signal, SoundViewers, Start, VideoViewers, Viewer, leave,
@@ -77,6 +78,13 @@ const IMMEDIATE: u32 = 1024;
 
 /// The datagrams of a session wait at most this many for its task.
 const INCOMING: usize = 1024;
+
+/// Camera frames are dropped while more than this waits for the session, in bytes, whatever it
+/// is: about a second of a camera at a high bitrate.
+const CAMERA_WAITING: usize = 1024 * 1024;
+
+/// How often a client's camera is asked again for a keyframe that does not come.
+const KEYFRAME_RETRY: Duration = Duration::from_secs(1);
 
 /// What the session's task is asked to do.
 enum Command {
@@ -121,7 +129,7 @@ impl Peer {
     /// lost frame, or the start).
     pub fn start(
         start: Start,
-        signals: mpsc::UnboundedSender<Signal>,
+        signals: inbox::Sender<Signal>,
         keyframe: impl Fn(usize) + Send + Sync + 'static,
     ) -> Result<Self> {
         let Start {
@@ -335,7 +343,7 @@ impl Peer {
             Codec::Hevc => with_hevc_fmtp(offer, Codec::hevc_fmtp(full_chroma, ten_bits)),
             _ => offer,
         };
-        let _ = signals.send(Signal::Offer(offer));
+        let _ = signals.send(Signal::Offer(offer), 0);
 
         let (commands_tx, commands) = mpsc::unbounded_channel();
         let paused = Arc::new(AtomicBool::new(false));
@@ -383,7 +391,7 @@ impl Peer {
             if let Err(e) = ended {
                 warn!(error = %format!("{e:#}"), "peer connection");
             }
-            let _ = signals.send(Signal::Closed);
+            let _ = signals.send(Signal::Closed, 0);
         });
 
         let id = crate::session::transport::viewer_id();
@@ -686,6 +694,45 @@ struct Camera {
     pps: Option<Vec<u8>>,
     /// Frames were lost: the next ones are dropped until a keyframe.
     broken: bool,
+    /// When that keyframe was last asked.
+    asked: Option<Instant>,
+}
+
+/// What becomes of a camera's frame.
+#[derive(Debug, PartialEq, Eq)]
+enum Relay {
+    Goes,
+    Dropped,
+    /// Dropped, and a keyframe is to be asked.
+    KeyframeNeeded,
+}
+
+impl Camera {
+    /// A frame came at `now`: right after the last one or not, a keyframe or not, the session
+    /// `behind` or not.
+    fn frame(&mut self, contiguous: bool, idr: bool, behind: bool, now: Instant) -> Relay {
+        if behind {
+            self.broken = true;
+            return Relay::Dropped;
+        }
+        if idr {
+            self.broken = false;
+            self.asked = None;
+            return Relay::Goes;
+        }
+        self.broken |= !contiguous;
+        if !self.broken {
+            return Relay::Goes;
+        }
+        // At each loss, which may be the keyframe's; and again while it does not come, as the
+        // request may be lost too.
+        let due = |at: Instant| now.saturating_duration_since(at) >= KEYFRAME_RETRY;
+        if !contiguous || self.asked.is_none_or(due) {
+            self.asked = Some(now);
+            return Relay::KeyframeNeeded;
+        }
+        Relay::Dropped
+    }
 }
 
 /// The session's task's state.
@@ -712,7 +759,7 @@ struct State {
     next_bulk: usize,
     /// What the association may hold for a bulk message to go in (`priority`).
     bulk: priority::Bulk,
-    signals: mpsc::UnboundedSender<Signal>,
+    signals: inbox::Sender<Signal>,
     keyframe: Box<dyn Fn(usize) + Send + Sync>,
     paused: Arc<AtomicBool>,
     bitrates: Bitrates,
@@ -1036,7 +1083,7 @@ impl State {
             && estimate > max
         {
             self.estimate = Some(max);
-            let _ = self.signals.send(Signal::Estimate(max));
+            let _ = self.signals.send(Signal::Estimate(max), 0);
         }
     }
 
@@ -1086,7 +1133,7 @@ impl State {
                 let kbps = kbps.clamp(self.bitrates.min, self.max);
                 if self.estimate != Some(kbps) {
                     self.estimate = Some(kbps);
-                    let _ = self.signals.send(Signal::Estimate(kbps));
+                    let _ = self.signals.send(Signal::Estimate(kbps), 0);
                 }
             }
             Event::ChannelOpen(id, label) => {
@@ -1096,12 +1143,16 @@ impl State {
                 };
                 debug!(?channel, "data channel open");
                 self.open.insert(channel, id);
-                let _ = self.signals.send(Signal::Open(channel));
+                let _ = self.signals.send(Signal::Open(channel), 0);
             }
             Event::ChannelData(data) => {
                 if let Some(&channel) = self.channels.get(&data.id) {
                     debug!(?channel, bytes = data.data.len(), "data channel message");
-                    let _ = self.signals.send(Signal::Message(channel, data.data));
+                    let bytes = data.data.len();
+                    // Over the limit: the session ends (`viewer`).
+                    let _ = self
+                        .signals
+                        .send(Signal::Message(channel, data.data), bytes);
                 }
             }
             Event::ChannelClose(id) => {
@@ -1145,7 +1196,7 @@ impl State {
                         }
                         self.path = Some(path);
                         info!(kind = %path.kind, %remote, "media path");
-                        let _ = self.signals.send(Signal::Path(path));
+                        let _ = self.signals.send(Signal::Path(path), 0);
                         self.bound_to(path);
                     }
                 }
@@ -1217,16 +1268,16 @@ impl State {
             }
         }
         let idr = types.contains(&5);
-        if !data.contiguous && !idr {
-            camera.broken = true;
-        }
-        if camera.broken && !idr {
-            if !data.contiguous {
+        // The session is behind, waiting on the VM: video is not worth keeping for later.
+        let behind = self.signals.waiting() > CAMERA_WAITING;
+        match camera.frame(data.contiguous, idr, behind, Instant::now()) {
+            Relay::Goes => {}
+            Relay::Dropped => return,
+            Relay::KeyframeNeeded => {
                 self.camera_keyframe(&mid.to_string());
+                return;
             }
-            return;
         }
-        camera.broken = false;
         let mut frame = Vec::with_capacity(data.data.len() + 64);
         if idr && !types.contains(&7) {
             for set in [&camera.sps, &camera.pps].into_iter().flatten() {
@@ -1235,10 +1286,14 @@ impl State {
             }
         }
         frame.extend_from_slice(&data.data);
-        let _ = self.signals.send(Signal::CameraFrame {
-            mid: mid.to_string(),
-            data: frame,
-        });
+        let bytes = frame.len();
+        let _ = self.signals.send(
+            Signal::CameraFrame {
+                mid: mid.to_string(),
+                data: frame,
+            },
+            bytes,
+        );
     }
 }
 
@@ -1287,6 +1342,35 @@ fn path_kind(kinds: &HashMap<SocketAddr, CandidateKind>, remote: SocketAddr) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// More than a test's session ever has waiting.
+    const SIGNALS: usize = 64 * 1024 * 1024;
+
+    /// A camera's frames after a loss wait for a keyframe, asked at each loss and again every
+    /// `KEYFRAME_RETRY`; those of a session that is behind are dropped the same way.
+    #[test]
+    fn a_camera_waits_for_a_keyframe() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut camera = Camera::default();
+        assert_eq!(camera.frame(true, true, false, at(0)), Relay::Goes);
+        assert_eq!(camera.frame(true, false, false, at(33)), Relay::Goes);
+        // Lost, asked; the keyframe lost in turn, asked again at once.
+        let needed = Relay::KeyframeNeeded;
+        assert_eq!(camera.frame(false, false, false, at(100)), needed);
+        assert_eq!(camera.frame(true, false, false, at(133)), Relay::Dropped);
+        assert_eq!(camera.frame(false, false, false, at(200)), needed);
+        // The request lost: no loss tells it, only time.
+        assert_eq!(camera.frame(true, false, false, at(1199)), Relay::Dropped);
+        assert_eq!(camera.frame(true, false, false, at(1200)), needed);
+        assert_eq!(camera.frame(true, true, false, at(1300)), Relay::Goes);
+        assert_eq!(camera.frame(true, false, false, at(1333)), Relay::Goes);
+        // The session behind: dropped, a keyframe too, nothing asked before there is room.
+        assert_eq!(camera.frame(true, false, true, at(1400)), Relay::Dropped);
+        assert_eq!(camera.frame(true, true, true, at(1433)), Relay::Dropped);
+        assert_eq!(camera.frame(true, false, false, at(1466)), needed);
+        assert_eq!(camera.frame(true, true, false, at(1500)), Relay::Goes);
+    }
 
     #[test]
     fn nal_units_of_an_access_unit() {
@@ -1338,7 +1422,7 @@ mod tests {
             ),
             (Codec::Vp9, true, false, "a=fmtp:96 profile-id=1"),
         ] {
-            let (signals_tx, mut signals) = mpsc::unbounded_channel();
+            let (signals_tx, mut signals) = inbox::channel(SIGNALS);
             let _peer = Peer::start(
                 Start {
                     codec,
@@ -1388,7 +1472,7 @@ mod tests {
     async fn a_client_connects() {
         let viewers = VideoViewers::default();
         let audio_viewers = SoundViewers::default();
-        let (signals_tx, mut signals) = mpsc::unbounded_channel();
+        let (signals_tx, mut signals) = inbox::channel(SIGNALS);
         let keyframes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let asked = keyframes.clone();
         let peer = Peer::start(
@@ -1523,7 +1607,7 @@ mod tests {
                 echoed = true;
                 continue;
             }
-            while let Ok(signal) = signals.try_recv() {
+            while let Some(signal) = signals.try_recv() {
                 match signal {
                     Signal::Message(channel, message) => {
                         assert_eq!(
@@ -1735,8 +1819,8 @@ mod tests {
             public: Vec::new(),
             stun: None,
         };
-        let (a_tx, mut a_signals) = mpsc::unbounded_channel();
-        let (b_tx, mut b_signals) = mpsc::unbounded_channel();
+        let (a_tx, mut a_signals) = inbox::channel(SIGNALS);
+        let (b_tx, mut b_signals) = inbox::channel(SIGNALS);
         let a = Peer::start(start(), a_tx, |_| {}).unwrap();
         let b = Peer::start(start(), b_tx, |_| {}).unwrap();
         let (Some(Signal::Offer(a_offer)), Some(Signal::Offer(b_offer))) =
@@ -1784,7 +1868,7 @@ mod tests {
     /// reached through the default route).
     #[tokio::test]
     async fn public_address_and_udp_ports() {
-        let (signals_tx, mut signals) = mpsc::unbounded_channel();
+        let (signals_tx, mut signals) = inbox::channel(SIGNALS);
         let public: IpAddr = "203.0.113.7".parse().unwrap();
         let _peer = Peer::start(
             Start {

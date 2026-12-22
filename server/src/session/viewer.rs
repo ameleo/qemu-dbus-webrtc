@@ -6,7 +6,6 @@ use anyhow::Result;
 use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot, watch};
 use tracing::{Instrument, debug, info, warn};
 
-use qdw_protocol::Message;
 use qdw_protocol::fragment::{self, Reassembler};
 use qdw_protocol::v1::camera_message::Message as CameraIn;
 use qdw_protocol::v1::{
@@ -15,13 +14,15 @@ use qdw_protocol::v1::{
     Microphone, MonitorLayout, PointerMode, Power, PowerAction, PowerDone, SessionDescription,
     VideoPause, Waiting, client_message, control_message, ended, server_message,
 };
+use qdw_protocol::{MAX_CLIPBOARD, Message};
 
 use super::shared::{Request, Shared};
 use super::signalling::{Rights, Socket, close, receive, refuse, report_path, send};
 use crate::guest::clipboard::{ViewerClipboard, ViewerFollow};
-use crate::guest::consent::{Granted, Kind, Refused};
+use crate::guest::consent::{Granted, GrantedView, Kind, Refused};
 use crate::guest::usb::{UsbFollow, ViewerUsb};
 use crate::guest::uvc;
+use crate::session::inbox;
 use crate::session::input::ViewerInput;
 use crate::session::layout::Size;
 use crate::session::pointer::{self, Pointer};
@@ -136,7 +137,7 @@ pub(crate) async fn viewer(
     let deep = codecs.iter().any(|c| shared.codec.deep_by(c));
     let (depth_id, ten_bits) = shared.depths.join(deep);
     let _ = shared.requests.send(Request::TenBits(ten_bits));
-    let (signals_tx, mut signals) = mpsc::unbounded_channel();
+    let (signals_tx, mut signals) = inbox::channel(SIGNALS_WAITING);
     let requests = shared.requests.clone();
     let consoles: Vec<u32> = shared.screens.iter().map(|s| s.console).collect();
     let public = match &shared.network.public_address {
@@ -225,12 +226,25 @@ pub(crate) async fn viewer(
         state.input.wake().await;
     }
     let (user_id, taken_over) = user.unzip();
-    // The session waits on calls to the VM: when the VM stops, one may only fail when its bus
-    // goes, seconds later. The session ends as soon as the display loop sees the VM stop,
-    // whatever it waits on.
+    // The session waits on the client and on calls to the VM, seconds at times. What ends it is
+    // watched beside it, and drops it whatever it waits on: a user whose right to watch or to use
+    // the VM is over must not keep it by holding the session up. When the VM stops, a call may
+    // only fail when its bus goes, seconds later: the display loop sees it stop before.
+    let mut watching = watching;
+    let consent = watching.as_ref().map(Granted::view);
     let mut vm_stopped = shared.vm_stopped.clone();
-    let ended = tokio::select! {
-        ended = run(
+    let over = Over {
+        taken_over,
+        watching: watching.as_mut(),
+        server_stopping,
+        vm_stopped: vm_stopped.clone(),
+        expires,
+        cut: socket.cut(),
+        overflowed: signals.overflowed(),
+    };
+    let ended = until_over(
+        over,
+        run(
             &mut socket,
             &session,
             &mut signals,
@@ -242,24 +256,27 @@ pub(crate) async fn viewer(
                 clip,
                 usb: usb_follow,
                 usb_slots,
-                taken_over,
-                server_stopping,
-                expires,
+                user: !shadow,
                 // The VM's power actions, for a user who may ask them.
                 power_actions: match &shared.power {
                     Some(control) if rights.power && !shadow => control.actions().to_vec(),
                     _ => Vec::new(),
                 },
-                watching,
+                consent,
                 who: rights.who,
             },
             &shared,
-        ) => ended,
-        true = async { vm_stopped.wait_for(|stopped| *stopped).await.is_ok() } => {
-            info!("the VM stopped: the session ends");
-            Ok(Departure::VmStopped)
-        }
-    };
+        ),
+    )
+    .await;
+    // The peer connection goes first: nothing more of the guest reaches the client from here,
+    // while why it ended is looked for and the client is told, however slowly it reads.
+    drop(session);
+    // The guest's user is no longer watched.
+    drop(watching);
+    // Its USB devices leave the guest, their slots free for the next user (one who took the
+    // session over may be waiting for them): closing the slots' streams asks nothing of the VM.
+    state.usb.release();
     // A VM that stops (shut down, powered off) may break the session before the display loop
     // sees it stop: a failure then is the VM stopping, a normal end the client does not retry.
     let ended = match ended {
@@ -282,25 +299,14 @@ pub(crate) async fn viewer(
         }
         ended => ended,
     };
-    // The peer connection goes first: nothing more of the guest reaches the client while it is
-    // told the session ended, however slowly it reads.
-    drop(session);
-    // Its USB devices leave the guest, their slots free for the next user (one who took the
-    // session over may be waiting for them): closing the slots' streams asks nothing of the VM.
-    state.usb.release();
     let told_why = match ended {
         Ok(Departure::ConsentStopped) => Some(ended::Reason::ConsentStopped),
         Ok(Departure::Revoked) => Some(ended::Reason::Revoked),
-        _ => None,
+        Ok(Departure::TakenOver) => Some(ended::Reason::TakenOver),
+        Ok(Departure::ServerStopping) => Some(ended::Reason::ServerStopping),
+        Ok(Departure::Expired) => Some(ended::Reason::Expired),
+        Ok(Departure::Left | Departure::Lost | Departure::VmStopped) | Err(_) => None,
     };
-    if let Some(reason) = told_why {
-        let reason = reason.into();
-        let told = send(
-            &mut socket,
-            server_message::Message::Ended(Ended { reason }),
-        );
-        let _ = tokio::time::timeout(TELL_TIME, told).await;
-    }
     // Whatever ended the session, the WebSocket closes with a close frame, whose status tells
     // the client how: a normal end, the server going away (it may come back), or a failure.
     let code = match &ended {
@@ -308,10 +314,24 @@ pub(crate) async fn viewer(
         Ok(_) => axum::extract::ws::close_code::NORMAL,
         Err(_) => axum::extract::ws::close_code::ERROR,
     };
-    close(&mut socket, code).await;
-    // Leave no key or button pressed in the guest, and the clipboard to the guest; of a VM that
-    // stopped, there is nothing left to release, and calls to it would wait in vain.
-    if !*shared.vm_stopped.borrow() {
+    let told = async {
+        if let Some(reason) = told_why {
+            let reason = reason.into();
+            let told = send(
+                &mut socket,
+                server_message::Message::Ended(Ended { reason }),
+            );
+            let _ = tokio::time::timeout(TELL_TIME, told).await;
+        }
+        close(&mut socket, code).await;
+    };
+    // Leave no key or button pressed in the guest, and the clipboard to the guest, without
+    // waiting for the client; of a VM that stopped, there is nothing left to release, and calls to
+    // it would wait in vain.
+    let released = async {
+        if *shared.vm_stopped.borrow() {
+            return;
+        }
         let release = async {
             if let Err(e) = state.input.release_all().await {
                 debug!(error = %format!("{e:#}"), "keys not released");
@@ -323,7 +343,8 @@ pub(crate) async fn viewer(
         if tokio::time::timeout(RELEASE_TIME, release).await.is_err() {
             debug!("the guest did not answer: the session's keys and devices not all released");
         }
-    }
+    };
+    tokio::join!(told, released);
     if let Some(id) = user_id {
         shared.user.leave(id);
     }
@@ -341,6 +362,91 @@ pub(crate) async fn viewer(
         ended
     };
     (ended, user_id)
+}
+
+/// What ends a session from outside of it.
+struct Over<'a, F> {
+    /// For the user: another client took the session over. `None` for a shadow client.
+    taken_over: Option<oneshot::Receiver<()>>,
+    /// For a shadow client: the consent it watches by.
+    watching: Option<&'a mut Granted>,
+    /// Turns true when the server stops.
+    server_stopping: watch::Receiver<bool>,
+    /// Turns true when the VM stops.
+    vm_stopped: watch::Receiver<bool>,
+    /// When the sign-in's lifetime is over, if the session has one.
+    expires: Option<tokio::time::Instant>,
+    /// The broker's side of the session's signalling (`Socket::cut`).
+    cut: futures_util::future::BoxFuture<'static, anyhow::Error>,
+    /// The client sent more than the session keeps waiting.
+    overflowed: F,
+}
+
+/// Run `session` until it ends, or until what ends it from outside: then it is dropped, wherever
+/// it was.
+async fn until_over(
+    over: Over<'_, impl Future<Output = ()>>,
+    session: impl Future<Output = Result<Departure>>,
+) -> Result<Departure> {
+    /// Waits for a flag that may never turn true, its sender gone.
+    async fn turned(mut flag: watch::Receiver<bool>) {
+        if flag.wait_for(|set| *set).await.is_err() {
+            std::future::pending().await
+        }
+    }
+    let Over {
+        taken_over,
+        watching,
+        server_stopping,
+        vm_stopped,
+        expires,
+        cut,
+        overflowed,
+    } = over;
+    let taken_over = async {
+        match taken_over {
+            Some(taken_over) => {
+                let _ = taken_over.await;
+            }
+            None => std::future::pending().await,
+        }
+    };
+    let consent_stopped = async {
+        match watching {
+            Some(granted) => granted.stopped().await,
+            None => std::future::pending().await,
+        }
+    };
+    let expired = async {
+        match expires {
+            Some(at) => tokio::time::sleep_until(at).await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        // Once one of these is ready, the session goes no further.
+        biased;
+        () = taken_over => {
+            info!("another client took the session over");
+            Ok(Departure::TakenOver)
+        }
+        () = consent_stopped => {
+            info!("the guest's user stopped being watched: the shadow session ends");
+            Ok(Departure::ConsentStopped)
+        }
+        e = cut => Err(e),
+        () = turned(server_stopping) => Ok(Departure::ServerStopping),
+        () = expired => {
+            info!("the sign-in's lifetime is over: the session ends");
+            Ok(Departure::Expired)
+        }
+        () = turned(vm_stopped) => {
+            info!("the VM stopped: the session ends");
+            Ok(Departure::VmStopped)
+        }
+        () = overflowed => Err(anyhow::anyhow!("the client sends more than its session takes")),
+        ended = session => ended,
+    }
 }
 
 /// A task aborted when dropped: a request for control the client no longer waits for.
@@ -444,6 +550,11 @@ fn departure_on(e: &anyhow::Error) -> Departure {
     }
 }
 
+/// What a client may have waiting for its session, in bytes, while the session waits on the VM:
+/// its answers to the guest's pastes, up to two whole clipboards at once
+/// (`ViewerClipboard::message`), and the rest.
+const SIGNALS_WAITING: usize = 3 * MAX_CLIPBOARD;
+
 /// How long a client has to take what ends its session, before the close.
 const TELL_TIME: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -491,16 +602,12 @@ struct Follow {
     usb: UsbFollow,
     /// How many USB devices the client may attach at once, as its offer says.
     usb_slots: u32,
-    /// For the user: another client took the session over. `None` for a shadow client.
-    taken_over: Option<oneshot::Receiver<()>>,
-    /// Turns true when the server stops.
-    server_stopping: watch::Receiver<bool>,
-    /// When the sign-in's lifetime is over, if the session has one.
-    expires: Option<tokio::time::Instant>,
+    /// The client is the VM's user, not a shadow client.
+    user: bool,
     /// The power actions the user may ask; none for a shadow client.
     power_actions: Vec<PowerAction>,
-    /// For a shadow client: the consent it watches by, until the guest's user stops it.
-    watching: Option<Granted>,
+    /// For a shadow client: whether the consent it watches by still holds.
+    consent: Option<GrantedView>,
     /// Who the client's user is, for the guest's user when they are asked.
     who: String,
 }
@@ -570,7 +677,7 @@ fn send_clipboard(session: &Session, messages: Vec<Vec<u8>>) {
 async fn run(
     socket: &mut Socket,
     session: &Session,
-    signals: &mut mpsc::UnboundedReceiver<Signal>,
+    signals: &mut inbox::Receiver<Signal>,
     state: &mut ViewerState,
     mut follow: Follow,
     shared: &Shared,
@@ -584,28 +691,9 @@ async fn run(
     };
     // The last estimate sent to the client, and when.
     let mut estimate_sent: Option<(std::time::Instant, u32)> = None;
-    // A shadow client only watches: what it sends to the guest is ignored, and it gets nothing
-    // of the guest's clipboard.
-    let mut server_stopping = follow.server_stopping.clone();
-    let expires = follow.expires;
-    let expired = async move {
-        match expires {
-            Some(at) => tokio::time::sleep_until(at).await,
-            None => std::future::pending().await,
-        }
-    };
-    tokio::pin!(expired);
-    let taken_over = follow.taken_over.take();
-    let user = taken_over.is_some();
-    let taken_over = async move {
-        match taken_over {
-            Some(taken_over) => {
-                let _ = taken_over.await;
-            }
-            None => std::future::pending().await,
-        }
-    };
-    tokio::pin!(taken_over);
+    // A shadow client watches, and has the keyboard and pointer while the guest's user lets it;
+    // it gets nothing of the guest's clipboard and brings no device.
+    let user = follow.user;
     let ViewerState {
         input,
         clipboard,
@@ -636,33 +724,19 @@ async fn run(
     let mut ipp_in = Reassembler::<IppMessage>::default();
     // The power actions under way answer here.
     let (power_done_tx, mut power_done) = mpsc::unbounded_channel::<(PowerAction, Result<()>)>();
-    // A shadow client: the consent it watches by, and the one it controls by. A request for
+    // A shadow client: whether it may still watch, and the consent it controls by. A request for
     // control is a task, aborted (which withdraws it) when dropped, with its own answer: an
     // answer only ever settles its own request.
-    let mut watching = follow.watching.take();
+    let consent = follow.consent.take();
+    let viewing = || consent.as_ref().is_some_and(|view| !view.is_over());
     let mut controlling: Option<Granted> = None;
     let mut control_asked: Option<(AbortOnDrop, oneshot::Receiver<Result<Granted, Refused>>)> =
         None;
     loop {
         tokio::select! {
-            // What ends the session or a right first: once one is ready, no input and no request
-            // goes through before it.
+            // What ends a right first: once it is ready, no input goes through before it. What
+            // ends the session is watched outside (`until_over`).
             biased;
-            () = &mut taken_over => {
-                info!("another client took the session over");
-                send(socket, server_message::Message::Ended(Ended { reason: ended::Reason::TakenOver.into() })).await?;
-                return Ok(Departure::TakenOver);
-            }
-            // The media stops with the session, before the client is told (`viewer`).
-            () = async {
-                match &mut watching {
-                    Some(granted) => granted.stopped().await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                info!("the guest's user stopped being watched: the shadow session ends");
-                return Ok(Departure::ConsentStopped);
-            }
             () = async {
                 match &mut controlling {
                     Some(granted) => granted.stopped().await,
@@ -676,15 +750,6 @@ async fn run(
                 }
                 send(socket, server_message::Message::Control(Control { granted: false })).await?;
             }
-            true = async { server_stopping.wait_for(|stopping| *stopping).await.is_ok() } => {
-                send(socket, server_message::Message::Ended(Ended { reason: ended::Reason::ServerStopping.into() })).await?;
-                return Ok(Departure::ServerStopping);
-            }
-            () = &mut expired => {
-                info!("the sign-in's lifetime is over: the session ends");
-                send(socket, server_message::Message::Ended(Ended { reason: ended::Reason::Expired.into() })).await?;
-                return Ok(Departure::Expired);
-            }
             answer = async {
                 match &mut control_asked {
                     Some((_, answer)) => answer.await,
@@ -693,9 +758,8 @@ async fn run(
             } => {
                 control_asked = None;
                 // Granted, and still holding, as the view it comes with.
-                let viewing = watching.as_ref().is_some_and(|view| !view.is_over());
                 match answer {
-                    Ok(Ok(granted)) if viewing && !granted.is_over() => {
+                    Ok(Ok(granted)) if viewing() && !granted.is_over() => {
                         info!("the guest's user gave control");
                         controlling = Some(granted);
                         send(socket, server_message::Message::Control(Control { granted: true })).await?;
@@ -703,6 +767,66 @@ async fn run(
                     _ => send(socket, server_message::Message::Control(Control { granted: false })).await?,
                 }
             }
+            // Before the data channels: a client that leaves is seen while they are full.
+            message = receive(socket) => match message? {
+                Some(client_message::Message::Answer(SessionDescription { sdp, .. })) => session.apply_answer(&sdp),
+                // An empty candidate marks the end of the client's candidates.
+                Some(client_message::Message::Ice(ice)) if !ice.candidate.is_empty() => {
+                    session.add_ice_candidate(&ice.candidate)
+                }
+                Some(client_message::Message::Ice(_)) => {}
+                Some(client_message::Message::Hello(_)) => anyhow::bail!("a second hello"),
+                Some(client_message::Message::Leave(_)) => return Ok(Departure::Left),
+                // The user's own client has control: only a shadow client asks it, while it may
+                // still watch.
+                Some(client_message::Message::Control(ControlRequest { wanted: true })) => {
+                    if viewing() && controlling.is_none() && control_asked.is_none() {
+                        let consents = shared.consents.clone();
+                        let who = follow.who.clone();
+                        let (answer, answered) = oneshot::channel();
+                        let task = tokio::spawn(
+                            async move {
+                                let _ = answer.send(consents.ask(Kind::Control, &who).await);
+                            }
+                            .in_current_span(),
+                        );
+                        control_asked = Some((AbortOnDrop(task), answered));
+                    }
+                }
+                Some(client_message::Message::Control(ControlRequest { wanted: false })) => {
+                    let asked = control_asked.take().is_some();
+                    let had = controlling.take().is_some();
+                    if had && let Err(e) = input.release_all().await {
+                        debug!(error = %format!("{e:#}"), "keys not released");
+                    }
+                    if asked || had {
+                        info!("the shadow client gave control back");
+                        send(socket, server_message::Message::Control(Control { granted: false })).await?;
+                    }
+                }
+                Some(client_message::Message::Power(Power { action })) => {
+                    let action = PowerAction::try_from(action).unwrap_or_default();
+                    match &shared.power {
+                        Some(control) if follow.power_actions.contains(&action) => {
+                            info!(action = action.as_str_name(), "power action asked");
+                            let control = control.clone();
+                            let done = power_done_tx.clone();
+                            tokio::spawn(
+                                async move {
+                                    let _ = done.send((action, control.run(action).await));
+                                }
+                                .in_current_span(),
+                            );
+                        }
+                        _ => {
+                            warn!(action = action.as_str_name(), "power action refused: not offered");
+                            let error = "this power action is not allowed".to_owned();
+                            send(socket, server_message::Message::PowerDone(PowerDone { action: action.into(), error })).await?;
+                        }
+                    }
+                }
+                None => return Ok(Departure::Lost),
+            },
             signal = signals.recv() => match signal {
                 Some(Signal::Offer(sdp)) => {
                     send(socket, server_message::Message::Offer(SessionDescription {
@@ -754,7 +878,11 @@ async fn run(
                     }
                 }
                 Some(Signal::Message(Channel::Input, bytes)) => match Input::decode(bytes.as_slice()) {
-                    Ok(events) => input.apply(events).await?,
+                    // A shadow client's right may end halfway through.
+                    Ok(events) => {
+                        let allowed = || user || controlling.as_ref().is_some_and(|control| !control.is_over());
+                        input.apply(events, allowed).await?
+                    }
                     Err(e) => warn!(error = %e, "undecodable input"),
                 },
                 Some(Signal::Message(Channel::Clipboard, bytes)) => match clipboard.message(&bytes).await {
@@ -949,66 +1077,6 @@ async fn run(
                 };
                 send(socket, server_message::Message::PowerDone(PowerDone { action: action.into(), error })).await?;
             }
-            message = receive(socket) => match message? {
-                Some(client_message::Message::Answer(SessionDescription { sdp, .. })) => session.apply_answer(&sdp),
-                // An empty candidate marks the end of the client's candidates.
-                Some(client_message::Message::Ice(ice)) if !ice.candidate.is_empty() => {
-                    session.add_ice_candidate(&ice.candidate)
-                }
-                Some(client_message::Message::Ice(_)) => {}
-                Some(client_message::Message::Hello(_)) => anyhow::bail!("a second hello"),
-                Some(client_message::Message::Leave(_)) => return Ok(Departure::Left),
-                // The user's own client has control: only a shadow client asks it, while it may
-                // still watch.
-                Some(client_message::Message::Control(ControlRequest { wanted: true })) => {
-                    let viewing = watching.as_ref().is_some_and(|view| !view.is_over());
-                    if viewing && controlling.is_none() && control_asked.is_none() {
-                        let consents = shared.consents.clone();
-                        let who = follow.who.clone();
-                        let (answer, answered) = oneshot::channel();
-                        let task = tokio::spawn(
-                            async move {
-                                let _ = answer.send(consents.ask(Kind::Control, &who).await);
-                            }
-                            .in_current_span(),
-                        );
-                        control_asked = Some((AbortOnDrop(task), answered));
-                    }
-                }
-                Some(client_message::Message::Control(ControlRequest { wanted: false })) => {
-                    let asked = control_asked.take().is_some();
-                    let had = controlling.take().is_some();
-                    if had && let Err(e) = input.release_all().await {
-                        debug!(error = %format!("{e:#}"), "keys not released");
-                    }
-                    if asked || had {
-                        info!("the shadow client gave control back");
-                        send(socket, server_message::Message::Control(Control { granted: false })).await?;
-                    }
-                }
-                Some(client_message::Message::Power(Power { action })) => {
-                    let action = PowerAction::try_from(action).unwrap_or_default();
-                    match &shared.power {
-                        Some(control) if follow.power_actions.contains(&action) => {
-                            info!(action = action.as_str_name(), "power action asked");
-                            let control = control.clone();
-                            let done = power_done_tx.clone();
-                            tokio::spawn(
-                                async move {
-                                    let _ = done.send((action, control.run(action).await));
-                                }
-                                .in_current_span(),
-                            );
-                        }
-                        _ => {
-                            warn!(action = action.as_str_name(), "power action refused: not offered");
-                            let error = "this power action is not allowed".to_owned();
-                            send(socket, server_message::Message::PowerDone(PowerDone { action: action.into(), error })).await?;
-                        }
-                    }
-                }
-                None => return Ok(Departure::Lost),
-            },
         }
     }
 }
@@ -1024,6 +1092,110 @@ mod tests {
         let revoked = anyhow::Error::new(crate::host::broker::Revoked).context("receiving");
         assert_eq!(departure_on(&revoked), Departure::Revoked);
         assert_eq!(departure_on(&anyhow::anyhow!("reset")), Departure::Lost);
+    }
+
+    /// What may end a session, and nothing that does: a user's, without a consent to stop.
+    struct Outside {
+        taken_over: oneshot::Sender<()>,
+        server_stopping: watch::Sender<bool>,
+        vm_stopped: watch::Sender<bool>,
+        revoke: oneshot::Sender<()>,
+        signals: inbox::Sender<Signal>,
+    }
+
+    fn outside(
+        expires: Option<tokio::time::Instant>,
+    ) -> (Outside, Over<'static, impl Future<Output = ()>>) {
+        let (taken_over, last) = oneshot::channel();
+        let (server_stopping, stopping) = watch::channel(false);
+        let (vm_stopped, stopped) = watch::channel(false);
+        let (revoke, revoked) = oneshot::channel();
+        let (signals, received) = inbox::channel(1024);
+        let over = Over {
+            taken_over: Some(last),
+            watching: None,
+            server_stopping: stopping,
+            vm_stopped: stopped,
+            expires,
+            cut: Box::pin(async {
+                let _ = revoked.await;
+                crate::host::broker::Revoked.into()
+            }),
+            overflowed: received.overflowed(),
+        };
+        let outside = Outside {
+            taken_over,
+            server_stopping,
+            vm_stopped,
+            revoke,
+            signals,
+        };
+        (outside, over)
+    }
+
+    /// Whatever a session waits on (a client that does not read, a guest that does not answer),
+    /// what ends it does, and drops it.
+    #[tokio::test(start_paused = true)]
+    async fn a_stuck_session_ends() {
+        let stuck = std::future::pending;
+        let (o, over) = outside(None);
+        o.taken_over.send(()).unwrap();
+        let ended = until_over(over, stuck()).await;
+        assert_eq!(ended.unwrap(), Departure::TakenOver);
+
+        let (o, over) = outside(None);
+        o.server_stopping.send(true).unwrap();
+        let ended = until_over(over, stuck()).await;
+        assert_eq!(ended.unwrap(), Departure::ServerStopping);
+
+        let (o, over) = outside(None);
+        o.vm_stopped.send(true).unwrap();
+        let ended = until_over(over, stuck()).await;
+        assert_eq!(ended.unwrap(), Departure::VmStopped);
+
+        let (_o, over) = outside(Some(tokio::time::Instant::now() + ESTIMATE_INTERVAL));
+        let ended = until_over(over, stuck()).await;
+        assert_eq!(ended.unwrap(), Departure::Expired);
+
+        let (o, over) = outside(None);
+        o.revoke.send(()).unwrap();
+        let ended = until_over(over, stuck()).await.unwrap_err();
+        assert_eq!(departure_on(&ended), Departure::Revoked);
+
+        let (o, over) = outside(None);
+        let message = Signal::Message(Channel::Input, Vec::new());
+        assert!(o.signals.send(message, 2048).is_err());
+        let ended = until_over(over, stuck()).await.unwrap_err();
+        assert_eq!(departure_on(&ended), Departure::Lost);
+    }
+
+    /// A shadow session ends when the guest's user stops being watched, whatever it waits on.
+    #[tokio::test]
+    async fn a_stuck_shadow_session_ends_with_the_consent() {
+        let (mut granted, stop) = Granted::test();
+        let (_o, over) = outside(None);
+        let over = Over {
+            taken_over: None,
+            watching: Some(&mut granted),
+            ..over
+        };
+        stop.send(()).unwrap();
+        let ended = until_over(over, std::future::pending()).await;
+        assert_eq!(ended.unwrap(), Departure::ConsentStopped);
+    }
+
+    /// A session that nothing ends from outside ends by itself, as it says; one that is over
+    /// already does not go on.
+    #[tokio::test]
+    async fn a_session_ends_by_itself_unless_over() {
+        let (_o, over) = outside(None);
+        let ended = until_over(over, async { Ok(Departure::Left) }).await;
+        assert_eq!(ended.unwrap(), Departure::Left);
+
+        let (o, over) = outside(None);
+        o.taken_over.send(()).unwrap();
+        let ended = until_over(over, async { panic!("the session went on") }).await;
+        assert_eq!(ended.unwrap(), Departure::TakenOver);
     }
 
     /// The video aims below the estimate, after the sound.

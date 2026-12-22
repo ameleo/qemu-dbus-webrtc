@@ -77,6 +77,20 @@ the QEMU patches move to QEMU 11.2.0.
 
 ### Fixed
 
+- **What ends a session ends it whatever the session waits on.** A client that stopped reading
+  its WebSocket held its session up, and kept receiving the screen and the sound after another
+  user took the session over, the guest's user withdrew their consent, or its sign-in expired.
+  Through a broker, a client that kept a data channel busy delayed the withdrawal of its access.
+  All of these are now watched beside the session, the media stop before the client is told, and
+  a client has 10 seconds to take a signalling message.
+- **An input message is bounded:** 1024 events, and 20 wheel notches on each axis. A message could
+  make some two million calls to QEMU. The right to control the guest is checked before each
+  event, not only before the message.
+- **What a client sends and its session has not read yet is bounded:** 96 MiB on the data
+  channels and 2 MiB of signalling through a broker, past which the session ends. Its cameras'
+  frames are dropped, until a keyframe, while more than 1 MiB waits. It could fill the server's memory while the session waited on the VM.
+- **A client's camera no longer freezes when a keyframe request is lost:** the server asks again
+  every second until the keyframe comes.
 - **The clipboard's reads and pastes are bounded per viewer.** A read of the guest's clipboard
   for a client now holds its bytes until the data channel takes the answer, within two whole
   clipboards (64 MiB). A request beyond that is answered at once with nothing: before, each

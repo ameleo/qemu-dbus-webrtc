@@ -121,6 +121,34 @@ impl Granted {
     pub fn is_over(&self) -> bool {
         self.over.load(Ordering::Acquire)
     }
+
+    /// A consent, and what stops it.
+    #[cfg(test)]
+    pub fn test() -> (Self, oneshot::Sender<()>) {
+        let (stop, stopped) = oneshot::channel();
+        let granted = Self {
+            id: 0,
+            generation: 0,
+            consents: Consents::new(),
+            stopped,
+            over: Arc::default(),
+        };
+        (granted, stop)
+    }
+
+    /// Tells whether it ended, for who does not hold it.
+    pub fn view(&self) -> GrantedView {
+        GrantedView(self.over.clone())
+    }
+}
+
+/// Whether a [`Granted`] held elsewhere still holds.
+pub struct GrantedView(Arc<AtomicBool>);
+
+impl GrantedView {
+    pub fn is_over(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
 }
 
 impl Drop for Granted {

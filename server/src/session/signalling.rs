@@ -38,6 +38,11 @@ const ACCOUNT_REQUIRED: &str = "an account is required";
 /// How long a client has to say hello, its account in it: the page and the native client say
 /// it as soon as the WebSocket opens, and a connection that says nothing is not kept.
 const HELLO_TIME: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long a client has to take a signalling message: small and rare, they fit the connection's
+/// buffers unless the client stopped reading.
+const SEND_TIME: Duration = Duration::from_secs(10);
+/// How long a client has to take the close.
+const CLOSE_TIME: Duration = Duration::from_secs(2);
 /// How long a wrong account waits for its answer: guessing passwords takes that long each.
 const REFUSAL_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
 
@@ -393,7 +398,7 @@ const SILENCE: Duration = Duration::from_secs(90);
 /// A client's signalling: its WebSocket, or a connection the broker relays (`host/broker.rs`),
 /// which carries the same messages.
 pub enum Socket {
-    Ws(Direct),
+    Ws(Box<Direct>),
     Relayed(crate::host::broker::Relayed),
 }
 
@@ -406,24 +411,45 @@ pub struct Direct {
     unanswered: Option<tokio::time::Instant>,
 }
 
+/// `sending` a message to a client, within `SEND_TIME`: one that stopped reading, its connection
+/// up, would otherwise hold its session for ever.
+async fn taken(sending: impl Future<Output = Result<()>>) -> Result<()> {
+    match tokio::time::timeout(SEND_TIME, sending).await {
+        Ok(sent) => sent,
+        Err(_) => anyhow::bail!("the client does not take its messages"),
+    }
+}
+
 impl Socket {
     pub fn direct(socket: WebSocket) -> Self {
         let now = tokio::time::Instant::now();
         let mut ping = tokio::time::interval_at(now + PING_EVERY, PING_EVERY);
         ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        Self::Ws(Direct {
+        Self::Ws(Box::new(Direct {
             socket,
             ping,
             unanswered: None,
-        })
+        }))
     }
 
     async fn send_binary(&mut self, bytes: Vec<u8>) -> Result<()> {
+        taken(async {
+            match self {
+                Self::Ws(direct) => Ok(direct.socket.send(WsMessage::Binary(bytes.into())).await?),
+                Self::Relayed(relayed) => relayed.send(bytes).await,
+            }
+        })
+        .await
+    }
+
+    /// Resolves when the session must end, whatever it waits on: see
+    /// [`Relayed::cut`](crate::host::broker::Relayed::cut). Never for a client's own WebSocket,
+    /// which is read only when the session reads it.
+    pub(crate) fn cut(&self) -> futures_util::future::BoxFuture<'static, anyhow::Error> {
         match self {
-            Self::Ws(direct) => direct.socket.send(WsMessage::Binary(bytes.into())).await?,
-            Self::Relayed(relayed) => relayed.send(bytes).await?,
+            Self::Ws(_) => Box::pin(std::future::pending()),
+            Self::Relayed(relayed) => Box::pin(relayed.cut()),
         }
-        Ok(())
     }
 
     /// The next binary message; `None` when the client has gone, or has been silent for
@@ -453,7 +479,8 @@ impl Socket {
                         } else {
                             direct.unanswered = Some(tokio::time::Instant::now());
                         }
-                        direct.socket.send(WsMessage::Ping(Default::default())).await?;
+                        let ping = direct.socket.send(WsMessage::Ping(Default::default()));
+                        taken(async { Ok(ping.await?) }).await?;
                     }
                 }
             },
@@ -468,7 +495,8 @@ impl Socket {
                     code,
                     reason: "".into(),
                 };
-                let _ = direct.socket.send(WsMessage::Close(Some(frame))).await;
+                let close = direct.socket.send(WsMessage::Close(Some(frame)));
+                let _ = tokio::time::timeout(CLOSE_TIME, close).await;
             }
             Self::Relayed(relayed) => relayed.close(code).await,
         }
@@ -504,12 +532,11 @@ pub(crate) async fn report_path(socket: &mut Socket, path: Path) -> Result<()> {
         CandidateKind::PeerReflexive => Kind::PeerReflexive,
         CandidateKind::Relayed => Kind::Relayed,
     };
-    relayed
-        .path(qdw_protocol::broker::v1::Path {
-            kind: kind.into(),
-            remote_address: path.remote.to_string(),
-        })
-        .await
+    taken(relayed.path(qdw_protocol::broker::v1::Path {
+        kind: kind.into(),
+        remote_address: path.remote.to_string(),
+    }))
+    .await
 }
 
 /// One message to the client, as a binary WebSocket message.
@@ -655,6 +682,38 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(received.recv().await.unwrap(), Some(vec![7]));
+    }
+
+    /// A client that stops reading, its connection still up, fails the send within `SEND_TIME`
+    /// once the connection's buffers are full: it does not hold its session.
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_does_not_read_is_let_go() {
+        let (done, mut ended) = tokio::sync::mpsc::unbounded_channel();
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::get(move |upgrade: axum::extract::WebSocketUpgrade| {
+                let done = done.clone();
+                async move {
+                    upgrade.on_upgrade(move |socket| async move {
+                        let mut socket = Socket::direct(socket);
+                        // More than any buffer of a local connection.
+                        for _ in 0..1024 {
+                            if socket.send_binary(vec![0; 1024 * 1024]).await.is_err() {
+                                socket.close(1000).await;
+                                let _ = done.send(true);
+                                return;
+                            }
+                        }
+                        let _ = done.send(false);
+                    })
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let (_client, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+        assert_eq!(ended.recv().await, Some(true));
     }
 
     /// A client that answers nothing is gone after `SILENCE`.

@@ -16,15 +16,19 @@ use futures_util::StreamExt;
 use qdw_protocol::v1::{Button, Input, InputEvent, Key, LockKeys, input_event::Event};
 use qdw_qemu::input::{self as qemu, CAPS_LOCK, NUM_LOCK, SCROLL_LOCK};
 use tokio::sync::watch;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::session::placement::{ABS_MAX, Placement, Seen};
 use crate::session::pointer::Pointer;
 
 /// A wheel notch, in the units of `Wheel` messages.
 const NOTCH: i32 = 120;
-/// The largest wheel step taken from a message, in those units: 20 notches.
+/// The most the wheel turns in one message on each axis, both ways together, in those units: 20
+/// notches.
 const MAX_WHEEL: i32 = 20 * NOTCH;
+/// The events of one message, at most: a client sends what happened since its last one, a few
+/// milliseconds ago.
+const MAX_EVENTS: usize = 1024;
 
 /// The scancodes of the lock keys.
 const CAPS_LOCK_KEY: u32 = 0x3A;
@@ -147,8 +151,24 @@ impl ViewerInput {
         self.qemu.mouse.is_absolute().await.unwrap_or(true)
     }
 
-    pub async fn apply(&mut self, input: Input) -> Result<()> {
+    /// Apply a message, as long as `allowed` holds: checked before each event, so that a right
+    /// that ends meanwhile ends the message too. May be dropped anywhere: what it left pressed
+    /// is released by `release_all`.
+    pub async fn apply(&mut self, input: Input, allowed: impl Fn() -> bool) -> Result<()> {
+        if input.events.len() > MAX_EVENTS {
+            warn!(
+                events = input.events.len(),
+                "input message too long: ignored"
+            );
+            return Ok(());
+        }
+        // What the wheel may still turn in this message.
+        let mut wheel_left = (MAX_WHEEL, MAX_WHEEL);
         for InputEvent { event } in input.events {
+            if !allowed() {
+                debug!("the right to control ended: the rest of the message is ignored");
+                return Ok(());
+            }
             match event {
                 Some(Event::Key(key)) => self.key(&key).await?,
                 // QEMU's tablet over its whole range: every screen.
@@ -184,7 +204,15 @@ impl ViewerInput {
                     let clamp = |d: i32| d.clamp(-MAX_MOTION, MAX_MOTION);
                     self.qemu.move_by(clamp(m.dx), clamp(m.dy)).await?;
                 }
-                Some(Event::Wheel(w)) => self.wheel(w.dx, w.dy).await?,
+                Some(Event::Wheel(w)) => {
+                    // A client's value is not trusted to be sane, and a huge one, or many in a
+                    // message, would have the guest scroll for ever.
+                    let dx = w.dx.clamp(-wheel_left.0, wheel_left.0);
+                    let dy = w.dy.clamp(-wheel_left.1, wheel_left.1);
+                    wheel_left.0 -= dx.abs();
+                    wheel_left.1 -= dy.abs();
+                    self.wheel(dx, dy).await?;
+                }
                 Some(Event::LockKeys(locks)) => self.lock_keys(&locks).await?,
                 // An event of a newer client.
                 None => {}
@@ -203,13 +231,38 @@ impl ViewerInput {
             }
         };
         debug!(keycode = %format!("{keycode:#x}"), down = key.down, "key");
-        self.qemu.key(keycode, key.down).await?;
-        if key.down {
+        self.press_key(keycode, key.down).await
+    }
+
+    /// A key down or up, held from before its press is sent until after its release is: if this
+    /// is dropped in between, `release_all` releases it.
+    async fn press_key(&mut self, keycode: u32, down: bool) -> Result<()> {
+        if down {
             self.keys.insert(keycode);
-        } else {
+        }
+        self.qemu.key(keycode, down).await?;
+        if !down {
             self.keys.remove(&keycode);
         }
         Ok(())
+    }
+
+    /// The same for a button.
+    async fn press_button(&mut self, button: qemu::Button, down: bool) -> Result<()> {
+        if down {
+            self.buttons.insert(button);
+        }
+        self.qemu.button(button, down).await?;
+        if !down {
+            self.buttons.remove(&button);
+        }
+        Ok(())
+    }
+
+    /// A wheel notch: its button pressed and released.
+    async fn notch(&mut self, button: qemu::Button) -> Result<()> {
+        self.press_button(button, true).await?;
+        self.press_button(button, false).await
     }
 
     /// A press, unless the pointer is out of reach; a release, of whatever was pressed.
@@ -222,23 +275,11 @@ impl ViewerInput {
             // A click comes after the pointer stopped: where the guest drew it is a sample.
             self.observe();
         }
-        self.qemu.button(button, down).await?;
-        if down {
-            self.buttons.insert(button);
-        } else {
-            self.buttons.remove(&button);
-        }
-        Ok(())
+        self.press_button(button, down).await
     }
 
-    /// Whole notches, the rest waiting for more.
+    /// Whole notches, the rest waiting for more. At most `MAX_WHEEL` a message (`apply`).
     async fn wheel(&mut self, dx: i32, dy: i32) -> Result<()> {
-        // A step of at most `MAX_WHEEL` notches: a client's value is not trusted to be sane,
-        // and a huge one would have the guest scroll for ever.
-        let (dx, dy) = (
-            dx.clamp(-MAX_WHEEL, MAX_WHEEL),
-            dy.clamp(-MAX_WHEEL, MAX_WHEEL),
-        );
         // The rest of the last steps is less than a notch: no overflow.
         self.wheel.0 += dx;
         self.wheel.1 += dy;
@@ -247,19 +288,19 @@ impl ViewerInput {
             return Ok(());
         }
         while self.wheel.1 >= NOTCH {
-            self.qemu.click(qemu::Button::WheelUp).await?;
+            self.notch(qemu::Button::WheelUp).await?;
             self.wheel.1 -= NOTCH;
         }
         while self.wheel.1 <= -NOTCH {
-            self.qemu.click(qemu::Button::WheelDown).await?;
+            self.notch(qemu::Button::WheelDown).await?;
             self.wheel.1 += NOTCH;
         }
         while self.wheel.0 >= NOTCH {
-            self.qemu.click(qemu::Button::WheelRight).await?;
+            self.notch(qemu::Button::WheelRight).await?;
             self.wheel.0 -= NOTCH;
         }
         while self.wheel.0 <= -NOTCH {
-            self.qemu.click(qemu::Button::WheelLeft).await?;
+            self.notch(qemu::Button::WheelLeft).await?;
             self.wheel.0 += NOTCH;
         }
         Ok(())
@@ -275,15 +316,13 @@ impl ViewerInput {
             (locks.scroll_lock, SCROLL_LOCK, SCROLL_LOCK_KEY),
         ] {
             if wanted != (guest & bit != 0) {
-                self.qemu.key(key, true).await?;
-                self.qemu.key(key, false).await?;
+                self.press_key(key, true).await?;
+                self.press_key(key, false).await?;
             }
         }
         Ok(())
     }
 
-    /// Release whatever the viewer left pressed: everything, a failure on one key not leaving
-    /// the next ones pressed; the first failure, if any.
     /// Wake the guest if it shows nothing, as a user would at a physical PC. A guest turns its
     /// screens off when idle; a client then shows nothing, as no frame comes, and takes no input
     /// until it does. A Shift press and release, which a desktop takes as activity and does
@@ -303,7 +342,10 @@ impl ViewerInput {
         }
     }
 
+    /// Release whatever the viewer left pressed: everything, a failure on one key not leaving
+    /// the next ones pressed; the first failure, if any. The wheel's rest goes too.
     pub async fn release_all(&mut self) -> Result<()> {
+        self.wheel = (0, 0);
         // What fails to be released stays held, for the next try (the session's end).
         let mut first = Ok(());
         for keycode in std::mem::take(&mut self.keys) {
@@ -424,6 +466,16 @@ mod tests {
     /// A viewer's input to a QEMU without `SetAbsPositionIn`, and the calls it got once there
     /// are `count` of them.
     async fn stock_calls(absolute: bool, events: Vec<Event>, count: usize) -> Vec<String> {
+        stock_calls_while(absolute, events, count, || true).await.0
+    }
+
+    /// The same, while `allowed` holds; and what the viewer's input holds pressed.
+    async fn stock_calls_while(
+        absolute: bool,
+        events: Vec<Event>,
+        count: usize,
+        allowed: impl Fn() -> bool,
+    ) -> (Vec<String>, ViewerInput) {
         let calls = Arc::<Mutex<Vec<String>>>::default();
         let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
         let guid = zbus::Guid::generate();
@@ -446,12 +498,15 @@ mod tests {
         let (_, sizes) = watch::channel(Vec::new());
         let mut input = ViewerInput::new(qemu, vec![0, 1], pointers, sizes, Arc::default());
         input
-            .apply(Input {
-                events: events
-                    .into_iter()
-                    .map(|event| InputEvent { event: Some(event) })
-                    .collect(),
-            })
+            .apply(
+                Input {
+                    events: events
+                        .into_iter()
+                        .map(|event| InputEvent { event: Some(event) })
+                        .collect(),
+                },
+                allowed,
+            )
             .await
             .unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -461,7 +516,8 @@ mod tests {
         })
         .await
         .expect("the calls did not come");
-        calls.lock().unwrap().clone()
+        let calls = calls.lock().unwrap().clone();
+        (calls, input)
     }
 
     fn pointer_move(screen: u32, x: u32, y: u32) -> Event {
@@ -499,5 +555,42 @@ mod tests {
     async fn a_relative_mouse_is_never_out_of_reach() {
         let calls = stock_calls(false, vec![pointer_move(1, 5, 5), left(true)], 1).await;
         assert_eq!(calls, ["press 0"]);
+    }
+
+    fn wheel(dx: i32, dy: i32) -> Event {
+        Event::Wheel(qdw_protocol::v1::Wheel { dx, dy })
+    }
+
+    /// A message turns the wheel 20 notches at most on an axis, however many events ask it: the
+    /// button pressed after them comes right after those.
+    #[tokio::test]
+    async fn the_wheel_is_bounded_per_message() {
+        let mut events = vec![wheel(0, i32::MAX); 500];
+        events.extend(vec![wheel(0, i32::MIN); 500]);
+        events.push(left(true));
+        let calls = stock_calls(true, events, 41).await;
+        assert_eq!(calls.len(), 41, "{calls:?}");
+        assert_eq!(calls.last().unwrap(), "press 0");
+    }
+
+    /// A message of more events than a client sends is ignored as a whole.
+    #[tokio::test]
+    async fn too_many_events_are_ignored() {
+        let (calls, input) =
+            stock_calls_while(true, vec![left(true); MAX_EVENTS + 1], 0, || true).await;
+        assert_eq!(calls, Vec::<String>::new());
+        assert!(input.buttons.is_empty());
+    }
+
+    /// The right to control ends in the middle of a message: the rest is not applied, and what
+    /// was pressed is known, to be released.
+    #[tokio::test]
+    async fn the_end_of_the_right_ends_the_message() {
+        let left_to_apply = std::cell::Cell::new(2);
+        let allowed = || left_to_apply.replace(left_to_apply.get() - 1) > 0;
+        let events = vec![left(true), pointer_move(0, 1, 2), pointer_move(0, 3, 4)];
+        let (calls, input) = stock_calls_while(true, events, 2, allowed).await;
+        assert_eq!(calls, ["press 0", "move 1 2"]);
+        assert_eq!(input.buttons, HashSet::from([qemu::Button::Left]));
     }
 }
