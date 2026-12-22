@@ -6,6 +6,8 @@ on:
     paths-ignore:
       - "**.md"
       - "docs/**"
+      - "mkdocs.yml"
+      - ".mkdocs/**"
   # Every night, longer runs.
   schedule:
     - cron: "17 3 * * *"
