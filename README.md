@@ -108,34 +108,32 @@ host, or through a TURN relay. Details in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Features
 
-| Feature | What it does | Agentless |
-|---|---|:---:|
-| Video | Hardware encoding with VA-API (AV1, HEVC, VP9); 4:4:4 in HEVC and VP9, 10 bits in AV1 and HEVC; CPU fallback in VP9 | ✅ |
-| Frame rate | 60 fps by default, up to 240 (`[video] framerate`); the guest is asked for that refresh rate | ✅ |
-| Network | Congestion control; clients behind NATs and firewalls (ICE, STUN, TURN); up to the codec's highest bitrate on the host's own network | ✅ |
-| Monitors | Up to four, following the client's layout; the resolution follows the client window | ✅ |
-| Keyboard and mouse | Keyboard by scancode, so the guest applies its own layout; pointer across all monitors with the optional QEMU patch ([packaging/qemu](packaging/qemu)) | ✅ |
-| Audio | Sound and microphone (Opus) | ✅ |
-| Security keys, smart cards | USB redirection (FIDO2, smart card, OTP), with the guest's own drivers (native client) | ✅ |
-| Cameras | The client's cameras as USB webcams (UVC 1.5), with their controls | ✅ |
-| Printers and scanners | The client's network printers and their scanners as IPP-over-USB devices, installed by the guest's driverless support (native client) | ✅ |
-| Boot to shutdown | The VM from power-on: UEFI firmware, boot menu, OS installation, updates at boot, recovery | ✅ |
-| Reset | Reset of a guest that no longer answers | ✅ |
-| Monitoring | Metrics for Prometheus (OpenMetrics) | ✅ |
-| Clipboard | Text and images, both ways | Guest agent |
-| Files | Copy and paste of files, both ways (native client) | Guest agent |
-| Session lock | The guest session locks when the user leaves | Guest agent |
-| Shadowing | Watch or take control of a session, with the signed-in user's consent | Guest agent |
+| | Feature | Agentless |
+|:---:|---|:---:|
+| 🎬 | **Smooth, sharp video:** AV1, HEVC or VP9 encoded on the host's GPU, up to 240 fps, 4:4:4 for crisp text | ✅ |
+| 🖥️ | **Up to four monitors,** following the client's layout; the resolution follows the window | ✅ |
+| ⌨️ | **Keyboard and mouse:** the guest's own keyboard layout; the pointer across all monitors (QEMU patch) | ✅ |
+| 🔊 | **Sound and microphone** | ✅ |
+| 🔑 | **Security keys and smart cards:** FIDO2, smart card, OTP, with the guest's own drivers (native client) | ✅ |
+| 📷 | **Webcams,** with their controls: focus, zoom, brightness | ✅ |
+| 🖨️ | **Printers and scanners,** with no driver to install in the guest (native client) | ✅ |
+| ⚡ | **From power-on:** UEFI firmware, boot menu, OS installation, updates at boot, recovery | ✅ |
+| 🌍 | **Any network:** through NATs and firewalls, a TURN relay if needed; full bitrate on the LAN | ✅ |
+| 🔄 | **Reset** of a guest that no longer answers | ✅ |
+| 📊 | **Metrics** for Prometheus | ✅ |
+| 📋 | **Clipboard:** text and images, both ways | Agent |
+| 📁 | **Files:** copy and paste, both ways (native client) | Agent |
+| 🔒 | **Session lock** when the user leaves | Agent |
+| 👀 | **Shadowing,** with the signed-in user's consent | Agent |
 
-Twelve of the sixteen work with nothing installed in the guest. The other four need the optional
-guest agent, for Linux and Windows: [qdw-agent](https://github.com/ameleo/qdw-agent).
+Eleven of the fifteen work with nothing installed in the guest. The other four need the optional
+guest agent, for Linux and Windows: [qdw-agent](https://github.com/ameleo/qdw-agent). Codecs,
+limits and settings are in [docs/features.md](docs/features.md).
 
 Clients: the web page the server serves (Chrome, Firefox, Edge), and a native client based on
 libwebrtc, [qdw-client](https://github.com/ameleo/qdw-client), in development (Windows first).
 The client protocol is defined in Protocol Buffers
 ([qdw.proto](crates/protocol/proto/qdw.proto)), so other clients can be built from it.
-
-Details in [docs/features.md](docs/features.md).
 
 ## Identity and directories
 
