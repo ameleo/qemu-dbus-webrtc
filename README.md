@@ -9,9 +9,14 @@ audio to a web browser or a native client.
   input, audio, USB devices, cameras and printers all go through QEMU's virtual hardware. A
   guest agent is optional, for what needs the guest OS's cooperation: clipboard, file copy,
   session lock, shadowing.
-- **Network-independent access.** The guest needs no network path to its user, nor any network
-  at all: the server reaches the VM's display through QEMU, on the host. A VM in an isolated or
-  micro-segmented network, or without one, is still used remotely.
+- **No network needed in the guest.** The guest needs no network path to its user, nor any
+  network at all: the server reaches the VM's display through QEMU, on the host. A VM in an
+  isolated or micro-segmented network, or without one, is still used remotely.
+- **No directory needed.** Remote access does not depend on Active Directory or any other
+  directory: users sign in to the connection broker, and the guest is not reached over the
+  network. Each guest joins Active Directory, Microsoft Entra ID, or neither, as its owner
+  chooses. Hosting several organizations needs no domain of the provider's, and nothing to
+  federate: see [Identity and directories](#identity-and-directories).
 - **Native peripheral redirection.** Security keys (FIDO2) and smart cards, webcams and the
   client's network printers reach the guest as standard USB devices (USB redirection, a UVC
   webcam, an IPP-over-USB printer), handled by the guest's own drivers.
@@ -103,20 +108,27 @@ host, or through a TURN relay. Details in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Features
 
-Without guest software:
+| Feature | What it does | Guest agent |
+|---|---|---|
+| Video | Hardware encoding with VA-API (AV1, HEVC, VP9); 4:4:4 in HEVC and VP9, 10 bits in AV1 and HEVC; CPU fallback in VP9 | Not needed |
+| Frame rate | 60 fps by default, up to 240 (`[video] framerate`); the guest is asked for that refresh rate | Not needed |
+| Network | Congestion control; clients behind NATs and firewalls (ICE, STUN, TURN); up to the codec's highest bitrate on the host's own network | Not needed |
+| Monitors | Up to four, following the client's layout; the resolution follows the client window | Not needed |
+| Keyboard and mouse | Keyboard by scancode, so the guest applies its own layout; pointer across all monitors with the optional QEMU patch ([packaging/qemu](packaging/qemu)) | Not needed |
+| Audio | Sound and microphone (Opus) | Not needed |
+| Security keys, smart cards | USB redirection (FIDO2, smart card, OTP), with the guest's own drivers (native client) | Not needed |
+| Cameras | The client's cameras as USB webcams (UVC 1.5), with their controls | Not needed |
+| Printers and scanners | The client's network printers and their scanners as IPP-over-USB devices, installed by the guest's driverless support (native client) | Not needed |
+| Boot to shutdown | The VM from power-on: UEFI firmware, boot menu, OS installation, updates at boot, recovery | Not needed |
+| Reset | Reset of a guest that no longer answers | Not needed |
+| Monitoring | Metrics for Prometheus (OpenMetrics) | Not needed |
+| Clipboard | Text and images, both ways | Required |
+| Files | Copy and paste of files, both ways (native client) | Required |
+| Session lock | The guest session locks when the user leaves | Required |
+| Shadowing | Watch or take control of a session, with the signed-in user's consent | Required |
 
-- Hardware video encoding (VA-API: AV1, HEVC, VP9), at 60 fps by default and up to 240, with a
-  CPU fallback (VP9).
-- Congestion control, and clients behind NATs and firewalls (ICE, STUN, TURN).
-- Up to four monitors, following the client's layout; the resolution follows the client window.
-- Keyboard by scancode, so the guest applies its own layout; audio and microphone.
-- USB devices (FIDO2, smart cards), cameras (UVC) and network printers (IPP over USB) in the
-  guest, with its own drivers; USB devices and printers from the native client.
-- Reset of a guest that no longer answers; metrics for Prometheus.
-
-With the optional [guest agent](https://github.com/ameleo/qdw-agent) (Linux and Windows):
-clipboard, file copy and paste, session lock when the user leaves, and shadowing with the user's
-consent.
+The guest agent is optional, for Linux and Windows:
+[qdw-agent](https://github.com/ameleo/qdw-agent).
 
 Clients: the web page the server serves (Chrome, Firefox, Edge), and a native client based on
 libwebrtc, [qdw-client](https://github.com/ameleo/qdw-client), in development (Windows first).
@@ -124,6 +136,25 @@ The client protocol is defined in Protocol Buffers
 ([qdw.proto](crates/protocol/proto/qdw.proto)), so other clients can be built from it.
 
 Details in [docs/features.md](docs/features.md).
+
+## Identity and directories
+
+The access path and the guest's own sign-in are separate:
+
+| | Who handles it | Directory |
+|---|---|---|
+| Signing in to the service | The connection broker (or, in direct access, the host's accounts) | The broker's identity provider |
+| Reaching the VM | The host, through QEMU; the guest is not reached over the network | None |
+| Signing in to the guest | The guest OS, as on a physical PC | Whatever the guest joined: Active Directory, Microsoft Entra ID, or local accounts |
+
+As a result:
+
+- **The guest's directory is its owner's choice.** A VM joins an on-premises Active Directory,
+  Microsoft Entra ID, or no directory at all, and the remote access works the same. The guest
+  reaches its directory over its own network, if it joins one.
+- **Hosting several organizations needs nothing shared.** Each organization's VMs join that
+  organization's own directory. The provider runs no domain for its customers, its hosts belong
+  to none of their directories, and there is no trust or federation to set up between them.
 
 ## Tested with
 
