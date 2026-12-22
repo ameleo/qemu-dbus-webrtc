@@ -14,6 +14,9 @@ take the display from QEMU, on the host; a remote desktop server runs in the gue
 | Across NATs and firewalls | ICE: STUN, TURN relays | A TCP port to reach, or a tunnel | A TCP port to reach, or a tunnel | Depends: often through a gateway |
 | USB devices, cameras, printers | USB redirection (usbredir), cameras as UVC devices, network printers as IPP-over-USB devices | No | USB redirection (usbredir) | Depends on the protocol and the guest |
 
+The video quality of each encoder, against H.264, is measured in
+[Video quality](video-quality.md).
+
 SPICE is the closest: it also takes the display on the host and redirects USB devices. It needs
 a client to install for its full features, and Red Hat Enterprise Linux 9 no longer supports it.
 
