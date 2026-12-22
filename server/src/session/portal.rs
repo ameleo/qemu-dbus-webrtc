@@ -349,7 +349,12 @@ fn desktops(inventory: &[Listed], grant: &Grant, origin: Option<&str>) -> Vec<De
         .filter(|vm| named(vm))
         .map(|vm| Desktop {
             id: vm.uuid.clone(),
-            name: vm.names.first().unwrap_or(&vm.uuid).clone(),
+            name: vm
+                .label
+                .as_ref()
+                .or(vm.names.first())
+                .unwrap_or(&vm.uuid)
+                .clone(),
             ready: vm.running || vm.startable,
             power: match vm.state {
                 VmState::Running => "running",
@@ -536,6 +541,7 @@ mod tests {
         Listed {
             uuid: uuid.into(),
             names: names.iter().map(|n| n.to_string()).collect(),
+            label: None,
             running,
             startable: false,
             state,
@@ -574,6 +580,7 @@ mod tests {
             vm(B, &[], false, VmState::Unspecified),
             Listed {
                 startable: true,
+                label: Some("Off desk".into()),
                 ..vm(C, &["off"], false, VmState::Off)
             },
         ];
@@ -583,7 +590,7 @@ mod tests {
             serde_json::json!([
                 {"id": A, "name": "win11", "ready": true, "power": "running"},
                 {"id": B, "name": B, "ready": false, "power": "stopped"},
-                {"id": C, "name": "off", "ready": true, "power": "stopped"},
+                {"id": C, "name": "Off desk", "ready": true, "power": "stopped"},
             ])
         );
     }

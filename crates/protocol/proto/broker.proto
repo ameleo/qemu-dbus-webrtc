@@ -73,6 +73,9 @@ message Vm {
   bool startable = 4;
   // Detailed power state when the VM manager provides it. Older hosts leave it unspecified.
   VmState state = 5;
+  // What to show a person for it, when the VM manager has one (a libvirt domain's title):
+  // empty when it has none. Not unique: never used to find the VM.
+  string label = 6;
 }
 
 enum VmState {

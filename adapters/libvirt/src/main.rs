@@ -112,6 +112,9 @@ impl Libvirt {
         Ok(Some(Vm {
             uuid: domain.uuid().await.context("its UUID")?,
             names: vec![domain.name().await.context("its name")?],
+            // The title, when the VM manager keeps its own name there: OpenNebula names the
+            // domain `one-<ID>` and puts the VM's name in `<title>`.
+            label: title(&xml),
             state,
             actions,
             // A peer-to-peer display (p2p='yes') has no bus to join.
@@ -274,6 +277,17 @@ fn dbus_graphics(xml: &str) -> Option<&str> {
     None
 }
 
+/// The `<title>` of a domain definition, its entities decoded and its spaces trimmed; `None`
+/// when it has none or an empty one. libvirt writes it before `<metadata>`, whose content is
+/// another application's XML: only what comes before is searched.
+fn title(xml: &str) -> Option<String> {
+    let head = xml.find("<metadata").map_or(xml, |end| &xml[..end]);
+    let start = head.find("<title>")? + "<title>".len();
+    let end = head[start..].find("</title>")?;
+    let title = unescape(head[start..start + end].trim());
+    (!title.is_empty()).then_some(title)
+}
+
 /// The value of an XML attribute in a start tag, quoted either way, its entities decoded.
 fn attribute(tag: &str, name: &str) -> Option<String> {
     for quote in ['\'', '"'] {
@@ -333,6 +347,7 @@ mod tests {
         let vm = |uuid: &str, state| Vm {
             uuid: uuid.into(),
             names: vec![uuid.into()],
+            label: None,
             state,
             actions: Vec::new(),
             display: None,
@@ -382,6 +397,20 @@ mod tests {
             ],
         );
         assert_eq!(uuids(third), [("b".into(), State::Running)]);
+    }
+
+    #[test]
+    fn the_title_of_a_definition() {
+        let opennebula = "<domain type='kvm'>\n  <name>one-42</name>\n  \
+                          <title>Desk &amp; Alice</title>\n  <uuid>c6a5b3c4-2f6e-4a8e-9d1b-0d3c1f0e7a42</uuid>\n\
+                          </domain>";
+        assert_eq!(title(opennebula).as_deref(), Some("Desk & Alice"));
+        assert_eq!(title("<domain><name>a</name></domain>"), None);
+        assert_eq!(title("<domain><title>  </title></domain>"), None);
+        // Another application's metadata is not the domain's title.
+        let metadata = "<domain><name>a</name><metadata><app xmlns='urn:x'>\
+                        <title>not it</title></app></metadata></domain>";
+        assert_eq!(title(metadata), None);
     }
 
     #[test]

@@ -100,6 +100,7 @@ offers to start one whose state is `off` and whose `actions` list `start`.
 |---|---|---|---|
 | `uuid` | `s` | yes | SMBIOS UUID, as QEMU's `-uuid`; any case, hyphenated. The server compares it with the `UUID` property of `org.qemu.Display1.VM` before it serves the display. A VM whose `uuid` is not a UUID is left out, with a warning. |
 | `names` | `as` | no | Names a person may type instead of the UUID (`win11-alice`, `101`). |
+| `label` | `s` | no | What to show a person for the VM (`Alice's desk`). Shown only, never used to find the VM: it need not be unique. Blank means none. |
 | `state` | `s` | yes | `running`, `off`, `paused`, `starting`, `stopping`. Unknown values are treated as `off`. |
 | `actions` | `as` | no | Among `start`, `reset`, `poweroff`. Absent means none. |
 | `display` | `a{sv}` | when running | Where the display is: see below. |
@@ -242,6 +243,8 @@ implementation:
 | | |
 |---|---|
 | VMs | The domains with `<graphics type='dbus'>`, through libvirt-dbus |
+| Names | The domain's name |
+| Label | The domain's `<title>`, when it has one: OpenNebula names a domain `one-<ID>` and puts the VM's name there |
 | State | `GetState`: running and blocked are `running`; paused and suspended by the guest, `paused`; being shut down, `stopping`; the rest, `off` |
 | Display | `bus`: the address in the running domain's live definition (a `p2p='yes'` display has none) |
 | Actions | `start` (`Domain.Create`) for a domain that is off, unless `--no-start`; `reset` (`Domain.Reset`) and `poweroff` (`Domain.Destroy`) for one that runs |

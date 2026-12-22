@@ -51,6 +51,7 @@ fn vm(state: State) -> Vm {
     Vm {
         uuid: "c6a5b3c4-2f6e-4a8e-9d1b-0d3c1f0e7a42".into(),
         names: vec!["desk-1".into()],
+        label: Some("Desk 1".into()),
         state,
         actions: vec![Action::Start],
         display: (state == State::Running).then(|| Display::Qmp("/run/test/desk-1.qmp".into())),
@@ -195,7 +196,10 @@ async fn the_dictionary_keys_are_the_contracts() {
     let vms: Vec<HashMap<String, zbus::OwnedVariant>> = reply.body().deserialize().unwrap();
     let mut keys: Vec<&str> = vms[0].keys().map(String::as_str).collect();
     keys.sort();
-    assert_eq!(keys, ["actions", "display", "names", "state", "uuid"]);
+    assert_eq!(
+        keys,
+        ["actions", "display", "label", "names", "state", "uuid"]
+    );
     runner.abort();
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
@@ -205,6 +209,7 @@ fn unknown_values_and_keys_are_ignored_and_bad_ones_refused() {
     let dict = VmDict {
         uuid: Some("u".into()),
         names: None,
+        label: Some("  ".into()),
         state: Some("hibernating".into()),
         actions: Some(vec!["start".into(), "migrate".into()]),
         display: Some(wire::DisplayDict {
@@ -217,6 +222,8 @@ fn unknown_values_and_keys_are_ignored_and_bad_ones_refused() {
     assert_eq!(vm.state, State::Off);
     assert_eq!(vm.actions, vec![Action::Start]);
     assert_eq!(vm.display, None);
+    // A blank label is none.
+    assert_eq!(vm.label, None);
 
     let relative = VmDict {
         uuid: Some("u".into()),

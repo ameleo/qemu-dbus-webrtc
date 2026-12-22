@@ -23,6 +23,7 @@
 //!         Ok(vec![Vm {
 //!             uuid: "c6a5b3c4-2f6e-4a8e-9d1b-0d3c1f0e7a42".into(),
 //!             names: vec!["desk-1".into()],
+//!             label: Some("Alice's desk".into()),
 //!             state: State::Running,
 //!             actions: vec![Action::Start],
 //!             display: Some(Display::Qmp("/run/mine/desk-1.qmp".into())),
@@ -149,6 +150,9 @@ pub struct Vm {
     pub uuid: String,
     /// The names a person may type instead of the UUID.
     pub names: Vec<String>,
+    /// What to show a person for it, rather than a name: shown only, never used to find it,
+    /// since it need not be unique.
+    pub label: Option<String>,
     pub state: State,
     pub actions: Vec<Action>,
     /// Where its display is; `None` while it does not run.
