@@ -13,7 +13,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, anyhow};
 use qdw_protocol::broker::v1::broker_client::BrokerClient;
@@ -26,6 +26,8 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{Channel, Endpoint};
 use tracing::{Instrument, debug, info, info_span, warn};
 
+use crate::host::attestation::identity::{Identity, Resolver};
+use crate::host::attestation::renewal;
 use crate::session::{self, inbox};
 use crate::vms::Vms;
 
@@ -35,6 +37,9 @@ const INVENTORY_INTERVAL: Duration = Duration::from_secs(5);
 /// longest.
 const RETRY_FIRST: Duration = Duration::from_secs(1);
 const RETRY_LONGEST: Duration = Duration::from_secs(30);
+/// How long before its certificate ends the host leaves a connection for one with the new
+/// certificate, whatever sessions it carries.
+const LAST_MOMENT: Duration = Duration::from_secs(5 * 60);
 /// The HTTP/2 pings that tell a connection lost without a close (RFC 9113 6.7).
 const KEEPALIVE: Duration = Duration::from_secs(10);
 /// How long connecting to the broker may take.
@@ -78,29 +83,56 @@ type Client = BrokerClient<Channel>;
 /// Stay connected to the broker until the server stops.
 pub async fn keep(settings: Settings, vms: Arc<Vms>) {
     let mut stopping = vms.stopping();
-    let identity = match crate::host::attestation::identity::Identity::new(&settings.attestation) {
-        Ok(identity) => identity,
-        Err(e) => {
-            warn!(error = %format!("{e:#}"), "no identity for the broker: not connecting");
-            return;
-        }
+    let served = async {
+        let identity = Arc::new(identity(&settings.attestation).await);
+        let (renewed_tx, renewed) = watch::channel(());
+        let renewal = renewal::keep(
+            settings.attestation.clone(),
+            identity.clone(),
+            renewed_tx,
+            vms.stopping(),
+        );
+        tokio::join!(renewal, stay_connected(&settings, &identity, &vms, renewed));
     };
+    tokio::select! {
+        () = served => {}
+        _ = stopping.wait_for(|stopping| *stopping) => {}
+    }
+}
+
+/// The host's identity: its TPM may not be there yet as the host starts.
+async fn identity(settings: &crate::host::attestation::Settings) -> Identity {
     let mut wait = RETRY_FIRST;
     loop {
-        // The certificate renewed when due, before connecting with it.
-        if identity.renew_at() <= std::time::SystemTime::now() {
-            info!("renewing the host's certificate");
-            if let Err(e) = crate::host::attestation::enroll(&settings.attestation).await {
-                warn!(error = %format!("{e:#}"), "renewing the host's certificate");
+        match Identity::new(settings) {
+            Ok(identity) => return identity,
+            Err(e) => {
+                warn!(error = %format!("{e:#}"), retry_in = ?wait, "no identity for the broker");
             }
         }
-        let connected = tokio::select! {
-            connected = connected(&settings, &identity, &vms) => connected,
-            _ = stopping.wait_for(|stopping| *stopping) => return,
-        };
-        match connected {
+        tokio::time::sleep(wait).await;
+        wait = (wait * 2).min(RETRY_LONGEST);
+    }
+}
+
+/// Connect to the broker, again whenever the connection ends. `renewed` tells when the host has
+/// a new certificate.
+async fn stay_connected(
+    settings: &Settings,
+    identity: &Identity,
+    vms: &Arc<Vms>,
+    mut renewed: watch::Receiver<()>,
+) {
+    let mut wait = RETRY_FIRST;
+    loop {
+        match connected(settings, identity, vms, &mut renewed).await {
+            Ok(End::Renewed) => {
+                info!("connecting to the broker again, with the host's new certificate");
+                wait = RETRY_FIRST;
+                continue;
+            }
             // Connected for a while, then lost: the next try at once.
-            Ok(()) => {
+            Ok(End::Lost) => {
                 info!(
                     url = settings.url,
                     "connection to the broker lost: connecting again"
@@ -113,28 +145,43 @@ pub async fn keep(settings: Settings, vms: Arc<Vms>) {
         }
         tokio::select! {
             () = tokio::time::sleep(wait) => {}
-            _ = stopping.wait_for(|stopping| *stopping) => return,
+            // A new certificate may be what was missing.
+            Ok(()) = renewed.changed() => {}
         }
         wait = (wait * 2).min(RETRY_LONGEST);
     }
 }
 
-/// Connect to the broker and serve it until the connection drops: `Ok` when it dropped after
-/// the host was connected, an error when it could not connect.
+/// How a connection to the broker ended, once the host was connected.
+#[derive(Debug, PartialEq, Eq)]
+enum End {
+    /// It dropped.
+    Lost,
+    /// The host ended it, to connect again with its new certificate.
+    Renewed,
+}
+
+/// Whether to leave the connection for one with the new certificate, the one in use ending at
+/// `expires`. The broker ends the sessions it relays with the connection that asked for them,
+/// so the change waits until there is none; but the broker ends the connection when its
+/// certificate does.
+fn leave_for_new_certificate(sessions: usize, now: SystemTime, expires: SystemTime) -> bool {
+    sessions == 0 || now + LAST_MOMENT >= expires
+}
+
+/// Connect to the broker and serve it until the connection ends; an error when it could not
+/// connect.
 async fn connected(
     settings: &Settings,
-    identity: &crate::host::attestation::identity::Identity,
+    identity: &Identity,
     vms: &Arc<Vms>,
-) -> Result<()> {
-    let client = client(settings, identity).await?;
-    // When the certificate is to be renewed: the connection ends then, and the host connects
-    // again with the new one.
-    let renew = identity
-        .renew_at()
-        .duration_since(std::time::SystemTime::now())
-        .unwrap_or_default();
-    let renew = tokio::time::sleep(renew.max(Duration::from_secs(60)));
-    tokio::pin!(renew);
+    renewed: &mut watch::Receiver<()>,
+) -> Result<End> {
+    // Before the certificate is read: one that comes after is a new one.
+    renewed.mark_unchanged();
+    let (client, expires) = client(settings, identity).await?;
+    // Held by each session relayed.
+    let sessions = Arc::new(());
     let (to_broker, outgoing) = mpsc::channel(QUEUE);
     let hello = host_message::Message::Hello(Hello {
         host_id: settings.host_id.clone(),
@@ -168,15 +215,17 @@ async fn connected(
     check.tick().await;
     loop {
         tokio::select! {
-            () = &mut renew => {
-                info!("the host's certificate is due for renewal: connecting again after it");
-                return Ok(());
-            }
             message = from_broker.message() => match message {
                 Ok(Some(BrokerMessage { message: Some(broker_message::Message::Connect(connect)) })) => {
                     let span = info_span!("relayed", vm = connect.vm_uuid, connection = connect.connection);
+                    let relayed = relay(client.clone(), connect, vms.clone(), to_broker.clone());
+                    let session = sessions.clone();
                     tokio::spawn(
-                        relay(client.clone(), connect, vms.clone(), to_broker.clone()).instrument(span),
+                        async move {
+                            let _session = session;
+                            relayed.await
+                        }
+                        .instrument(span),
                     );
                 }
                 Ok(Some(BrokerMessage { message: Some(broker_message::Message::MetricsRequest(request)) })) => {
@@ -199,10 +248,10 @@ async fn connected(
                 }
                 // A message of a newer broker that this host does not know.
                 Ok(Some(_)) => {}
-                Ok(None) => return Ok(()),
+                Ok(None) => return Ok(End::Lost),
                 Err(status) => {
                     debug!(%status, "control stream ended");
-                    return Ok(());
+                    return Ok(End::Lost);
                 }
             },
             _ = async {
@@ -211,12 +260,21 @@ async fn connected(
                     () = vms.inventory_changed() => {},
                 }
             } => {
+                if renewed.has_changed().unwrap_or(false)
+                    && leave_for_new_certificate(
+                        Arc::strong_count(&sessions) - 1,
+                        SystemTime::now(),
+                        expires,
+                    )
+                {
+                    return Ok(End::Renewed);
+                }
                 let now = inventory(vms).await;
                 if now != listed {
                     listed = now;
                     let message = host_message::Message::Inventory(listed.clone());
                     if to_broker.send(HostMessage { message: Some(message) }).await.is_err() {
-                        return Ok(());
+                        return Ok(End::Lost);
                     }
                 }
             }
@@ -225,11 +283,9 @@ async fn connected(
 }
 
 /// A gRPC client of the broker, connected in TLS: the broker authenticated by its certificate,
-/// the host by its own (TLS client authentication), its key in the TPM. HTTP/2 (ALPN).
-async fn client(
-    settings: &Settings,
-    identity: &crate::host::attestation::identity::Identity,
-) -> Result<Client> {
+/// the host by its own (TLS client authentication), its key in the TPM. HTTP/2 (ALPN). And when
+/// the host's certificate ends.
+async fn client(settings: &Settings, identity: &Identity) -> Result<(Client, SystemTime)> {
     let mut roots = rustls::RootCertStore::empty();
     match &settings.ca_bundle {
         Some(path) => {
@@ -247,13 +303,11 @@ async fn client(
             }
         }
     }
-    let certified = identity.certified_key()?;
+    let (certified, expires) = identity.certified_key()?;
     let mut config = rustls::ClientConfig::builder_with_provider(crate::tls::provider())
         .with_safe_default_protocol_versions()?
         .with_root_certificates(roots)
-        .with_client_cert_resolver(Arc::new(crate::host::attestation::identity::Resolver(
-            certified,
-        )));
+        .with_client_cert_resolver(Arc::new(Resolver(certified)));
     config.alpn_protocols = vec![b"h2".to_vec()];
     let tls = tokio_rustls::TlsConnector::from(Arc::new(config));
     let connector = tower::service_fn(move |uri: tonic::codegen::http::Uri| {
@@ -293,7 +347,7 @@ async fn client(
         .connect_with_connector(connector)
         .await
         .context("connecting")?;
-    Ok(BrokerClient::new(channel))
+    Ok((BrokerClient::new(channel), expires))
 }
 
 /// The host's VMs, as the broker hears of them.
@@ -742,6 +796,18 @@ mod tests {
             });
             Ok(Response::new(Box::pin(ReceiverStream::new(from_broker))))
         }
+    }
+
+    /// The host changes certificates between sessions; with one still open, only when the
+    /// certificate in use is about to end.
+    #[test]
+    fn a_new_certificate_waits_for_the_sessions() {
+        let now = SystemTime::now();
+        let day = Duration::from_secs(86_400);
+        assert!(leave_for_new_certificate(0, now, now + day));
+        assert!(!leave_for_new_certificate(1, now, now + day));
+        assert!(leave_for_new_certificate(1, now, now + LAST_MOMENT));
+        assert!(leave_for_new_certificate(1, now, now - day));
     }
 
     /// The broker's side of a relay stream: the user's messages pass, a Close that revokes the

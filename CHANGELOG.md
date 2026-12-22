@@ -24,6 +24,19 @@ What each release brings. The packages are on the
 
 ### Fixed
 
+- **Renewing the host's certificate no longer ends the sessions a broker relays.** The host left
+  its connection as soon as the renewal was due, which ended them all, and, while the renewal
+  failed, again every minute until it succeeded or the certificate ended. It now renews beside
+  the connection, tries again after 1 to 15 minutes, and changes certificates when no session is
+  open, or 5 minutes before the old one ends.
+- **A host with a TPM can renew its certificate past a year.** The certificate of its attestation
+  key was kept for ever, but ends after the time the broker gives it. It is now renewed as well,
+  and made again when the TPM was cleared or the broker refuses it, as after the host was removed
+  and enrolled again.
+- **A host certificate that no longer serves is replaced at once,** when a cleared TPM does not
+  load its key or a renewal was cut between the two files, instead of failing every connection
+  until the next renewal. A TPM that is not ready when the server starts is tried again, and a
+  replaced `ca_bundle` is read at each renewal.
 - **A maximum bitrate beyond the codec's highest level no longer blanks the screen** (qdw-video
   0.3.1): the encoder refused to open, at 200 Mbit/s in AV1 or 500 Mbit/s in HEVC 4:4:4; the
   bitrate is now brought down to the codec's ceiling.
