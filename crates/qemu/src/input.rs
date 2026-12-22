@@ -105,13 +105,6 @@ impl Input {
         Ok(())
     }
 
-    /// One click of a wheel button: what QEMU makes of a wheel notch.
-    pub async fn click(&self, button: Button) -> Result<()> {
-        self.mouse.press(button as u32).await?;
-        self.mouse.release(button as u32).await?;
-        Ok(())
-    }
-
     pub async fn move_to(&self, x: u32, y: u32) -> Result<()> {
         self.mouse.set_abs_position(x, y).await?;
         Ok(())

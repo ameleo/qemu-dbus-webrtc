@@ -21,12 +21,12 @@ use qdw_protocol::broker::v1::{
     BrokerMessage, Close, Connect, ConnectFailed, Hello, HostMessage, Inventory, Metrics, Path,
     RelayMessage, Vm, broker_message, close, connect_failed, host_message, relay_message,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{Channel, Endpoint};
 use tracing::{Instrument, debug, info, info_span, warn};
 
-use crate::session;
+use crate::session::{self, inbox};
 use crate::vms::Vms;
 
 /// How often the host looks for changes in its VMs, to tell the broker.
@@ -39,6 +39,9 @@ const RETRY_LONGEST: Duration = Duration::from_secs(30);
 const KEEPALIVE: Duration = Duration::from_secs(10);
 /// How long connecting to the broker may take.
 const CONNECT_TIME: Duration = Duration::from_secs(10);
+/// A user's signalling messages waiting for the session, at most, in bytes: a hello, an answer
+/// and candidates take tens of KiB, and the broker takes up to 1 MiB in one message.
+const RELAY_WAITING: usize = 2 * 1024 * 1024;
 /// How long the broker has to end a relayed connection the host closed.
 const CLOSE_TIME: Duration = Duration::from_secs(2);
 /// Messages waiting for the broker on a stream: the signalling is a few messages a second.
@@ -355,10 +358,7 @@ async fn relay(
             (name, u.id)
         })
         .unwrap_or_default();
-    let socket = session::Socket::Relayed(Relayed {
-        to_broker: Some(to_broker),
-        incoming,
-    });
+    let socket = session::Socket::Relayed(Relayed::new(to_broker, incoming));
     let admission = session::Admission::Broker {
         user,
         account,
@@ -404,10 +404,91 @@ pub fn revoked(e: &anyhow::Error) -> bool {
 pub struct Relayed {
     /// `None` once the host's side ended (`close`).
     to_broker: Option<mpsc::Sender<RelayMessage>>,
-    incoming: tonic::Streaming<RelayMessage>,
+    /// The user's messages, or what broke the stream.
+    incoming: inbox::Receiver<Result<Vec<u8>>>,
+    /// Turns true when the broker withdraws the user's access.
+    revoked: watch::Receiver<bool>,
+    /// Reads the broker's side of the stream until it ends.
+    reader: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Relayed {
+    fn drop(&mut self) {
+        self.reader.abort();
+    }
+}
+
+/// Read the broker's side of a relay stream as it comes, whatever the session waits on: the end
+/// of the user's access is seen at once, not after the messages before it.
+async fn read(
+    mut stream: impl tokio_stream::Stream<Item = Result<RelayMessage, tonic::Status>> + Unpin,
+    messages: inbox::Sender<Result<Vec<u8>>>,
+    revoked: watch::Sender<bool>,
+) {
+    use tokio_stream::StreamExt;
+    while let Some(message) = stream.next().await {
+        let taken = match message.map(from_broker) {
+            Ok(Ok(Some(bytes))) => {
+                let length = bytes.len();
+                messages.send(Ok(bytes), length)
+            }
+            Ok(Ok(None)) => Ok(()),
+            Ok(Err(_revoked)) => {
+                revoked.send_replace(true);
+                break;
+            }
+            Err(status) => {
+                let _ = messages.send(Err(status.into()), 0);
+                return;
+            }
+        };
+        if taken.is_err() {
+            break;
+        }
+    }
+    // The session ends. The stream is still read to its end: dropped, it would be cancelled, and
+    // the host's last messages lost (`close`).
+    while let Some(Ok(_)) = stream.next().await {}
 }
 
 impl Relayed {
+    fn new(
+        to_broker: mpsc::Sender<RelayMessage>,
+        stream: impl tokio_stream::Stream<Item = Result<RelayMessage, tonic::Status>>
+        + Send
+        + Unpin
+        + 'static,
+    ) -> Self {
+        let (messages, incoming) = inbox::channel(RELAY_WAITING);
+        let (revoked_tx, revoked) = watch::channel(false);
+        Self {
+            to_broker: Some(to_broker),
+            incoming,
+            revoked,
+            reader: tokio::spawn(read(stream, messages, revoked_tx).in_current_span()),
+        }
+    }
+
+    /// Resolves when the session must end, whatever it waits on: the broker withdrew the user's
+    /// access ([`Revoked`]), or the user's messages come faster than they are read.
+    pub fn cut(&self) -> impl Future<Output = anyhow::Error> + Send + use<> {
+        let mut revoked = self.revoked.clone();
+        let overflowed = self.incoming.overflowed();
+        async move {
+            let revoked = async {
+                // Without its sender, the stream ended otherwise.
+                if revoked.wait_for(|revoked| *revoked).await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            };
+            tokio::select! {
+                biased;
+                () = revoked => Revoked.into(),
+                () = overflowed => anyhow!("too many signalling messages unread"),
+            }
+        }
+    }
+
     pub async fn send(&mut self, bytes: Vec<u8>) -> Result<()> {
         let to_broker = self
             .to_broker
@@ -438,13 +519,10 @@ impl Relayed {
     /// The next message; `None` when the user's WebSocket closed, [`Revoked`] when the broker
     /// withdrew the user's access.
     pub async fn receive(&mut self) -> Result<Option<Vec<u8>>> {
-        loop {
-            let Some(message) = self.incoming.message().await? else {
-                return Ok(None);
-            };
-            if let Some(bytes) = from_broker(message)? {
-                return Ok(Some(bytes));
-            }
+        tokio::select! {
+            biased;
+            e = self.cut() => Err(e),
+            message = self.incoming.recv() => message.transpose(),
         }
     }
 
@@ -456,17 +534,19 @@ impl Relayed {
         let Some(to_broker) = self.to_broker.take() else {
             return;
         };
-        let _ = to_broker
-            .send(RelayMessage {
-                message: Some(relay_message::Message::Close(Close {
-                    code: code.into(),
-                    ..Default::default()
-                })),
-            })
-            .await;
-        drop(to_broker);
-        let drained = async { while let Ok(Some(_)) = self.incoming.message().await {} };
-        if tokio::time::timeout(CLOSE_TIME, drained).await.is_err() {
+        let ended = async {
+            let _ = to_broker
+                .send(RelayMessage {
+                    message: Some(relay_message::Message::Close(Close {
+                        code: code.into(),
+                        ..Default::default()
+                    })),
+                })
+                .await;
+            drop(to_broker);
+            let _ = (&mut self.reader).await;
+        };
+        if tokio::time::timeout(CLOSE_TIME, ended).await.is_err() {
             debug!("the broker did not end the relayed connection in time");
         }
     }
@@ -682,6 +762,73 @@ mod tests {
         assert_eq!(from_broker(close).unwrap(), None);
         assert_eq!(from_broker(RelayMessage::default()).unwrap(), None);
         assert!(!revoked(&anyhow!("the broker ended the connection")));
+    }
+
+    fn relayed(
+        messages: Vec<RelayMessage>,
+    ) -> (
+        Relayed,
+        mpsc::Receiver<RelayMessage>,
+        mpsc::Sender<Result<RelayMessage, Status>>,
+    ) {
+        let (to_broker, sent) = mpsc::channel(QUEUE);
+        let (more, rest) = mpsc::channel(1);
+        let stream = tokio_stream::iter(messages.into_iter().map(Ok));
+        let stream = stream.chain(ReceiverStream::new(rest));
+        (Relayed::new(to_broker, stream), sent, more)
+    }
+
+    fn data(bytes: Vec<u8>) -> RelayMessage {
+        RelayMessage {
+            message: Some(relay_message::Message::Data(bytes)),
+        }
+    }
+
+    /// The broker's withdrawal of the user's access is told while the session reads nothing,
+    /// and goes before the messages that still wait.
+    #[tokio::test]
+    async fn a_revocation_overtakes_unread_messages() {
+        let mut messages = vec![data(vec![1]); 100];
+        messages.push(RelayMessage {
+            message: Some(relay_message::Message::Close(Close {
+                code: 0,
+                reason: close::Reason::Revoked.into(),
+            })),
+        });
+        let (mut relayed, _sent, _more) = relayed(messages);
+        let cut = tokio::time::timeout(Duration::from_secs(5), relayed.cut());
+        assert!(revoked(&cut.await.expect("not told")));
+        assert!(revoked(&relayed.receive().await.unwrap_err()));
+    }
+
+    /// Messages in order, then the end of the stream, which ends nothing by itself.
+    #[tokio::test]
+    async fn relayed_messages_in_order() {
+        let (mut relayed, _sent, more) = relayed(vec![data(vec![1]), data(vec![2])]);
+        drop(more);
+        assert_eq!(relayed.receive().await.unwrap(), Some(vec![1]));
+        assert_eq!(relayed.receive().await.unwrap(), Some(vec![2]));
+        assert_eq!(relayed.receive().await.unwrap(), None);
+        let cut = tokio::time::timeout(Duration::from_millis(50), relayed.cut());
+        assert!(cut.await.is_err());
+    }
+
+    /// A user whose messages pile up unread ends their session, and not as a revocation. The
+    /// host's last words still go: the stream is read until the broker ends it.
+    #[tokio::test]
+    async fn unread_messages_are_bounded() {
+        let count = RELAY_WAITING / 1024 + 1;
+        let (mut relayed, mut sent, more) = relayed(vec![data(vec![0; 1024]); count]);
+        let cut = tokio::time::timeout(Duration::from_secs(5), relayed.cut());
+        assert!(!revoked(&cut.await.expect("not told")));
+        assert!(!relayed.reader.is_finished());
+        let broker = async {
+            let close = sent.recv().await.unwrap().message;
+            assert!(matches!(close, Some(relay_message::Message::Close(_))));
+            drop(more);
+        };
+        tokio::join!(relayed.close(1000), broker);
+        assert!(relayed.reader.is_finished());
     }
 
     /// The host connects to a broker in TLS with its certificate, says hello, lists its VMs and
