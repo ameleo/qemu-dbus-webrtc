@@ -5,6 +5,13 @@ What each release brings. The packages are on the
 
 ## Unreleased
 
+### Added
+
+- **A VM can have a label, shown rather than its name.** An adapter may give each VM a `label`,
+  which the portal shows and the broker's inventory carries (`Vm.label`); it is never used to
+  find the VM, which goes by its UUID. libvirt's adapter takes the domain's `<title>`: under
+  OpenNebula, whose domains are named `one-<ID>`, that is the VM's own name.
+
 ### Changed
 
 - **A client on the host's own network goes up to the codec's highest level.** `[bitrate] max`

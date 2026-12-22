@@ -35,6 +35,8 @@ pub struct Candidate {
     /// The names it goes by, when the provider knows them without attaching: what a person
     /// types in an address rather than the UUID.
     pub names: Vec<String>,
+    /// What to show a person for it, when the provider has one: never used to find it.
+    pub label: Option<String>,
     /// Off, the provider starts it when a client asks for it.
     pub startable: bool,
     pub state: VmState,
@@ -46,6 +48,8 @@ pub struct Listed {
     /// Lower case, hyphenated.
     pub uuid: String,
     pub names: Vec<String>,
+    /// What to show a person for it: never used to find it.
+    pub label: Option<String>,
     pub running: bool,
     /// Off, the server starts it when a client asks for it.
     pub startable: bool,
@@ -112,6 +116,7 @@ impl Statics {
                     attach: Some(attach),
                     uuid: None,
                     names: Vec::new(),
+                    label: None,
                     startable: false,
                     state: VmState::Unspecified,
                 }
@@ -228,6 +233,7 @@ impl Providers {
                 listed.push(Listed {
                     uuid,
                     names,
+                    label: candidate.label,
                     running: candidate.attach.is_some(),
                     startable: candidate.startable,
                     state: candidate.state,

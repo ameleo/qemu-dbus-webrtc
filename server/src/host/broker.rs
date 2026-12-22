@@ -303,6 +303,7 @@ async fn inventory(vms: &Vms) -> Inventory {
             .map(|vm| Vm {
                 uuid: vm.uuid,
                 names: vm.names,
+                label: vm.label.unwrap_or_default(),
                 running: vm.running,
                 startable: vm.startable,
                 state: vm.state.into(),

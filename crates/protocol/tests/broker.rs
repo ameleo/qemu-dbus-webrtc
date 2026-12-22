@@ -140,6 +140,7 @@ async fn host_and_broker() {
             vms: vec![Vm {
                 uuid: "b8ff54ee-77f5-43dd-aa19-de8eaed5eb75".into(),
                 names: vec!["win11".into()],
+                label: "Windows 11".into(),
                 running: true,
                 startable: false,
                 state: VmState::Running.into(),

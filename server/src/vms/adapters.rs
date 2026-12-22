@@ -180,6 +180,7 @@ impl Provider for Adapters {
                 attach: attach(vm),
                 uuid: Some(uuid.clone()),
                 names: vm.names.clone(),
+                label: vm.label.clone(),
                 startable: vm.state == State::Off && vm.actions.contains(&Action::Start),
                 state: match vm.state {
                     State::Running => VmState::Running,
@@ -504,6 +505,7 @@ mod tests {
         Vm {
             uuid: uuid.into(),
             names: vec!["desk-1".into()],
+            label: None,
             state,
             actions: actions.to_vec(),
             display: (state == State::Running).then(|| Display::Qmp("/run/test/desk-1.qmp".into())),

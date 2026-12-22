@@ -42,6 +42,7 @@ pub enum Error {
 pub struct VmDict {
     pub uuid: Option<String>,
     pub names: Option<Vec<String>>,
+    pub label: Option<String>,
     pub state: Option<String>,
     pub actions: Option<Vec<String>>,
     pub display: Option<DisplayDict>,
@@ -66,6 +67,7 @@ impl From<&Vm> for VmDict {
         VmDict {
             uuid: Some(vm.uuid.clone()),
             names: Some(vm.names.clone()),
+            label: vm.label.clone(),
             state: Some(vm.state.as_str().into()),
             actions: Some(vm.actions.iter().map(|a| a.as_str().into()).collect()),
             display: vm.display.as_ref().map(|display| match display {
@@ -124,6 +126,7 @@ impl TryFrom<VmDict> for Vm {
         };
         Ok(Vm {
             names: dict.names.unwrap_or_default(),
+            label: dict.label.filter(|label| !label.trim().is_empty()),
             state,
             actions: dict
                 .actions
