@@ -108,27 +108,27 @@ host, or through a TURN relay. Details in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Features
 
-| Feature | What it does | Guest agent |
-|---|---|---|
-| Video | Hardware encoding with VA-API (AV1, HEVC, VP9); 4:4:4 in HEVC and VP9, 10 bits in AV1 and HEVC; CPU fallback in VP9 | Not needed |
-| Frame rate | 60 fps by default, up to 240 (`[video] framerate`); the guest is asked for that refresh rate | Not needed |
-| Network | Congestion control; clients behind NATs and firewalls (ICE, STUN, TURN); up to the codec's highest bitrate on the host's own network | Not needed |
-| Monitors | Up to four, following the client's layout; the resolution follows the client window | Not needed |
-| Keyboard and mouse | Keyboard by scancode, so the guest applies its own layout; pointer across all monitors with the optional QEMU patch ([packaging/qemu](packaging/qemu)) | Not needed |
-| Audio | Sound and microphone (Opus) | Not needed |
-| Security keys, smart cards | USB redirection (FIDO2, smart card, OTP), with the guest's own drivers (native client) | Not needed |
-| Cameras | The client's cameras as USB webcams (UVC 1.5), with their controls | Not needed |
-| Printers and scanners | The client's network printers and their scanners as IPP-over-USB devices, installed by the guest's driverless support (native client) | Not needed |
-| Boot to shutdown | The VM from power-on: UEFI firmware, boot menu, OS installation, updates at boot, recovery | Not needed |
-| Reset | Reset of a guest that no longer answers | Not needed |
-| Monitoring | Metrics for Prometheus (OpenMetrics) | Not needed |
-| Clipboard | Text and images, both ways | Required |
-| Files | Copy and paste of files, both ways (native client) | Required |
-| Session lock | The guest session locks when the user leaves | Required |
-| Shadowing | Watch or take control of a session, with the signed-in user's consent | Required |
+| Feature | What it does | Agentless |
+|---|---|:---:|
+| Video | Hardware encoding with VA-API (AV1, HEVC, VP9); 4:4:4 in HEVC and VP9, 10 bits in AV1 and HEVC; CPU fallback in VP9 | ✅ |
+| Frame rate | 60 fps by default, up to 240 (`[video] framerate`); the guest is asked for that refresh rate | ✅ |
+| Network | Congestion control; clients behind NATs and firewalls (ICE, STUN, TURN); up to the codec's highest bitrate on the host's own network | ✅ |
+| Monitors | Up to four, following the client's layout; the resolution follows the client window | ✅ |
+| Keyboard and mouse | Keyboard by scancode, so the guest applies its own layout; pointer across all monitors with the optional QEMU patch ([packaging/qemu](packaging/qemu)) | ✅ |
+| Audio | Sound and microphone (Opus) | ✅ |
+| Security keys, smart cards | USB redirection (FIDO2, smart card, OTP), with the guest's own drivers (native client) | ✅ |
+| Cameras | The client's cameras as USB webcams (UVC 1.5), with their controls | ✅ |
+| Printers and scanners | The client's network printers and their scanners as IPP-over-USB devices, installed by the guest's driverless support (native client) | ✅ |
+| Boot to shutdown | The VM from power-on: UEFI firmware, boot menu, OS installation, updates at boot, recovery | ✅ |
+| Reset | Reset of a guest that no longer answers | ✅ |
+| Monitoring | Metrics for Prometheus (OpenMetrics) | ✅ |
+| Clipboard | Text and images, both ways | Guest agent |
+| Files | Copy and paste of files, both ways (native client) | Guest agent |
+| Session lock | The guest session locks when the user leaves | Guest agent |
+| Shadowing | Watch or take control of a session, with the signed-in user's consent | Guest agent |
 
-The guest agent is optional, for Linux and Windows:
-[qdw-agent](https://github.com/ameleo/qdw-agent).
+Twelve of the sixteen work with nothing installed in the guest. The other four need the optional
+guest agent, for Linux and Windows: [qdw-agent](https://github.com/ameleo/qdw-agent).
 
 Clients: the web page the server serves (Chrome, Firefox, Edge), and a native client based on
 libwebrtc, [qdw-client](https://github.com/ameleo/qdw-client), in development (Windows first).
