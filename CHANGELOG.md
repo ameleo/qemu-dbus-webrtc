@@ -32,6 +32,13 @@ What each release brings. The packages are on the
   refused.
 - **A camera no longer stays frozen when a keyframe request is lost.** It was made once. It is now
   made again every second until a keyframe comes.
+- **A frozen guest no longer freezes the session at each copy on the client.** The session waited
+  up to a minute for the guest's agent to answer. What the agent is told now waits apart, in
+  order.
+- **Copying something else on the client no longer spoils the files the guest is pasting.** The
+  guest's next reads were taken for files of the new list: the paste failed, or got another
+  file's content. The files the guest locked now stay those of their own list, and a read
+  without a lock is refused once the client copied something else.
 - **Listing the VMs no longer takes the display from the session of a VM given by its QMP socket.**
   Under a broker, or while a portal page is open, the server lists its VMs every 5 seconds. It
   read such a VM's UUID by attaching to its display, and QEMU keeps one such client only: the

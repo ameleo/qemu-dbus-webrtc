@@ -11,7 +11,7 @@
 //! agent speaks the Windows format of the list (CLIPRDR_FILELIST), the viewers our
 //! ClipboardFileList: the server translates.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -26,7 +26,7 @@ use qdw_protocol::v1::{
 use qdw_protocol::{FILE_LIST_MIME, MAX_CHUNK, MAX_CLIPBOARD, MAX_FILE_PIECE, Message as _};
 use qdw_qemu::agent::{self, ClipboardProxy, FileClipboardProxy, file_contents, mime};
 use qdw_qemu::files::{self, File};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tracing::{debug, warn};
 
@@ -114,6 +114,9 @@ const READ_BUDGET: usize = 2 * MAX_CLIPBOARD;
 const MAX_WAITING: usize = 16;
 const WAITING_BUDGET: usize = 2 * MAX_CLIPBOARD;
 
+/// For each file of a list the guest got, its index in the viewer's.
+type FileIndex = Vec<u32>;
+
 /// The viewer that copied last.
 struct Owner {
     viewer: u64,
@@ -146,9 +149,119 @@ impl Owner {
     }
 }
 
+/// What the viewers tell the agent, whose answer brings nothing.
+#[derive(Debug, PartialEq)]
+enum Told {
+    /// A viewer copied: its serial, and the types (the agent's).
+    Grab(u32, Vec<String>),
+    Release,
+    Lock(u32),
+    Unlock(u32),
+    /// What was here no longer matters: its number alone counts.
+    Nothing,
+}
+
+/// The most locks and unlocks waiting for the agent: past it, it no longer answers.
+const MAX_TOLD: usize = 64;
+
+/// What the viewers tell the agent, in order, waiting for it: a frozen guest holds up what
+/// follows here, not the sessions.
+struct Telling {
+    waiting: Mutex<Queue>,
+    more: Notify,
+    /// The number of the last one the agent answered.
+    done: watch::Sender<u64>,
+}
+
+#[derive(Default)]
+struct Queue {
+    told: VecDeque<(u64, Told)>,
+    /// The number of the last one queued.
+    last: u64,
+    /// An agent is followed: nothing is queued otherwise.
+    followed: bool,
+}
+
+impl Telling {
+    fn new() -> Self {
+        Self {
+            waiting: Mutex::default(),
+            more: Notify::new(),
+            done: watch::Sender::new(0),
+        }
+    }
+
+    fn tell(&self, told: Told) {
+        {
+            let mut queue = self.waiting.lock().unwrap();
+            if !queue.followed {
+                return;
+            }
+            if let Told::Unlock(id) = told
+                && let Some((_, lock)) = queue.told.iter_mut().find(|(_, t)| *t == Told::Lock(id))
+            {
+                *lock = Told::Nothing;
+                return;
+            }
+            if matches!(told, Told::Grab(..) | Told::Release) {
+                // The last one alone counts.
+                queue
+                    .told
+                    .retain(|(_, t)| !matches!(t, Told::Grab(..) | Told::Release));
+            } else if queue.told.len() >= MAX_TOLD {
+                warn!(?told, "the guest agent does not answer: not told");
+                return;
+            }
+            queue.last += 1;
+            let number = queue.last;
+            queue.told.push_back((number, told));
+        }
+        self.more.notify_one();
+    }
+
+    /// The guest copied: it owns the clipboard, and what waits to take it back is outdated.
+    fn guest_copied(&self) {
+        let mut queue = self.waiting.lock().unwrap();
+        for (_, told) in &mut queue.told {
+            if matches!(told, Told::Grab(..) | Told::Release) {
+                *told = Told::Nothing;
+            }
+        }
+    }
+
+    /// The next one and its number, once there is one.
+    async fn next(&self) -> (u64, Told) {
+        loop {
+            if let Some(next) = self.waiting.lock().unwrap().told.pop_front() {
+                return next;
+            }
+            self.more.notified().await;
+        }
+    }
+
+    /// Ends once the agent answered all that is queued now: what reads the guest's clipboard
+    /// comes after the lock it cites.
+    fn before(&self) -> impl Future<Output = ()> + Send + use<> {
+        let last = self.waiting.lock().unwrap().last;
+        let mut done = self.done.subscribe();
+        async move {
+            let _ = done.wait_for(|&done| done >= last).await;
+        }
+    }
+
+    /// An agent is followed from now on, or went away: nothing waits for the former.
+    fn follow(&self, followed: bool) {
+        let mut queue = self.waiting.lock().unwrap();
+        queue.followed = followed;
+        queue.told.clear();
+        self.done.send_replace(queue.last);
+    }
+}
+
 /// The clipboard state shared by the agent and the viewers.
 pub struct Clipboard {
     agent: Mutex<Option<Agent>>,
+    telling: Telling,
     /// What the guest clipboard holds, as the viewers name the types: empty for nothing.
     guest: watch::Sender<Vec<String>>,
     owner: Mutex<Option<Owner>>,
@@ -164,6 +277,7 @@ impl Clipboard {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             agent: Mutex::new(None),
+            telling: Telling::new(),
             guest: watch::Sender::new(Vec::new()),
             owner: Mutex::new(None),
             locks: Mutex::new(HashMap::new()),
@@ -231,6 +345,7 @@ impl Clipboard {
     /// The agent went away: no guest clipboard until it comes back.
     pub fn detach(&self) {
         *self.agent.lock().unwrap() = None;
+        self.telling.follow(false);
         self.guest.send_replace(Vec::new());
     }
 
@@ -240,32 +355,63 @@ impl Clipboard {
         let files = FileClipboardProxy::new(connection).await?;
         let mut grabbed = clipboard.receive_grabbed().await?;
         let mut released = clipboard.receive_released().await?;
-        *self.agent.lock().unwrap() = Some(Agent { clipboard, files });
-        loop {
-            tokio::select! {
-                signal = grabbed.next() => {
-                    let Some(signal) = signal else { return Ok(()) };
-                    // A malformed signal is the agent's fault: skipped, the clipboard still
-                    // followed.
-                    let mimes = match signal.args() {
-                        Ok(args) => from_agent(&args.mimes),
-                        Err(e) => {
-                            warn!(error = %e, "malformed clipboard grab from the agent");
-                            continue;
-                        }
-                    };
-                    debug!(?mimes, "guest copied");
-                    // The guest owns the clipboard now, not a viewer.
-                    *self.owner.lock().unwrap() = None;
-                    self.guest.send_replace(mimes);
-                }
-                signal = released.next() => {
-                    if signal.is_none() {
-                        return Ok(());
+        let agent = Agent { clipboard, files };
+        self.telling.follow(true);
+        *self.agent.lock().unwrap() = Some(agent.clone());
+        let signals = async {
+            loop {
+                tokio::select! {
+                    signal = grabbed.next() => {
+                        let Some(signal) = signal else { return Ok(()) };
+                        // A malformed signal is the agent's fault: skipped, the clipboard still
+                        // followed.
+                        let mimes = match signal.args() {
+                            Ok(args) => from_agent(&args.mimes),
+                            Err(e) => {
+                                warn!(error = %e, "malformed clipboard grab from the agent");
+                                continue;
+                            }
+                        };
+                        debug!(?mimes, "guest copied");
+                        // The guest owns the clipboard now, not a viewer.
+                        {
+                                let mut owner = self.owner.lock().unwrap();
+                                *owner = None;
+                                self.telling.guest_copied();
+                            }
+                        self.guest.send_replace(mimes);
                     }
-                    self.guest.send_replace(Vec::new());
+                    signal = released.next() => {
+                        if signal.is_none() {
+                            return Ok(());
+                        }
+                        self.guest.send_replace(Vec::new());
+                    }
                 }
             }
+        };
+        tokio::select! {
+            result = signals => result,
+            () = self.tell_agent(&agent) => Ok(()),
+        }
+    }
+
+    /// Tell the agent what the viewers have for it, one after the other, for as long as it is
+    /// followed.
+    async fn tell_agent(&self, agent: &Agent) {
+        loop {
+            let (number, told) = self.telling.next().await;
+            let result = match &told {
+                Told::Grab(serial, mimes) => agent.clipboard.grab(*serial, mimes.clone()).await,
+                Told::Release => agent.clipboard.release().await,
+                Told::Lock(id) => agent.files.lock_clip_data(*id).await,
+                Told::Unlock(id) => agent.files.unlock_clip_data(*id).await,
+                Told::Nothing => Ok(()),
+            };
+            if let Err(e) = result {
+                warn!(?told, error = %e, "the guest agent did not take it");
+            }
+            self.telling.done.send_replace(number);
         }
     }
 
@@ -283,8 +429,10 @@ impl Clipboard {
             data: HashMap::new(),
             files: HashMap::new(),
             waiting_bytes: 0,
-            file_index: None,
-            locks: std::collections::HashSet::new(),
+            copies: 0,
+            lists: HashMap::new(),
+            listed: None,
+            locks: HashMap::new(),
             next_request: 0,
             open: false,
         };
@@ -428,6 +576,8 @@ struct Waiting<R> {
     received: Vec<u8>,
     /// For a file request: whether it asked for the size.
     size: bool,
+    /// For a paste: the copy of the viewer it asked for.
+    copy: u64,
     /// The most it may give: a range answer is at most the length asked (MS-RDPECLIP 2.2.5.3,
     /// cbRequested), a size answer carries none.
     most: usize,
@@ -514,13 +664,17 @@ pub struct ViewerClipboard {
     files: HashMap<u32, Waiting<FileReply>>,
     /// The bytes the answers in `data` and `files` received so far.
     waiting_bytes: usize,
-    /// For each file of the list the guest got from this viewer, its index in the viewer's;
-    /// `None` until the guest got one.
-    file_index: Option<Vec<u32>>,
-    /// The clipboard contents the guest locked on this viewer, by id. The guest locks when the
-    /// clipboard changes, before it gets the file list, as RDP clients do: the list it then gets
-    /// is the one its reads under the lock name.
-    locks: std::collections::HashSet<u32>,
+    /// The copies this viewer made: the number of the last one.
+    copies: u64,
+    /// The file lists the guest got from this viewer, by copy: that of the last one it asked
+    /// for, and those of the copies it locked.
+    lists: HashMap<u64, FileIndex>,
+    /// The copy whose files the guest reads without a lock: the last one it got the list of.
+    listed: Option<u64>,
+    /// The copy each lock of the guest on this viewer holds, by the lock's id. The guest locks
+    /// when the clipboard changes, before it gets the file list, as RDP clients do: the list it
+    /// then gets is the one its reads under the lock name.
+    locks: HashMap<u32, u64>,
     next_request: u32,
     /// Whether the clipboard data channel is open.
     open: bool,
@@ -588,6 +742,39 @@ impl ViewerClipboard {
         self.waiting_bytes -= freed;
     }
 
+    /// The viewer's index of the file the guest reads: in the list of the copy it locked, or
+    /// in the last one it got. Without a lock the client reads its current copy: once it made
+    /// another, the file would be one of that copy, not the one the guest means.
+    fn viewer_file(&self, request: &FilePiece) -> Result<u32, &'static str> {
+        let locked = request.clip_data_id.and_then(|id| self.locks.get(&id));
+        let copy = match locked {
+            Some(&copy) => copy,
+            None => {
+                let listed = self.listed.ok_or("the guest got no list")?;
+                if listed != self.copies {
+                    return Err("the viewer copied something else since");
+                }
+                listed
+            }
+        };
+        self.lists
+            .get(&copy)
+            .and_then(|index| index.get(request.index as usize))
+            .copied()
+            .ok_or("a file of no list the guest got")
+    }
+
+    /// Forget the lists no read can name anymore.
+    fn forget_lists(&mut self) {
+        let Self {
+            lists,
+            locks,
+            listed,
+            ..
+        } = self;
+        lists.retain(|copy, _| *listed == Some(*copy) || locks.values().any(|l| l == copy));
+    }
+
     /// The guest asks for what this viewer copied: ask the client.
     pub fn host_call(&mut self, call: HostCall) -> Outgoing {
         self.forget_abandoned();
@@ -614,6 +801,7 @@ impl ViewerClipboard {
                         reply,
                         received: Vec::new(),
                         size: false,
+                        copy: self.copies,
                         most: MAX_CLIPBOARD,
                     },
                 );
@@ -623,19 +811,10 @@ impl ViewerClipboard {
                 })
             }
             HostCall::File { mut request, reply } => {
-                // The guest's index, in the list it got, to the viewer's: a file of no list the
-                // guest got is none of the viewer's.
-                match self
-                    .file_index
-                    .as_ref()
-                    .and_then(|kept| kept.get(request.index as usize))
-                {
-                    Some(&index) => request.index = index,
-                    None => {
-                        warn!(
-                            index = request.index,
-                            "guest reads a file of no list it got"
-                        );
+                match self.viewer_file(&request) {
+                    Ok(index) => request.index = index,
+                    Err(why) => {
+                        warn!(index = request.index, "file read refused: {why}");
                         let _ = reply.send(None);
                         return Vec::new();
                     }
@@ -655,6 +834,7 @@ impl ViewerClipboard {
                         reply,
                         received: Vec::new(),
                         size: request.size,
+                        copy: 0,
                         most: if request.size {
                             0
                         } else {
@@ -670,15 +850,18 @@ impl ViewerClipboard {
                     length: request.length,
                     // A lock the guest never took here means nothing to the client: ask for the
                     // current content. (The Windows agent may cite one it took on its side.)
-                    clip_data_id: request.clip_data_id.filter(|id| self.locks.contains(id)),
+                    clip_data_id: request
+                        .clip_data_id
+                        .filter(|id| self.locks.contains_key(id)),
                 })
             }
             HostCall::Lock(clip_data_id) => {
-                self.locks.insert(clip_data_id);
+                self.locks.insert(clip_data_id, self.copies);
                 Message::Lock(ClipboardLock { clip_data_id })
             }
             HostCall::Unlock(clip_data_id) => {
                 self.locks.remove(&clip_data_id);
+                self.forget_lists();
                 Message::Unlock(ClipboardUnlock { clip_data_id })
             }
         };
@@ -687,33 +870,33 @@ impl ViewerClipboard {
 
     /// A message from the client. What takes time (reading the guest clipboard) runs apart and
     /// sends its answer through the outgoing channel.
-    pub async fn message(&mut self, bytes: &[u8]) -> Result<Outgoing> {
+    pub fn message(&mut self, bytes: &[u8]) -> Result<Outgoing> {
         let Some(message) = ClipboardMessage::decode(bytes)?.message else {
             return Ok(Vec::new());
         };
         match message {
             Message::Grab(ClipboardGrab { mimes }) => {
                 let mimes = to_agent(&mimes);
-                let Some(agent) = self.clipboard.agent() else {
-                    return Ok(Vec::new());
-                };
-                if mimes.is_empty() {
+                if mimes.is_empty() || self.clipboard.agent().is_none() {
                     return Ok(Vec::new());
                 }
+                debug!(?mimes, "viewer copied");
+                self.copies += 1;
+                // Queued with the owner locked: the last owner is the last one told.
+                let mut owner = self.clipboard.owner.lock().unwrap();
                 let serial = self
                     .clipboard
                     .serial
                     .fetch_add(1, Ordering::Relaxed)
                     .wrapping_add(1);
-                *self.clipboard.owner.lock().unwrap() = Some(Owner {
+                *owner = Some(Owner {
                     viewer: self.id,
                     serial,
                     calls: self.calls_tx.clone(),
                 });
-                debug!(?mimes, "viewer copied");
-                agent.clipboard.grab(serial, mimes).await?;
+                self.clipboard.telling.tell(Told::Grab(serial, mimes));
             }
-            Message::Release(_) => self.release().await?,
+            Message::Release(_) => self.release(),
             Message::Request(ClipboardRequest { id, mimes }) => {
                 let Some(reserved) = self.reserve(MAX_CLIPBOARD) else {
                     debug!(
@@ -723,9 +906,11 @@ impl ViewerClipboard {
                     return Ok(answer(id, None));
                 };
                 let agent = self.clipboard.agent();
+                let before = self.clipboard.telling.before();
                 let outgoing = self.outgoing.clone();
                 let budget = self.budget.clone();
                 self.reads.spawn(async move {
+                    before.await;
                     let data = match agent {
                         Some(agent) => guest_data(&agent, &mimes).await,
                         None => None,
@@ -736,14 +921,10 @@ impl ViewerClipboard {
                 });
             }
             Message::Lock(ClipboardLock { clip_data_id }) => {
-                if let Some(agent) = self.clipboard.agent() {
-                    agent.files.lock_clip_data(clip_data_id).await?;
-                }
+                self.clipboard.telling.tell(Told::Lock(clip_data_id));
             }
             Message::Unlock(ClipboardUnlock { clip_data_id }) => {
-                if let Some(agent) = self.clipboard.agent() {
-                    agent.files.unlock_clip_data(clip_data_id).await?;
-                }
+                self.clipboard.telling.tell(Told::Unlock(clip_data_id));
             }
             Message::FileRequest(request) => {
                 let most = if request.size {
@@ -759,9 +940,11 @@ impl ViewerClipboard {
                     return Ok(file_failed(request.id));
                 };
                 let agent = self.clipboard.agent();
+                let before = self.clipboard.telling.before();
                 let outgoing = self.outgoing.clone();
                 let budget = self.budget.clone();
                 self.reads.spawn(async move {
+                    before.await;
                     let messages = match agent {
                         Some(agent) => guest_file(&agent, &request).await,
                         None => file_failed(request.id),
@@ -791,9 +974,17 @@ impl ViewerClipboard {
                     "paste",
                 );
                 if let Received::Whole(waiting) = received {
-                    let converted = client_data(&mime, waiting.received);
+                    let mut converted = client_data(&mime, waiting.received);
+                    // The client gives what it holds now: a list that comes once it copied
+                    // again is the new copy's, not the one the guest asked for.
+                    if waiting.copy != self.copies && matches!(converted, Some((_, _, Some(_)))) {
+                        debug!("file list refused: the viewer copied something else since");
+                        converted = None;
+                    }
                     if let Some((_, _, Some(kept))) = &converted {
-                        self.file_index = Some(kept.clone());
+                        self.lists.insert(waiting.copy, kept.clone());
+                        self.listed = Some(waiting.copy);
+                        self.forget_lists();
                     }
                     let _ = waiting
                         .reply
@@ -848,19 +1039,12 @@ impl ViewerClipboard {
     }
 
     /// The viewer gave up the clipboard, or went away.
-    pub async fn release(&mut self) -> Result<()> {
-        let owned = {
-            let mut owner = self.clipboard.owner.lock().unwrap();
-            let owned = owner.as_ref().is_some_and(|o| o.viewer == self.id);
-            if owned {
-                *owner = None;
-            }
-            owned
-        };
-        if owned && let Some(agent) = self.clipboard.agent() {
-            agent.clipboard.release().await?;
+    pub fn release(&mut self) {
+        let mut owner = self.clipboard.owner.lock().unwrap();
+        if owner.as_ref().is_some_and(|o| o.viewer == self.id) {
+            *owner = None;
+            self.clipboard.telling.tell(Told::Release);
         }
-        Ok(())
     }
 }
 
@@ -1265,7 +1449,7 @@ mod tests {
             data: list.encode_to_vec(),
             last: true,
         }));
-        viewer.message(&data).await.unwrap();
+        viewer.message(&data).unwrap();
         assert!(got.try_recv().unwrap().is_some());
         // The guest's second file is the viewer's third; it has no third.
         let (sent, _) = read(&mut viewer, 1, 4);
@@ -1282,16 +1466,10 @@ mod tests {
             }))
         };
         let (sent, mut answer) = read(&mut viewer, 0, 4);
-        viewer
-            .message(&answer_with(sent.unwrap().0, 5))
-            .await
-            .unwrap();
+        viewer.message(&answer_with(sent.unwrap().0, 5)).unwrap();
         assert_eq!(answer.try_recv().unwrap(), None);
         let (sent, mut answer) = read(&mut viewer, 0, 4);
-        viewer
-            .message(&answer_with(sent.unwrap().0, 4))
-            .await
-            .unwrap();
+        viewer.message(&answer_with(sent.unwrap().0, 4)).unwrap();
         assert_eq!(answer.try_recv().unwrap(), Some(vec![0; 4]));
     }
 
@@ -1380,7 +1558,7 @@ mod tests {
             data,
             last,
         }));
-        viewer.message(&message).await.unwrap();
+        viewer.message(&message).unwrap();
     }
 
     /// Reads hold the budget until the data channel takes their answers; a request beyond it
@@ -1395,7 +1573,7 @@ mod tests {
             id: 9,
             mimes: vec!["text/plain".into()],
         }));
-        let refused = viewer.message(&request).await.unwrap();
+        let refused = viewer.message(&request).unwrap();
         assert_eq!(refused, answer(9, None));
         // The answers hold their own bytes only, until taken; the rest returns at once.
         let (outgoing, mut sent) = mpsc::unbounded_channel();
@@ -1471,7 +1649,10 @@ mod tests {
     /// The guest asks this viewer for its first file's size, or `length` bytes of it: the
     /// request's id, and where the answer comes.
     fn read_file(viewer: &mut ViewerClipboard, size: bool, length: u32) -> (u32, Read) {
-        viewer.file_index.get_or_insert_with(|| vec![0]);
+        if viewer.listed.is_none() {
+            viewer.lists.insert(viewer.copies, vec![0]);
+            viewer.listed = Some(viewer.copies);
+        }
         let (reply, answer) = oneshot::channel();
         let id = viewer.next_request;
         let request = FilePiece {
@@ -1501,7 +1682,7 @@ mod tests {
             last,
             failed,
         }));
-        viewer.message(&message).await.unwrap();
+        viewer.message(&message).unwrap();
     }
 
     /// Every way a file answer ends gives back the bytes it held: taken whole, failed, longer
@@ -1589,5 +1770,238 @@ mod tests {
         assert_eq!(taken.2.map(|kept| kept.len()), Some(files::MAX_FILES));
         let beyond = entry.repeat(files::MAX_FILES + 1);
         assert!(client_data(FILE_LIST_MIME, beyond).is_none());
+    }
+
+    /// An agent that records what it is told, each call answered once `gate` lets it.
+    struct FakeAgent {
+        told: mpsc::UnboundedSender<String>,
+        gate: Arc<Semaphore>,
+    }
+
+    impl FakeAgent {
+        async fn takes(&self, what: String) {
+            let _ = self.told.send(what);
+            self.gate.acquire().await.unwrap().forget();
+        }
+    }
+
+    #[zbus::interface(name = "fr.ameleo.Agent.Clipboard1")]
+    impl FakeAgent {
+        async fn grab(&self, serial: u32, _mimes: Vec<String>) {
+            self.takes(format!("grab {serial}")).await;
+        }
+        async fn release(&self) {
+            self.takes("release".into()).await;
+        }
+    }
+
+    struct FakeFiles(FakeAgent);
+
+    #[zbus::interface(name = "fr.ameleo.Agent.FileClipboard1")]
+    impl FakeFiles {
+        async fn lock_clip_data(&self, id: u32) {
+            self.0.takes(format!("lock {id}")).await;
+        }
+        async fn unlock_clip_data(&self, id: u32) {
+            self.0.takes(format!("unlock {id}")).await;
+        }
+        async fn file_contents(
+            &self,
+            _lindex: i32,
+            _flags: u32,
+            _position: u64,
+            _requested: u32,
+            id: u32,
+            _has_id: bool,
+        ) -> Vec<u8> {
+            self.0.takes(format!("read {id}")).await;
+            vec![1]
+        }
+    }
+
+    /// A guest that does not answer holds up no session: what the viewers tell it waits, in
+    /// order, the last copy alone; a read goes after the lock it cites.
+    #[tokio::test]
+    async fn a_frozen_guest_holds_up_no_viewer() {
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (told, mut seen) = mpsc::unbounded_channel();
+        let gate = Arc::new(Semaphore::new(0));
+        let fake = || FakeAgent {
+            told: told.clone(),
+            gate: gate.clone(),
+        };
+        let path = "/fr/ameleo/Agent";
+        let (_agent, connection) = tokio::try_join!(
+            zbus::connection::Builder::unix_stream(theirs)
+                .server(zbus::Guid::generate())
+                .p2p()
+                .serve_at(path, fake())
+                .serve_at(path, FakeFiles(fake()))
+                .build(),
+            zbus::connection::Builder::unix_stream(ours).p2p().build(),
+        )
+        .unwrap();
+        let clipboard = Clipboard::new();
+        let (mut viewer, mut follow) = clipboard.viewer();
+        let followed = clipboard.clone();
+        tokio::spawn(async move { followed.follow(&connection).await });
+        while clipboard.agent().is_none() {
+            tokio::task::yield_now().await;
+        }
+
+        let grab = encode(Message::Grab(ClipboardGrab {
+            mimes: vec![mime::TEXT.into()],
+        }));
+        viewer.message(&grab).unwrap();
+        assert_eq!(seen.recv().await.unwrap(), "grab 1");
+        // Frozen: the calls return, whatever comes.
+        let lock = |id| encode(Message::Lock(ClipboardLock { clip_data_id: id }));
+        viewer.message(&grab).unwrap();
+        viewer.message(&lock(7)).unwrap();
+        viewer.message(&grab).unwrap();
+        let read = encode(Message::FileRequest(ClipboardFileRequest {
+            id: 5,
+            index: 0,
+            size: false,
+            offset: 0,
+            length: 1,
+            clip_data_id: Some(7),
+        }));
+        viewer.message(&read).unwrap();
+        for id in 100..100 + 2 * MAX_TOLD as u32 {
+            viewer.message(&lock(id)).unwrap();
+        }
+        assert!(clipboard.telling.waiting.lock().unwrap().told.len() <= MAX_TOLD);
+        assert_eq!(viewer.copies, 3);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(seen.try_recv().is_err());
+
+        // It answers again.
+        gate.add_permits(Semaphore::MAX_PERMITS / 2);
+        assert_eq!(seen.recv().await.unwrap(), "lock 7");
+        assert_eq!(seen.recv().await.unwrap(), "grab 3");
+        let (answer, _) = follow.outgoing.recv().await.unwrap();
+        let answer = ClipboardMessage::decode(&answer[..]).unwrap().message;
+        assert!(
+            matches!(answer, Some(Message::FileData(ref d)) if d.id == 5 && !d.failed),
+            "{answer:?}"
+        );
+        // A session that ends gives the clipboard back.
+        viewer.release();
+        while seen.recv().await.unwrap() != "release" {}
+    }
+
+    /// A guest that copies keeps the clipboard, whatever waited to take it; a lock given up
+    /// before it was told is not; the reads that came after them go. Without an agent, nothing
+    /// waits.
+    #[tokio::test]
+    async fn what_is_outdated_is_not_told() {
+        let telling = Telling::new();
+        telling.tell(Told::Lock(1));
+        telling.before().await;
+        telling.follow(true);
+        telling.tell(Told::Lock(2));
+        telling.tell(Told::Grab(1, Vec::new()));
+        telling.tell(Told::Lock(3));
+        telling.tell(Told::Unlock(2));
+        telling.tell(Told::Release);
+        telling.guest_copied();
+        let before = telling.before();
+        let mut told = Vec::new();
+        for _ in 0..3 {
+            let (number, next) = telling.next().await;
+            told.push(next);
+            telling.done.send_replace(number);
+        }
+        assert_eq!(told, [Told::Nothing, Told::Lock(3), Told::Nothing]);
+        before.await;
+        // The agent goes with one waiting: the read behind it does not wait for ever.
+        telling.tell(Told::Lock(4));
+        let before = telling.before();
+        telling.follow(false);
+        before.await;
+    }
+
+    /// Give the guest the viewer's list of `paths`, as it asks for it now.
+    fn list(viewer: &mut ViewerClipboard, paths: &[&str]) {
+        let (id, _answer) = paste(viewer);
+        give_list(viewer, id, paths);
+    }
+
+    fn give_list(viewer: &mut ViewerClipboard, id: u32, paths: &[&str]) {
+        let files = paths
+            .iter()
+            .map(|path| ClipboardFile {
+                path: path.to_string(),
+                directory: false,
+                size: 1,
+                modified_ms: 0,
+            })
+            .collect();
+        let message = encode(Message::Data(ClipboardData {
+            id,
+            mime: FILE_LIST_MIME.into(),
+            data: ClipboardFileList { files }.encode_to_vec(),
+            last: true,
+        }));
+        viewer.message(&message).unwrap();
+    }
+
+    /// The viewer's file the guest reads as `index`, under a lock or not; `None` if refused.
+    fn file_read(viewer: &mut ViewerClipboard, index: u32, lock: Option<u32>) -> Option<u32> {
+        let (reply, _answer) = oneshot::channel();
+        let request = FilePiece {
+            index,
+            size: true,
+            offset: 0,
+            length: 8,
+            clip_data_id: lock,
+        };
+        let sent = viewer.host_call(HostCall::File { request, reply });
+        match ClipboardMessage::decode(&sent.first()?[..])
+            .unwrap()
+            .message
+        {
+            Some(Message::FileRequest(request)) => Some(request.index),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A read names a file of the list the guest had when it locked, whatever the viewer copied
+    /// since; without a lock, it is refused once the viewer copied something else.
+    #[test]
+    fn a_new_copy_leaves_the_one_being_read() {
+        let mut viewer = viewer();
+        assert_eq!(file_read(&mut viewer, 0, None), None, "no list yet");
+        // The guest locks a copy, then gets its list: a path Windows cannot take is left out.
+        viewer.copies = 1;
+        viewer.host_call(HostCall::Lock(1));
+        list(&mut viewer, &["a:b", "a", "b"]);
+        assert_eq!(file_read(&mut viewer, 0, Some(1)), Some(1));
+        assert_eq!(file_read(&mut viewer, 0, None), Some(1));
+
+        // The viewer copies again.
+        viewer.copies = 2;
+        assert_eq!(file_read(&mut viewer, 1, Some(1)), Some(2));
+        assert_eq!(file_read(&mut viewer, 0, None), None);
+        viewer.host_call(HostCall::Lock(2));
+        assert_eq!(file_read(&mut viewer, 0, Some(2)), None, "its list first");
+        list(&mut viewer, &["c"]);
+        assert_eq!(file_read(&mut viewer, 1, Some(1)), Some(2));
+        assert_eq!(file_read(&mut viewer, 0, Some(2)), Some(0));
+        assert_eq!(file_read(&mut viewer, 1, Some(2)), None);
+        // A lock the guest took elsewhere: the current copy.
+        assert_eq!(file_read(&mut viewer, 0, Some(9)), Some(0));
+
+        // A list asked for before a copy, and given after it: the new copy's, refused.
+        let (id, answer) = paste(&mut viewer);
+        viewer.copies = 3;
+        give_list(&mut viewer, id, &["d"]);
+        assert!(answer.blocking_recv().unwrap().is_none());
+        assert_eq!(file_read(&mut viewer, 0, Some(2)), Some(0));
+
+        // Unlocked, the first list goes.
+        viewer.host_call(HostCall::Unlock(1));
+        assert_eq!(viewer.lists.len(), 1);
     }
 }
