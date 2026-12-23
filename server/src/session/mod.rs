@@ -4,6 +4,7 @@
 //! connection, and what goes between it and the guest (keyboard and pointer, screens, sound).
 
 pub mod audio;
+mod connections;
 pub mod http;
 pub mod inbox;
 pub mod input;

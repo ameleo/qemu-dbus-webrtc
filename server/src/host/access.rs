@@ -157,7 +157,7 @@ impl Accounts {
         if found.is_some() {
             throttle().succeeded(user);
         } else {
-            throttle().failed(user, now);
+            throttle().failed(user, self.account(user).is_some(), now);
         }
         found
     }
@@ -191,7 +191,8 @@ const LONGEST_WAIT: Duration = Duration::from_secs(3600);
 /// 3.2.2's limit, "no more than 100".
 const DISABLE_AFTER: u32 = 100;
 /// The users followed at most: names nobody has are counted too (an unknown user is refused
-/// as a known one is), and the oldest are forgotten past this many.
+/// as a known one is). Past this many, the oldest name without an account is forgotten; an
+/// account's failures never are, or made-up names would give its user more attempts.
 const FOLLOWED: usize = 10_000;
 
 /// Consecutive failed sign-ins, by user name (ANSSI's authentication guide R10, NIST SP
@@ -207,6 +208,8 @@ struct Throttle {
 struct Failures {
     count: u32,
     last: Instant,
+    /// The user has an account: these are kept.
+    account: bool,
 }
 
 impl Throttle {
@@ -221,12 +224,13 @@ impl Throttle {
         now >= failures.last + wait(failures.count)
     }
 
-    fn failed(&mut self, user: &str, now: Instant) {
+    /// `user`, which has an `account` or not, failed.
+    fn failed(&mut self, user: &str, account: bool, now: Instant) {
         if !self.users.contains_key(user) && self.users.len() >= FOLLOWED {
             let oldest = self
                 .users
                 .iter()
-                .filter(|(_, f)| f.count < DISABLE_AFTER)
+                .filter(|(_, f)| !f.account)
                 .min_by_key(|(_, f)| f.last)
                 .map(|(u, _)| u.clone());
             if let Some(oldest) = oldest {
@@ -236,6 +240,7 @@ impl Throttle {
         let failures = self.users.entry(user.to_owned()).or_insert(Failures {
             count: 0,
             last: now,
+            account,
         });
         failures.count = failures.count.saturating_add(1);
         failures.last = now;
@@ -432,7 +437,7 @@ impl Drop for Turn {
 }
 
 /// Whom an address counts for: itself, or in IPv6 its /48, the most one site has (RFC 6177).
-fn source(peer: IpAddr) -> IpAddr {
+pub fn source(peer: IpAddr) -> IpAddr {
     match peer.to_canonical() {
         IpAddr::V6(v6) => Ipv6Addr::from_bits(v6.to_bits() >> 80 << 80).into(),
         v4 => v4,
@@ -498,6 +503,24 @@ mod tests {
         assert!(list(&[]).is_err());
         assert!(list(&["*", "win11"]).is_err());
         assert!(list(&["win11", " "]).is_err());
+    }
+
+    /// Made-up names do not have an account's failures forgotten, however many failures each
+    /// has, and however they alternate with the account's.
+    #[test]
+    fn a_flood_of_names_forgets_no_failures() {
+        let mut throttle = Throttle::default();
+        let start = Instant::now();
+        for i in 0..2 * FOLLOWED {
+            throttle.failed(&format!("nobody{}", i % FOLLOWED), false, start);
+        }
+        for i in 0..FREE_FAILURES {
+            assert!(throttle.allowed("alice", start));
+            throttle.failed("alice", true, start);
+            throttle.failed(&format!("other{i}"), false, start);
+        }
+        assert!(!throttle.allowed("alice", start));
+        assert!(throttle.users.len() <= FOLLOWED + 1);
     }
 
     #[test]
@@ -654,7 +677,11 @@ mod tests {
         let mut throttle = Throttle::default();
         let now = Instant::now();
         for i in 0..FOLLOWED + 10 {
-            throttle.failed(&format!("user{i}"), now + Duration::from_millis(i as u64));
+            throttle.failed(
+                &format!("user{i}"),
+                false,
+                now + Duration::from_millis(i as u64),
+            );
         }
         assert_eq!(throttle.users.len(), FOLLOWED);
         assert!(

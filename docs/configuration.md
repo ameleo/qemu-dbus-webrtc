@@ -162,6 +162,7 @@ which host it is.
 | `qdw_guest_agent_connected` | gauge | `vm` | 1 while the VM's guest agent is connected |
 | `qdw_auth_failures_total` | counter | | Sign-ins refused for a wrong user or password |
 | `qdw_auth_busy_total` | counter | | Sign-ins refused without a check, as too many waited for theirs: a flood of sign-ins |
+| `qdw_connections_refused_total` | counter | | Connections to the HTTPS server closed as they came, as too many were open: 512 in all, 256 from one address or IPv6 /48 |
 | `qdw_auth_wait_seconds` | histogram | | Time a sign-in waited for its turn to check a password: Argon2 runs a few at once, so a long wait means a flood of sign-ins |
 | `qdw_unrouted_datagrams_total` | counter | | Datagrams on the shared UDP port (`udp_port`) that no session claimed, dropped: a scan or a flood shows here |
 
