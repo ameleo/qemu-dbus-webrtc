@@ -1470,6 +1470,10 @@ mod tests {
     /// session asks for at the start, the bandwidth estimate, the path the media take.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_client_connects() {
+        /// The payload messages queued before the one sent ahead. The peer's task takes the
+        /// client's acknowledgements before its commands, so a few may leave before it reads
+        /// that one: enough of them that some always wait.
+        const PAYLOADS: usize = 20;
         let viewers = VideoViewers::default();
         let audio_viewers = SoundViewers::default();
         let (signals_tx, mut signals) = inbox::channel(SIGNALS);
@@ -1577,7 +1581,7 @@ mod tests {
                     Output::Event(Event::ChannelData(data)) => {
                         if data.data == b"to the client" {
                             // Ahead of the payload queued before it.
-                            assert!(payloads < 3, "after {payloads} payload messages");
+                            assert!(payloads < PAYLOADS, "after {payloads} payload messages");
                             sent_to_client = true;
                         } else {
                             assert_eq!(data.data.len(), 60_000);
@@ -1600,7 +1604,7 @@ mod tests {
                         .write(true, b"from the client")
                         .unwrap()
                 );
-                for _ in 0..3 {
+                for _ in 0..PAYLOADS {
                     peer.send(Channel::Clipboard, vec![1; 60_000]);
                 }
                 peer.send_ahead(Channel::Clipboard, b"to the client".to_vec());
