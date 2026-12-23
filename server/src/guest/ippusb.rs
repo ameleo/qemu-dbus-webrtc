@@ -134,6 +134,14 @@ impl Held {
     pub fn into_permit(self) -> Option<OwnedSemaphorePermit> {
         self.0
     }
+
+    /// Hold what `other` holds too: of the same budget.
+    fn merge(&mut self, other: Held) {
+        match (&mut self.0, other.0) {
+            (Some(held), Some(other)) => held.merge(other),
+            (held, other) => *held = held.take().or(other),
+        }
+    }
 }
 
 /// Events are equal whatever they hold.
@@ -408,6 +416,8 @@ struct Request {
     stream: Option<Stream>,
     /// The body's IPP operation, as far as read.
     operation: Vec<u8>,
+    /// How far its end was looked for (`ipp::operation_length`).
+    operation_seen: usize,
     /// Whether the client was sent the request: then it ends with a response or an abort.
     sent: bool,
     /// Document bytes sent, and acknowledged.
@@ -429,6 +439,7 @@ impl Request {
             escl: false,
             stream: None,
             operation: Vec::new(),
+            operation_seen: ipp::ATTRIBUTES,
             sent: false,
             data_sent: 0,
             data_acked: 0,
@@ -700,13 +711,68 @@ fn find(input: &[u8], what: &[u8]) -> Option<usize> {
     input.windows(what.len()).position(|w| w == what)
 }
 
+/// Bytes read from the guest and not parsed yet, taken from the front. What is taken is only
+/// skipped, and a search goes on where the last one stopped: the parsing takes a time in
+/// proportion to the bytes, however small the pieces they come in or are taken in.
+#[derive(Default)]
+struct Input {
+    bytes: Vec<u8>,
+    /// Where the bytes not taken yet start.
+    start: usize,
+    /// What the last search looked for in vain, and in how many bytes.
+    searched: (&'static [u8], usize),
+}
+
+impl std::ops::Deref for Input {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.bytes[self.start..]
+    }
+}
+
+impl Input {
+    fn extend(&mut self, bytes: &[u8]) {
+        self.bytes.extend_from_slice(bytes);
+    }
+
+    /// Take the first `n` bytes.
+    fn take(&mut self, n: usize) {
+        self.start += n;
+        self.searched = Default::default();
+        // The bytes left move once as many were taken: each moves once on average.
+        if self.start >= self.bytes.len() - self.start {
+            self.bytes.drain(..self.start);
+            self.start = 0;
+        }
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Where `what` is first.
+    fn find(&mut self, what: &'static [u8]) -> Option<usize> {
+        let from = match self.searched {
+            // It may have started in the last bytes searched.
+            (last, bytes) if last == what => bytes.saturating_sub(what.len() - 1),
+            _ => 0,
+        };
+        let found = find(&self[from..], what).map(|at| from + at);
+        if found.is_none() {
+            self.searched = (what, self.len());
+        }
+        found
+    }
+}
+
 /// One IPP USB interface: an HTTP/1.1 connection over its bulk pipes.
 struct Pipe {
     /// Bulk OUT transfers not read yet: id, endpoint, data.
     pending: VecDeque<(u64, Vec<u8>)>,
     pending_bytes: usize,
     /// Bytes of the transfers read, not parsed yet.
-    input: Vec<u8>,
+    input: Input,
     phase: Phase,
     output: VecDeque<u8>,
     /// Bulk IN requests waiting for bytes: id, length.
@@ -755,7 +821,7 @@ impl Pipe {
         Self {
             pending: VecDeque::new(),
             pending_bytes: 0,
-            input: Vec::new(),
+            input: Input::default(),
             phase: Phase::Head,
             output: VecDeque::new(),
             waiting: VecDeque::new(),
@@ -887,7 +953,7 @@ impl Pipe {
             };
             self.pending_bytes -= data.len();
             completed.push((id, data.len()));
-            self.input.extend_from_slice(&data);
+            self.input.extend(&data);
         }
     }
 
@@ -944,7 +1010,7 @@ impl Pipe {
                         *cx.wanted = (*cx.wanted).max(START);
                         return Stop::Held;
                     }
-                    let end = find(&self.input, b"\r\n\r\n");
+                    let end = self.input.find(b"\r\n\r\n");
                     if end.map_or(self.input.len(), |end| end + 4) > MAX_HEAD {
                         warn!("an HTTP head over {MAX_HEAD} bytes");
                         self.broken("localhost", None, cx);
@@ -954,7 +1020,7 @@ impl Pipe {
                         return Stop::Input;
                     };
                     let text = String::from_utf8_lossy(&self.input[..end]).into_owned();
-                    self.input.drain(..end + 4);
+                    self.input.take(end + 4);
                     self.head(&text, cx);
                 }
                 Phase::Body(framing, mut request) => {
@@ -1140,7 +1206,7 @@ impl Pipe {
                     }
                     let n = left.min(self.input.len());
                     let taken = feed(request, &self.input[..n], cx);
-                    self.input.drain(..taken);
+                    self.input.take(taken);
                     let rest = left - taken;
                     let next = match framing {
                         Framing::Length(_) => Framing::Length(rest),
@@ -1156,13 +1222,13 @@ impl Pipe {
                 Framing::ChunkEnd => match self.input.get(..2) {
                     None => return BodyStop::More(Framing::ChunkEnd, Stop::Input),
                     Some(b"\r\n") => {
-                        self.input.drain(..2);
+                        self.input.take(2);
                         Framing::ChunkSize
                     }
                     Some(_) => return BodyStop::Broken,
                 },
                 Framing::ChunkSize => {
-                    let end = find(&self.input, b"\r\n");
+                    let end = self.input.find(b"\r\n");
                     if end.unwrap_or(self.input.len()) > MAX_LINE {
                         return BodyStop::Broken;
                     }
@@ -1172,7 +1238,7 @@ impl Pipe {
                     let Some(size) = chunk_size(&self.input[..end]) else {
                         return BodyStop::Broken;
                     };
-                    self.input.drain(..end + 2);
+                    self.input.take(end + 2);
                     if size == 0 {
                         Framing::Trailers(0)
                     } else {
@@ -1180,14 +1246,14 @@ impl Pipe {
                     }
                 }
                 Framing::Trailers(seen) => {
-                    let end = find(&self.input, b"\r\n");
+                    let end = self.input.find(b"\r\n");
                     if seen + end.unwrap_or(self.input.len()) > MAX_HEAD {
                         return BodyStop::Broken;
                     }
                     let Some(end) = end else {
                         return BodyStop::More(Framing::Trailers(seen), Stop::Input);
                     };
-                    self.input.drain(..end + 2);
+                    self.input.take(end + 2);
                     // The empty line ends them.
                     if end == 0 {
                         return BodyStop::End;
@@ -1217,7 +1283,7 @@ fn feed(request: &mut Request, bytes: &[u8], cx: &mut Cx) -> usize {
             Stage::Operation => {
                 let before = request.operation.len();
                 request.operation.extend_from_slice(rest);
-                match ipp::operation_length(&request.operation) {
+                match ipp::operation_length(&request.operation, &mut request.operation_seen) {
                     Some(length) => {
                         request.operation.truncate(length);
                         taken += length - before;
@@ -1241,18 +1307,35 @@ fn feed(request: &mut Request, bytes: &[u8], cx: &mut Cx) -> usize {
             Stage::Document => {
                 let room = (u64::from(IPP_WINDOW) + request.data_acked)
                     .saturating_sub(request.data_sent) as usize;
-                let n = rest.len().min(room).min(DATA_PIECE);
+                let id = request.exchange.unwrap_or_default();
+                // The piece before goes on while it has room: an event costs more than the
+                // bytes it holds of the budget, and the guest may cut its chunks to one byte.
+                let filled = match cx.events.last() {
+                    Some(Event::Data { exchange, data, .. })
+                        if *exchange == id && data.len() < DATA_PIECE =>
+                    {
+                        data.len()
+                    }
+                    _ => 0,
+                };
+                let n = rest.len().min(room).min(DATA_PIECE - filled);
                 if n == 0 {
                     return taken;
                 }
-                let Some(held) = cx.hold(n) else {
+                let Some(more) = cx.hold(n) else {
                     return taken;
                 };
-                cx.events.push(Event::Data {
-                    exchange: request.exchange.unwrap_or_default(),
-                    data: rest[..n].to_vec(),
-                    held,
-                });
+                match cx.events.last_mut() {
+                    Some(Event::Data { data, held, .. }) if filled > 0 => {
+                        data.extend_from_slice(&rest[..n]);
+                        held.merge(more);
+                    }
+                    _ => cx.events.push(Event::Data {
+                        exchange: id,
+                        data: rest[..n].to_vec(),
+                        held: more,
+                    }),
+                }
                 request.data_sent += n as u64;
                 taken += n;
             }
@@ -1891,8 +1974,10 @@ pub async fn run(
                     out
                 }
                 Some(command) = commands.recv() => device.command(command)?,
-                // The bytes the parsing waits for are back: the permits only tell it.
-                Ok(_) = budget.clone().acquire_many_owned(device.wanted as u32), if device.wanted > 0 => {
+                // The bytes the parsing waits for are back. The permits only tell it: they go
+                // back before it takes its own, which would otherwise find too few, and wait
+                // again, over and over.
+                Ok(()) = async { budget.acquire_many(device.wanted as u32).await.map(drop) }, if device.wanted > 0 => {
                     device.budget_freed()
                 }
                 // The client went while the guest's packets wait: nothing would read them.
@@ -2503,6 +2588,174 @@ mod tests {
         device.budget_freed();
         assert!(matches!(device.events[0], Event::Request { .. }));
         assert!(matches!(device.events[1], Event::Data { .. }));
+    }
+
+    /// A request that waits for more than half of the budget goes once the connection took the
+    /// one before.
+    #[tokio::test]
+    async fn a_large_request_waits_for_its_turn() {
+        // An operation of 3 MiB: more than half of BUDGET.
+        let mut operation = request(0x000B, b"");
+        operation.pop();
+        while operation.len() < 3 << 20 {
+            operation.extend([tag::KEYWORD, 0, 1, b'x', 0xF0, 0]);
+            operation.extend([b'y'; 0xF000]);
+        }
+        operation.push(tag::END);
+        let head = format!(
+            "POST /ipp/print HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+            operation.len()
+        );
+        let wire = [head.as_bytes(), &operation].concat();
+
+        let (ours, mut guest) = UnixStream::pair().unwrap();
+        let (events_tx, mut events) = mpsc::unbounded_channel();
+        let (_commands, commands_rx) = mpsc::unbounded_channel();
+        let printer = tokio::spawn(run(
+            ours,
+            Identity::new("MFG:HP;MDL:X;", "").unwrap(),
+            Uri::parse("ipp://printer.local/ipp/print").unwrap(),
+            None,
+            Arc::new(AtomicU32::new(1)),
+            commands_rx,
+            move |event| {
+                let _ = events_tx.send(event);
+            },
+        ));
+        let (mut from_printer, mut to_printer) = guest.split();
+        let writes = async {
+            let configuration = encode(packet::SET_CONFIGURATION, 0, false, &[1]);
+            to_printer.write_all(&configuration).await.unwrap();
+            for (endpoint, _) in [INTERFACES[0], INTERFACES[1]] {
+                let mut body = bulk_header(endpoint, status::SUCCESS, wire.len());
+                body.extend_from_slice(&wire);
+                let bulk = encode(packet::BULK_PACKET, 1, false, &body);
+                to_printer.write_all(&bulk).await.unwrap();
+            }
+        };
+        let reads = async {
+            let mut answers = vec![0; 4096];
+            while from_printer.read(&mut answers).await.unwrap() > 0 {}
+        };
+        let requests = async {
+            let first = events.recv().await.unwrap();
+            assert!(matches!(first, Event::Request { .. }), "{first:?}");
+            let early =
+                tokio::time::timeout(std::time::Duration::from_millis(200), events.recv()).await;
+            assert!(early.is_err(), "over the budget: {early:?}");
+            // The connection took it.
+            drop(first);
+            let second =
+                tokio::time::timeout(std::time::Duration::from_secs(10), events.recv()).await;
+            assert!(
+                matches!(second, Ok(Some(Event::Request { .. }))),
+                "{second:?}"
+            );
+        };
+        tokio::select! {
+            ((), ()) = async { tokio::join!(writes, requests) } => {}
+            () = reads => panic!("the printer went away"),
+        }
+        printer.abort();
+    }
+
+    /// Bytes taken from the front, and searches as more come, whatever the pieces.
+    #[test]
+    fn the_input_in_pieces() {
+        let mut input = Input::default();
+        for byte in b"ab\r\ncd\r" {
+            input.extend(&[*byte]);
+            assert_eq!(input.find(b"\r\n\r\n"), None);
+        }
+        // Another search looks from the start.
+        assert_eq!(input.find(b"\r\n"), Some(2));
+        input.extend(b"\n\r\nrest");
+        assert_eq!(input.find(b"\r\n\r\n"), Some(6));
+        input.take(4);
+        assert_eq!(&input[..], b"cd\r\n\r\nrest");
+        assert_eq!(input.find(b"\r\n\r\n"), Some(2));
+        input.take(6);
+        assert_eq!(&input[..], b"rest");
+        input.take(4);
+        assert!(input.is_empty() && input.bytes.is_empty());
+    }
+
+    /// The parsing takes a time in proportion to the bytes: a guest that cuts its requests
+    /// small does not hold the server's thread.
+    #[test]
+    fn small_pieces_are_parsed_in_linear_time() {
+        let started = std::time::Instant::now();
+        // An operation of 1 MiB, of the smallest attributes, in chunks of one byte, in one
+        // transfer.
+        let mut operation = request(0x000B, b"");
+        operation.pop();
+        while operation.len() < 1 << 20 {
+            operation.extend([tag::KEYWORD, 0, 1, b'x', 0, 0]);
+        }
+        operation.push(tag::END);
+        let mut wire =
+            b"POST /ipp/print HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n"
+                .to_vec();
+        for byte in &operation {
+            wire.extend(b"1\r\n");
+            wire.push(*byte);
+            wire.extend(b"\r\n");
+        }
+        wire.extend(b"0\r\n\r\n");
+        let mut t = Test::new();
+        t.write(0, &wire);
+        assert!(matches!(
+            t.events[0],
+            Event::Request {
+                document: false,
+                ..
+            }
+        ));
+        // A head of 60 KiB, a byte per transfer.
+        let mut t = Test::new();
+        let head = format!("GET / HTTP/1.1\r\nX: {}\r\n\r\n", "x".repeat(60 * 1024));
+        for byte in head.as_bytes() {
+            t.write(0, std::slice::from_ref(byte));
+        }
+        assert!(!t.output().is_empty());
+        // Tens of seconds at least otherwise, in a debug build.
+        let elapsed = started.elapsed();
+        assert!(elapsed < std::time::Duration::from_secs(10), "{elapsed:?}");
+    }
+
+    /// A document in chunks of one byte goes in whole pieces, which hold all their bytes.
+    #[test]
+    fn a_document_in_small_chunks_goes_in_pieces() {
+        let operation = request(0x0002, b"");
+        let document: Vec<u8> = (0..DATA_PIECE + 1000).map(|i| i as u8).collect();
+        let mut wire =
+            b"POST /ipp/print HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n"
+                .to_vec();
+        wire.extend(format!("{:x}\r\n", operation.len()).as_bytes());
+        wire.extend(&operation);
+        wire.extend(b"\r\n");
+        for byte in &document {
+            wire.extend([b'1', b'\r', b'\n', *byte, b'\r', b'\n']);
+        }
+        wire.extend(b"0\r\n\r\n");
+        let mut t = Test::new();
+        t.write(0, &wire);
+        let pieces: Vec<(&[u8], usize)> = t
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Data { data, held, .. } => {
+                    Some((&data[..], held.0.as_ref().unwrap().num_permits()))
+                }
+                _ => None,
+            })
+            .collect();
+        let expected = [
+            (&document[..DATA_PIECE], DATA_PIECE),
+            (&document[DATA_PIECE..], 1000),
+        ];
+        assert!(pieces == expected, "{} pieces", pieces.len());
+        assert!(matches!(t.events.last(), Some(Event::End { .. })));
     }
 
     /// Each document piece goes in one data channel message, whatever its exchange.

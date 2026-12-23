@@ -30,6 +30,11 @@ What each release brings. The packages are on the
   session lost the screen, the keyboard and the mouse. The UUID and the name are now read over
   QMP. libvirt's VMs were not concerned; an adapter's VM with a QMP display and no name was, when
   a VM was looked up by its name.
+- **A guest's print request cut in small pieces no longer holds up the server.** The time to parse
+  it grew as the square of its size. It now grows as its size, and a document sent in tiny chunks
+  goes to the client in whole messages, no longer one for each.
+- **Several large print requests at once no longer keep a CPU core busy, some for ever.** One that
+  waited for the client's connection to take the others tried again without end.
 - **A client can no longer fill the server's memory before it signs in.** A WebSocket took
   messages of 64 MiB, held without limit the answers to a client that did not read them, and a
   refused user name was remembered whatever its length. Messages are now limited to 1 MiB, as
