@@ -69,25 +69,29 @@ pub struct Message {
     pub data: Vec<u8>,
 }
 
+/// Where a message's first attribute or tag starts, after its version, code and id.
+pub const ATTRIBUTES: usize = 8;
+
 /// Where the end-of-attributes tag of the message starting `bytes` ends: the length of its
-/// operation part, `None` while it is incomplete.
-pub fn operation_length(bytes: &[u8]) -> Option<usize> {
-    let mut at = 8;
+/// operation part, `None` while it is incomplete. `from` is where to look from, `ATTRIBUTES`
+/// first, then where the last call left it: as more bytes come, what was read is not read again.
+pub fn operation_length(bytes: &[u8], from: &mut usize) -> Option<usize> {
     loop {
+        let mut at = *from;
         let t = *bytes.get(at)?;
         at += 1;
         if t == tag::END {
             return Some(at);
         }
         // A delimiter tag (RFC 8010, 3.5.1): 0x00 to 0x0F.
-        if t < 0x10 {
-            continue;
+        if t >= 0x10 {
+            // The name, then the value: each a length and its bytes.
+            for _ in 0..2 {
+                let length = bytes.get(at..at + 2)?;
+                at += 2 + usize::from(u16::from_be_bytes([length[0], length[1]]));
+            }
         }
-        // The name, then the value: each a length and its bytes.
-        for _ in 0..2 {
-            let length = bytes.get(at..at + 2)?;
-            at += 2 + usize::from(u16::from_be_bytes([length[0], length[1]]));
-        }
+        *from = at;
     }
 }
 
@@ -621,8 +625,17 @@ mod tests {
         }]);
         let bytes = encode(&m);
         assert_eq!(parse(&bytes).unwrap(), m);
-        assert_eq!(operation_length(&bytes), Some(bytes.len() - 4));
-        assert_eq!(operation_length(&bytes[..20]), None);
+        let whole = Some(bytes.len() - 4);
+        assert_eq!(operation_length(&bytes, &mut ATTRIBUTES.clone()), whole);
+        // Byte after byte, never back.
+        let (mut from, mut last) = (ATTRIBUTES, ATTRIBUTES);
+        for n in 0..bytes.len() - 4 {
+            assert_eq!(operation_length(&bytes[..n], &mut from), None, "{n} bytes");
+            assert!(from >= last);
+            last = from;
+        }
+        assert!(last > ATTRIBUTES);
+        assert_eq!(operation_length(&bytes, &mut from), whole);
     }
 
     #[test]
