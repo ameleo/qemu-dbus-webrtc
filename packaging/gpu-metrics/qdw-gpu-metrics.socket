@@ -1,0 +1,15 @@
+[Unit]
+Description=Socket of the host's GPU metrics for qemu-dbus-webrtc
+Documentation=https://github.com/ameleo/qemu-dbus-webrtc/blob/main/docs/configuration.md#gpu-metrics
+
+[Socket]
+ListenStream=/run/qdw-gpu-metrics.sock
+# The server only, which puts the metrics with its own.
+SocketUser=root
+SocketGroup=qemu-dbus-webrtc
+SocketMode=0660
+# No socket left behind: without it, the server knows there are no GPU metrics.
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

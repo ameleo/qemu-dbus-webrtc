@@ -7,7 +7,7 @@
 # unconfined. Each rule answers a denial measured on a libvirt 12.5 / QEMU 11.1 host; refusals
 # the display works without are kept quiet (dontaudit) rather than allowed.
 
-policy_module(qemu-dbus-webrtc, 2.1)
+policy_module(qemu-dbus-webrtc, 2.2)
 
 gen_require(`
     type svirt_t;
@@ -205,3 +205,23 @@ fs_read_cgroup_files(qdw_adapter_libvirt_t)
 # The service's socket.
 files_search_pids(qdw_adapter_libvirt_t)
 stream_connect_pattern(qdw_adapter_libvirt_t, qemu_dbus_webrtc_runtime_t, qemu_dbus_webrtc_runtime_t, qemu_dbus_webrtc_t)
+
+# --- qdw-gpu-metrics: the GPUs' metrics, given to the service --------------------------------
+# A domain of its own: it holds CAP_PERFMON, which the service does not.
+
+type qdw_gpu_metrics_t;
+type qdw_gpu_metrics_exec_t;
+init_daemon_domain(qdw_gpu_metrics_t, qdw_gpu_metrics_exec_t)
+init_nnp_daemon_domain(qdw_gpu_metrics_t)
+
+# Its socket, /run/qdw-gpu-metrics.sock, which systemd creates and the service connects to.
+type qdw_gpu_metrics_runtime_t;
+files_pid_file(qdw_gpu_metrics_runtime_t)
+stream_connect_pattern(qemu_dbus_webrtc_t, qdw_gpu_metrics_runtime_t, qdw_gpu_metrics_runtime_t, qdw_gpu_metrics_t)
+
+# The GPUs in sysfs, their counters for the whole system, and i915's memory query on the render
+# node.
+dev_read_sysfs(qdw_gpu_metrics_t)
+allow qdw_gpu_metrics_t self:capability2 perfmon;
+allow qdw_gpu_metrics_t self:perf_event { open cpu kernel read };
+allow qdw_gpu_metrics_t dri_device_t:chr_file { getattr open read ioctl };

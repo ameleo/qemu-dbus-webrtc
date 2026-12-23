@@ -53,6 +53,7 @@ flowchart LR
 | `crates/qemu` | `qdw-qemu` | QEMU attachment: QMP, D-Bus display and audio, the guest agent |
 | `crates/screen` | `qdw-screen` | Per-screen encoding on a dedicated thread, frame dropping |
 | `crates/audio` | `qdw-audio` | Opus encoding of the guest audio, microphone decoding |
+| `gpu-metrics` | `qdw-gpu-metrics` | The GPU metrics service, optional |
 | `server` | `qemu-dbus-webrtc` | The server (modules below) |
 
 The browser page is in [qdw-web](https://github.com/ameleo/qdw-web), a repository of its own:
@@ -847,6 +848,14 @@ broker asking faster than its stream drains cannot pile up answers on the host. 
 | The sign-in and the shared UDP port | Refused sign-ins, wait for a password check, unrouted datagrams | at once |
 | The encoders' rate reports | Per screen: guest updates, frames encoded and dropped, bytes, encoding time | every 5 s |
 | str0m's statistics of each session | Bytes sent and received, NACKs, PLIs, round-trip time, bandwidth estimate | every 5 s |
+| `qdw-gpu-metrics`, if it runs | Each GPU's engines, memory, frequency, temperature, fans, energy | when scraped |
+
+The kernel tells how busy a GPU is, and how much of its memory is in use, only to a process with
+`CAP_PERFMON`. The server faces the network, so it does not have it: `qdw-gpu-metrics`, a service
+of its own, does. On each connection to its Unix socket, it writes its metrics and closes; it
+reads nothing. The server connects when it is scraped, checks that the answer holds
+`qdw_gpu_*` metrics only and is whole, and puts it with its own text. An answer that fails or
+takes more than 2 s is left out, and the server's metrics are served without it.
 
 str0m reports totals since the session started. The server keeps each session's last totals and
 adds the difference to the host's counters, so the counters survive the sessions.

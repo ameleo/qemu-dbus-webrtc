@@ -24,6 +24,8 @@ use prometheus_client::metrics::info::Info;
 use prometheus_client::registry::{Registry, Unit};
 use tracing::{info, warn};
 
+mod gpu;
+
 /// The media type of the OpenMetrics text format, version 1.0.0.
 const CONTENT: &str = "application/openmetrics-text; version=1.0.0; charset=utf-8";
 
@@ -574,8 +576,13 @@ pub async fn serve(address: SocketAddr) -> Result<()> {
     Ok(())
 }
 
+/// The host's metrics: the server's, and the GPUs' where `qdw-gpu-metrics` runs.
+pub async fn text() -> String {
+    gpu::join(metrics().encode(), gpu::read().await)
+}
+
 async fn scrape() -> impl IntoResponse {
-    ([(CONTENT_TYPE, CONTENT)], metrics().encode())
+    ([(CONTENT_TYPE, CONTENT)], text().await)
 }
 
 #[cfg(test)]

@@ -11,6 +11,12 @@ What each release brings. The packages are on the
   which the portal shows and the broker's inventory carries (`Vm.label`); it is never used to
   find the VM, which goes by its UUID. libvirt's adapter takes the domain's `<title>`: under
   OpenNebula, whose domains are named `one-<ID>`, that is the VM's own name.
+- **GPU metrics, from an optional service.** `qdw-gpu-metrics` (package
+  `qemu-dbus-webrtc-gpu-metrics`) reads the whole GPU's activity, the guests' rendering
+  included: each engine's busy time, the memory in use, frequency, temperature, fans and
+  energy. It holds the capability this takes (`CAP_PERFMON`), so that the server does not, and
+  opens no port: the server adds the `qdw_gpu_*` metrics to its own, on `/metrics` and through
+  the broker. The engines, the memory and the frequency are for Intel GPUs on the i915 driver.
 
 ### Changed
 

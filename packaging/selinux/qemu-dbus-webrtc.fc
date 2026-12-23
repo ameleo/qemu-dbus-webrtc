@@ -4,3 +4,5 @@
 /var/lib/qemu-dbus-webrtc(/.*)?		gen_context(system_u:object_r:qemu_dbus_webrtc_var_lib_t,s0)
 /run/qemu-dbus-webrtc(/.*)?		gen_context(system_u:object_r:qemu_dbus_webrtc_runtime_t,s0)
 /usr/bin/qdw-adapter-libvirt	--	gen_context(system_u:object_r:qdw_adapter_libvirt_exec_t,s0)
+/usr/bin/qdw-gpu-metrics	--	gen_context(system_u:object_r:qdw_gpu_metrics_exec_t,s0)
+/run/qdw-gpu-metrics\.sock	-s	gen_context(system_u:object_r:qdw_gpu_metrics_runtime_t,s0)
