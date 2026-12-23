@@ -24,6 +24,14 @@ What each release brings. The packages are on the
 
 ### Fixed
 
+- **The guest reaches the client's scanner only, not the rest of its web server.** A request to
+  `/eSCL/../` went to the client, whose HTTP library may resolve it to any page of the printer,
+  its settings included. Such a path is now answered 404.
+- **A client's camera can no longer take the host's GPU memory.** The decoder took the picture
+  size that the H.264 stream announces. One with a side over 1920 pixels is now
+  refused.
+- **A camera no longer stays frozen when a keyframe request is lost.** It was made once. It is now
+  made again every second until a keyframe comes.
 - **Listing the VMs no longer takes the display from the session of a VM given by its QMP socket.**
   Under a broker, or while a portal page is open, the server lists its VMs every 5 seconds. It
   read such a VM's UUID by attaching to its display, and QEMU keeps one such client only: the

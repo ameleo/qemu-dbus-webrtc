@@ -35,6 +35,8 @@ use super::usbredir::{
     packet, short_control_answer, status, string_descriptor, take_packets,
 };
 use anyhow::{Result, bail};
+use qdw_video::h264::params::Sps;
+use qdw_video::h264::stream::{NalUnit, nal_type, nal_units};
 use qdw_video_vaapi::H264Decoder;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
@@ -1182,7 +1184,11 @@ enum Decoded {
 /// Access units waiting for the decoder, at most: past that, it decodes more slowly than they
 /// come, and they are dropped until a keyframe.
 const DECODER_QUEUE: usize = 8;
-/// How often the decoder asks again for a keyframe while it waits for one.
+/// The largest side of a picture decoded: that of the largest frame size offered to a guest,
+/// in either orientation. A camera may answer with other proportions, which `fit` scales.
+const MAX_DECODED: u32 = MAX_WIDTH;
+/// How often a keyframe is asked again while the camera waits for one: the request, or the
+/// keyframe, may be lost.
 const KEYFRAME_RETRY: Duration = Duration::from_secs(1);
 
 /// Decode the client's access units, each with the size the guest takes, on the host's GPU,
@@ -1195,8 +1201,21 @@ fn decode(
 ) {
     // When the decoder last asked for a keyframe, while it waits for one.
     let mut lost: Option<std::time::Instant> = None;
+    // A unit was not given to the decoder: those that follow refer to it, until a keyframe.
+    let mut refused = false;
     while let Some((unit, size)) = units.blocking_recv() {
-        let sent = match decoder.decode(&unit) {
+        let pictures = match oversized(&unit) {
+            Some((width, height)) => {
+                refused = true;
+                Err(format!("pictures of {width}x{height}"))
+            }
+            None if refused && !keyframe(&unit) => Err("after refused pictures".into()),
+            None => {
+                refused = false;
+                decoder.decode(&unit).map_err(|e| e.to_string())
+            }
+        };
+        let sent = match pictures {
             Ok(frames) => {
                 lost = None;
                 frames.into_iter().all(|frame| {
@@ -1220,6 +1239,32 @@ fn decode(
             return;
         }
     }
+}
+
+/// The size of the pictures that a parameter set of `unit` announces, if it is over
+/// `MAX_DECODED`: the decoder takes the GPU's memory for up to 17 of them.
+fn oversized(unit: &[u8]) -> Option<(u32, u32)> {
+    nal_units(unit)
+        .filter_map(|bytes| NalUnit::parse(bytes).ok())
+        .filter(|unit| unit.nal_unit_type == nal_type::SPS)
+        .filter_map(|unit| Sps::parse(&unit.rbsp()).ok())
+        .map(|sps| sps.coded_size())
+        .find(|&(width, height)| width.max(height) > MAX_DECODED)
+}
+
+/// Whether to ask again for a keyframe at `now`: every `KEYFRAME_RETRY` while the camera is
+/// `broken`, from the first request, which goes when it breaks. `asked` is the last one.
+fn ask_again(asked: &mut Option<Instant>, broken: bool, now: Instant) -> bool {
+    if !broken {
+        *asked = None;
+        return false;
+    }
+    let last = *asked.get_or_insert(now);
+    let due = now.saturating_duration_since(last) >= KEYFRAME_RETRY;
+    if due {
+        *asked = Some(now);
+    }
+    due
 }
 
 /// A decoded picture at the size the guest takes: the client's encoder may lower its size on
@@ -1282,6 +1327,8 @@ async fn play(
     let mut chunk = vec![0u8; 64 * 1024];
     // When the guest last asked for video.
     let mut last_wanted = Instant::now();
+    // When a keyframe was last asked for, while the camera waits for one.
+    let mut asked = None;
     let mut check = tokio::time::interval(Duration::from_millis(250));
     loop {
         let out = tokio::select! {
@@ -1364,7 +1411,12 @@ async fn play(
         for set in device.sets.drain(..) {
             let _ = calls.send(Call::Control(set));
         }
-        if std::mem::take(&mut device.keyframe_wanted) {
+        let again = ask_again(
+            &mut asked,
+            device.broken && started.is_some(),
+            Instant::now(),
+        );
+        if std::mem::take(&mut device.keyframe_wanted) || again {
             let _ = calls.send(Call::Keyframe);
         }
         // The client streams the format the guest takes, from a keyframe; and stops a while
@@ -1782,6 +1834,74 @@ mod tests {
         assert!(device.packet(bulk_request(3, 65_536)).unwrap().is_empty());
         assert_eq!(device.unit(slice.clone()), (Vec::new(), false));
         assert_eq!(device.unit(idr.clone()).0.len(), 1);
+    }
+
+    /// A Constrained Baseline SPS of pictures of `width` by `height` macroblocks (7.3.2.1.1).
+    fn sps(width: u32, height: u32) -> Vec<u8> {
+        let mut bits = String::new();
+        let mut ue = |v: u32| {
+            let code = format!("{:b}", v + 1);
+            bits += &"0".repeat(code.len() - 1);
+            bits += &code;
+        };
+        // The set's id, log2_max_frame_num, the picture order count's type, a reference frame.
+        for v in [0, 0, 2, 1] {
+            ue(v);
+        }
+        // No gaps in frame_num: the flag's bit, 0, then the size.
+        bits.push('0');
+        for v in [width - 1, height - 1] {
+            let code = format!("{:b}", v + 1);
+            bits += &"0".repeat(code.len() - 1);
+            bits += &code;
+        }
+        // Frames only, direct_8x8_inference, no crop, no VUI; the stop bit.
+        bits += "11001";
+        while !bits.len().is_multiple_of(8) {
+            bits.push('0');
+        }
+        let mut unit = vec![0, 0, 0, 1, 0x67, 66, 0xC0, 51];
+        unit.extend(
+            bits.as_bytes()
+                .chunks(8)
+                .map(|b| u8::from_str_radix(std::str::from_utf8(b).unwrap(), 2).unwrap()),
+        );
+        unit
+    }
+
+    /// Pictures with a side too large are told, wherever the parameter set is in the access
+    /// unit; either orientation goes, and other proportions.
+    #[test]
+    fn oversized_pictures_are_refused() {
+        for (width, height) in [(120, 68), (68, 120), (100, 75), (120, 120)] {
+            let unit = sps(width, height);
+            assert!(Sps::parse(&unit[5..]).is_ok());
+            assert_eq!(oversized(&unit), None, "{width}x{height}");
+        }
+        let slice = [0, 0, 1, 0x65, 3];
+        for (width, height) in [(121, 68), (68, 121), (512, 512)] {
+            let unit = [&slice[..], &sps(width, height), &slice].concat();
+            assert_eq!(oversized(&unit), Some((width * 16, height * 16)));
+        }
+        assert_eq!(oversized(&slice), None);
+    }
+
+    /// A keyframe is asked again every second while the camera waits for one.
+    #[test]
+    fn a_keyframe_is_asked_again() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut asked = None;
+        assert!(!ask_again(&mut asked, false, at(0)));
+        // It breaks: asked for then, by what broke it.
+        assert!(!ask_again(&mut asked, true, at(5000)));
+        assert!(!ask_again(&mut asked, true, at(5999)));
+        assert!(ask_again(&mut asked, true, at(6000)));
+        assert!(!ask_again(&mut asked, true, at(6500)));
+        assert!(ask_again(&mut asked, true, at(7000)));
+        // The keyframe came, then the next break starts over.
+        assert!(!ask_again(&mut asked, false, at(7100)));
+        assert!(!ask_again(&mut asked, true, at(9000)));
     }
 
     /// A picture of another size is scaled to the nearest sample, both planes.

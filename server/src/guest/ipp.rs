@@ -461,6 +461,34 @@ pub fn under_escl(target: &str) -> Option<&str> {
     (rest.is_empty() || rest.starts_with(['/', '?'])).then_some(rest)
 }
 
+/// Whether `target`, what follows a root in a request, query included, may lead out of it: it
+/// has a byte that no request target has (RFC 3986, 2), such as a tab or a line feed, which URL
+/// parsers drop, or a `#`, where they end the path; or its path has a `.` or `..` segment, written so
+/// or percent-encoded, which the client's HTTP library or the scanner would resolve. A `\\`
+/// separates segments for some of them, and an encoded separator is one for some servers.
+pub fn leaves_root(target: &str) -> bool {
+    if target.bytes().any(|b| !b.is_ascii_graphic() || b == b'#') {
+        return true;
+    }
+    let path = target.split('?').next().unwrap_or_default();
+    let hex = |b: u8| char::from(b).to_digit(16).map(|d| d as u8);
+    let mut decoded = Vec::with_capacity(path.len());
+    let mut rest = path.as_bytes();
+    while let Some((&b, after)) = rest.split_first() {
+        rest = after;
+        match (b, after) {
+            (b'%', [high, low, after @ ..]) if hex(*high).is_some() && hex(*low).is_some() => {
+                decoded.push(hex(*high).unwrap_or(0) << 4 | hex(*low).unwrap_or(0));
+                rest = after;
+            }
+            _ => decoded.push(b),
+        }
+    }
+    decoded
+        .split(|b| matches!(b, b'/' | b'\\'))
+        .any(|segment| matches!(segment, b"." | b".."))
+}
+
 /// A scanner's eSCL root: an `http://` or `https://` URL, without query nor fragment.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EsclRoot {
@@ -1001,6 +1029,41 @@ mod tests {
         assert_eq!(under_escl("/eSCL?x=1"), Some("?x=1"));
         assert_eq!(under_escl("/eSCLx"), None);
         assert_eq!(under_escl("/escl/ScanJobs"), None);
+    }
+
+    #[test]
+    fn paths_out_of_a_root() {
+        for path in [
+            "/..",
+            "/../admin",
+            "/ScanJobs/../../admin",
+            "/./ScanJobs",
+            "/%2e%2E/admin",
+            "/.%2e/admin",
+            "/x/..%2f..%2Fadmin",
+            "/..\\admin",
+            "/x%5c..%5cadmin",
+            "/..#x",
+            "/.\t./admin",
+            "/.\n./admin",
+            "/.\r./admin",
+            "/ScanJobs?x=\n1",
+            "/caf\u{e9}",
+        ] {
+            assert!(leaves_root(path), "{path}");
+        }
+        for path in [
+            "",
+            "/",
+            "/ScanJobs/a1/NextDocument",
+            "/a..b/...",
+            "/50%",
+            "/%zz/%2",
+            "/%252e%252e/x",
+            "/ScannerStatus?x=/../y",
+        ] {
+            assert!(!leaves_root(path), "{path}");
+        }
     }
 
     #[test]

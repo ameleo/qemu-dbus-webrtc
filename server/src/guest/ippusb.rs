@@ -1148,6 +1148,12 @@ impl Pipe {
                 self.phase = Phase::Body(framing, Request::local(host, 501));
                 return;
             }
+            if ipp::leaves_root(rest) {
+                // The rest of the scanner's web server is not the guest's.
+                warn!(path, "a request out of the scanner's eSCL root: refused");
+                self.phase = Phase::Body(framing, Request::local(host, 404));
+                return;
+            }
             let (target, query) = rest.split_once('?').unwrap_or((rest, ""));
             // Within START, which parse saw the budget had: the head is at most MAX_HEAD.
             let Some(held) = cx.hold(rest.len() + content_type.len() + 64) else {
@@ -3162,7 +3168,29 @@ mod tests {
             b"PATCH /eSCL/ScanJobs/1 HTTP/1.1\r\nHost: localhost\r\n\r\n",
         );
         assert!(receive(&mut device, 0, 4096).starts_with("HTTP/1.1 501 Not Implemented\r\n"));
+        // Out of the scanner's root.
+        for path in ["/eSCL/../admin", "/eSCL/%2e%2e/admin?x=1"] {
+            let request = format!("DELETE {path} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            send(&mut device, 0, request.as_bytes());
+            assert!(receive(&mut device, 0, 4096).starts_with("HTTP/1.1 404 Not Found\r\n"));
+        }
         assert!(device.events.is_empty());
+        // Its body is read too: the next request goes.
+        for body in [
+            "Content-Length: 5\r\n\r\nhello",
+            "Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+        ] {
+            let request = format!("POST /eSCL/.\t./admin HTTP/1.1\r\nHost: localhost\r\n{body}");
+            send(&mut device, 0, request.as_bytes());
+            assert!(receive(&mut device, 0, 4096).starts_with("HTTP/1.1 404 Not Found\r\n"));
+        }
+        assert!(device.events.is_empty());
+        send(
+            &mut device,
+            0,
+            b"GET /eSCL/ScannerStatus HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert!(matches!(device.events[..], [Event::HttpRequest { .. }]));
     }
 
     /// A configuration or alt setting set gives the endpoints and interfaces before its status
