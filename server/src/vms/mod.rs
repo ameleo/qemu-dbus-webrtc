@@ -245,7 +245,7 @@ impl Vms {
                         return Ok(None);
                     };
                     // What asks its power actions, if anything can.
-                    let power = power::Control::of(&self.providers, uuid, &how).await;
+                    let power = power::Control::of(&self.providers, uuid, &how);
                     let start = vm::start(&how, uuid, &self.config, power, self.reap.clone());
                     let vm = match start.await {
                         Ok(vm) => vm,
@@ -299,25 +299,22 @@ impl Vms {
 }
 
 impl Vms {
-    /// How to attach to the VM `uuid`, started first if it is off and its provider starts it:
+    /// How to attach to the VM `uuid`, started first if it is off and its adapter starts it:
     /// `None` when no provider knows it.
     async fn attach_to(&self, uuid: &str) -> Result<Option<qdw_qemu::display::Attach>> {
-        let (provider, startable) = match self.providers.find(uuid).await? {
+        let startable = match self.providers.find(uuid).await {
             None => return Ok(None),
             Some(Found::Running(attach)) => return Ok(Some(attach)),
-            Some(Found::Off {
-                provider,
-                startable,
-            }) => (provider, startable),
+            Some(Found::Off { startable }) => startable,
         };
         if !startable {
             bail!("the VM is off");
         }
-        provider.start(uuid).await?;
+        self.providers.adapters.start(uuid).await?;
         // Its display comes up with QEMU, at once or nearly.
         let started = Instant::now();
         loop {
-            if let Some(Found::Running(attach)) = self.providers.find(uuid).await? {
+            if let Some(Found::Running(attach)) = self.providers.find(uuid).await {
                 return Ok(Some(attach));
             }
             if started.elapsed() >= START_TIME {

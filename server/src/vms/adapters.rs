@@ -12,8 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use futures_util::future::BoxFuture;
-use futures_util::{FutureExt, StreamExt};
+use futures_util::StreamExt;
 use qdw_adapter::wire::{
     ADAPTER_INTERFACE, ADAPTER_PATH, AdapterProxy, HOST_PATH, VERSION, VmDict,
 };
@@ -170,9 +169,8 @@ impl Provider for Adapters {
         "adapters"
     }
 
-    fn candidates(&self) -> BoxFuture<'_, Result<Vec<Candidate>>> {
-        let candidates = self
-            .registry
+    fn candidates(&self) -> Vec<Candidate> {
+        self.registry
             .lock()
             .unwrap()
             .kept()
@@ -190,22 +188,7 @@ impl Provider for Adapters {
                     State::Stopping => VmState::Stopping,
                 },
             })
-            .collect();
-        async move { Ok(candidates) }.boxed()
-    }
-
-    fn start<'a>(&'a self, uuid: &'a str) -> BoxFuture<'a, Result<()>> {
-        async move {
-            let (name, proxy) = self
-                .owner(uuid, Action::Start)
-                .with_context(|| format!("no adapter starts the VM {uuid}"))?;
-            info!(adapter = name, uuid, "starting the VM");
-            tokio::time::timeout(START_TIME, proxy.start(uuid))
-                .await
-                .with_context(|| format!("the adapter {name} did not start the VM in time"))?
-                .with_context(|| format!("the adapter {name} did not start the VM"))
-        }
-        .boxed()
+            .collect()
     }
 }
 
@@ -256,6 +239,18 @@ impl Adapters {
     /// The adapter keeping the VM `uuid`, if the VM lists `action`.
     fn owner(&self, uuid: &str, action: Action) -> Option<(String, AdapterProxy<'static>)> {
         self.registry.lock().unwrap().owner(uuid, action)
+    }
+
+    /// Start the VM `uuid`, which is off, through its adapter.
+    pub async fn start(&self, uuid: &str) -> Result<()> {
+        let (name, proxy) = self
+            .owner(uuid, Action::Start)
+            .with_context(|| format!("no adapter starts the VM {uuid}"))?;
+        info!(adapter = name, uuid, "starting the VM");
+        tokio::time::timeout(START_TIME, proxy.start(uuid))
+            .await
+            .with_context(|| format!("the adapter {name} did not start the VM in time"))?
+            .with_context(|| format!("the adapter {name} did not start the VM"))
     }
 
     /// What resets the VM `uuid`: its adapter, if it lists the reset. The adapter is looked
@@ -591,7 +586,7 @@ mod tests {
 
     async fn until(adapters: &Adapters, what: impl Fn(&[Candidate]) -> bool) -> Vec<Candidate> {
         for _ in 0..200 {
-            let candidates = adapters.candidates().await.unwrap();
+            let candidates = adapters.candidates();
             if what(&candidates) {
                 return candidates;
             }
@@ -704,8 +699,6 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(200)).await;
             let uuids: Vec<String> = adapters
                 .candidates()
-                .await
-                .unwrap()
                 .into_iter()
                 .filter_map(|c| c.uuid)
                 .collect();

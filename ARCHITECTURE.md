@@ -348,7 +348,7 @@ sequenceDiagram
 
 For each `Connect`, the host calls `Relay`. The broker carries the user's signaling messages over
 it, as a WebSocket would. The host serves the user as one of its own clients and trusts the
-broker's authorization (`web::Admission::Broker`): the user may open only the VM that `Connect`
+broker's authorization (`session::Admission::Broker`): the user may open only the VM that `Connect`
 names, view-only when it says so.
 
 The host ends a relayed session with a `Close` that carries the WebSocket status. It then waits

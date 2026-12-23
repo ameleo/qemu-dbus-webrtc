@@ -209,12 +209,11 @@ impl Usb {
         }
     }
 
-    /// The devices of a viewer: none unless it may attach some (`allowed`: the user, not a
-    /// shadow client). Its events, its devices' bytes and closings, come in [`UsbFollow`].
-    /// `account`: the viewer's user, whose cameras it may take back.
+    /// The devices of a viewer. A shadow client brings none: its messages about devices never
+    /// come here (`session::viewer`). Its events, its devices' bytes and closings, come in
+    /// [`UsbFollow`]. `account`: the viewer's user, whose cameras it may take back.
     pub fn viewer(
         self: &Arc<Self>,
-        allowed: bool,
         account: String,
         audit: audit::Devices,
     ) -> (ViewerUsb, UsbFollow) {
@@ -223,7 +222,6 @@ impl Usb {
         let (ipp_events_tx, ipp_events) = mpsc::unbounded_channel();
         let viewer = ViewerUsb {
             usb: self.clone(),
-            allowed,
             account,
             audit,
             devices: HashMap::new(),
@@ -388,7 +386,6 @@ struct Attached {
 /// The devices of one viewer.
 pub struct ViewerUsb {
     usb: Arc<Usb>,
-    allowed: bool,
     account: String,
     audit: audit::Devices,
     /// By the client's id of the device.
@@ -543,8 +540,6 @@ fn refused(device: u32, reason: &str) -> Vec<u8> {
     }))
 }
 
-/// The device as the client describes it, for the audit trail and the logs: its vendor and
-/// product ids, its name.
 /// The device map: the devices of a viewer (`mine`) and those kept from earlier connections
 /// (`kept`), and the slots `taken` none of them holds, as held by a device the viewer does not
 /// know; in the order of the slots' names.
@@ -571,6 +566,8 @@ fn device_map(
     DeviceMap { usb_slots, devices }
 }
 
+/// The device as the client describes it, for the audit trail and the logs: its vendor and
+/// product ids, its name.
 fn described(attach: &UsbAttach) -> String {
     format!(
         "{:04x}:{:04x} {}",
@@ -680,11 +677,6 @@ impl ViewerUsb {
     async fn attach(&mut self, attach: UsbAttach) -> Vec<u8> {
         let device = attach.device;
         let described = described(&attach);
-        if !self.allowed {
-            info!(device = described, "USB device refused: a shadow client");
-            self.audit.usb(true, &described, None, false);
-            return refused(device, "a shadow client attaches no USB device");
-        }
         if self.devices.contains_key(&device) {
             return refused(device, "a device of this id is attached already");
         }
@@ -797,9 +789,6 @@ impl ViewerUsb {
         sizes: Vec<super::uvc::FrameSize>,
         controls: Vec<super::uvc::Control>,
     ) -> Result<(), String> {
-        if !self.allowed {
-            return Err("this client may not bring cameras".into());
-        }
         if sizes.is_empty() {
             return Err(
                 "no format the guest takes (even sizes up to 1920x1080, 1 to 120 frames a second)"
@@ -1095,11 +1084,6 @@ impl ViewerUsb {
             ippusb::PRODUCT,
             announce.name
         );
-        if !self.allowed {
-            info!(printer = described, "IPP printer refused: a shadow client");
-            self.audit.usb(true, &described, None, false);
-            return Err("a shadow client brings no printer".into());
-        }
         if self
             .printers
             .get(&id)

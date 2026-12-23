@@ -551,7 +551,6 @@ mod tests {
         ])
     }
 
-    /// Controls are the same whatever their modes and values, not across another range.
     /// GET_LEN, which no control here takes.
     const GET_LEN: u8 = 0x85;
 
@@ -600,6 +599,7 @@ mod tests {
         assert_eq!(c.set(4, 0x02, &[1]), Err(error::UNKNOWN));
     }
 
+    /// Controls are the same whatever their modes and values, not across another range.
     #[test]
     fn controls_compare_by_shape() {
         let a = control(2, 2, -10, 10, 0);

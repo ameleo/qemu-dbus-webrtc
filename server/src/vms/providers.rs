@@ -2,9 +2,9 @@
 
 //! Where the server finds the host's VMs: the VM managers' adapters (`adapters.rs`), and the VMs
 //! given by hand. Each provider lists the VMs it sees (their way in while they run, and their
-//! UUID and names when it knows them without attaching), and may start one that is off; the
-//! server takes the VM a client asks for by its UUID or name. A VM manager is an adapter, not a
-//! change to the server.
+//! UUID and names when it knows them without attaching); an adapter may also start one that is
+//! off. The server takes the VM a client asks for by its UUID or name. A VM manager is an
+//! adapter, not a change to the server.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -12,12 +12,10 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use anyhow::{Result, bail};
-use futures_util::FutureExt;
-use futures_util::future::BoxFuture;
 use qdw_protocol::broker::v1::VmState;
 use qdw_qemu::display::{self, Attach, VmProxy};
 use qdw_qemu::qmp::Qmp;
-use tracing::{debug, warn};
+use tracing::debug;
 
 use crate::vms::adapters::Adapters;
 
@@ -38,7 +36,7 @@ pub struct Candidate {
     pub names: Vec<String>,
     /// What to show a person for it, when the provider has one: never used to find it.
     pub label: Option<String>,
-    /// Off, the provider starts it when a client asks for it.
+    /// Off, its adapter starts it when a client asks for it.
     pub startable: bool,
     pub state: VmState,
 }
@@ -61,23 +59,15 @@ pub struct Listed {
 pub trait Provider: Send + Sync {
     fn name(&self) -> &'static str;
     /// The VMs it sees now, with a display the server can attach to.
-    fn candidates(&self) -> BoxFuture<'_, Result<Vec<Candidate>>>;
-    /// Start the VM `uuid`, which is off.
-    fn start<'a>(&'a self, uuid: &'a str) -> BoxFuture<'a, Result<()>> {
-        let _ = uuid;
-        async move { bail!("{} does not start VMs", self.name()) }.boxed()
-    }
+    fn candidates(&self) -> Vec<Candidate>;
 }
 
 /// What the providers say of a VM.
-pub enum Found<'a> {
+pub enum Found {
     /// It runs: attach this way.
     Running(Attach),
-    /// It is off; this provider starts it, if it can.
-    Off {
-        provider: &'a dyn Provider,
-        startable: bool,
-    },
+    /// It is off; its adapter starts it, if `startable`.
+    Off { startable: bool },
 }
 
 /// A VM given by hand: in the configuration (`[[vm]]`) or on the command line.
@@ -97,13 +87,7 @@ impl Provider for Statics {
         "configuration"
     }
 
-    fn candidates(&self) -> BoxFuture<'_, Result<Vec<Candidate>>> {
-        async move { Ok(self.running()) }.boxed()
-    }
-}
-
-impl Statics {
-    fn running(&self) -> Vec<Candidate> {
+    fn candidates(&self) -> Vec<Candidate> {
         self.0
             .iter()
             .map(|source| {
@@ -163,16 +147,9 @@ impl Providers {
     }
 
     /// What the providers say of the VM `uuid`: `None` when none knows it.
-    pub async fn find(&self, uuid: &str) -> Result<Option<Found<'_>>> {
+    pub async fn find(&self, uuid: &str) -> Option<Found> {
         for provider in self.all() {
-            let candidates = match provider.candidates().await {
-                Ok(candidates) => candidates,
-                Err(e) => {
-                    warn!(provider = provider.name(), error = %format!("{e:#}"), "VMs not listed");
-                    continue;
-                }
-            };
-            for candidate in candidates {
+            for candidate in provider.candidates() {
                 let found = match (&candidate.uuid, &candidate.attach) {
                     (Some(known), _) => known.eq_ignore_ascii_case(uuid),
                     (None, Some(attach)) => self
@@ -183,17 +160,16 @@ impl Providers {
                 };
                 if found {
                     debug!(provider = provider.name(), uuid, "VM found");
-                    return Ok(Some(match candidate.attach {
+                    return Some(match candidate.attach {
                         Some(attach) => Found::Running(attach),
                         None => Found::Off {
-                            provider,
                             startable: candidate.startable,
                         },
-                    }));
+                    });
                 }
             }
         }
-        Ok(None)
+        None
     }
 
     /// Every VM the providers see, with its UUID: read from the VM when the provider does not
@@ -202,14 +178,7 @@ impl Providers {
     pub async fn inventory(&self) -> Vec<Listed> {
         let mut listed: Vec<Listed> = Vec::new();
         for provider in self.all() {
-            let candidates = match provider.candidates().await {
-                Ok(candidates) => candidates,
-                Err(e) => {
-                    warn!(provider = provider.name(), error = %format!("{e:#}"), "VMs not listed");
-                    continue;
-                }
-            };
-            for candidate in candidates {
+            for candidate in provider.candidates() {
                 let probed = match (&candidate.uuid, &candidate.attach) {
                     (None, Some(attach)) => self.probe(attach).await,
                     _ => None,
@@ -253,14 +222,7 @@ impl Providers {
         }
         let mut found: Vec<(String, &'static str)> = Vec::new();
         for provider in self.all() {
-            let candidates = match provider.candidates().await {
-                Ok(candidates) => candidates,
-                Err(e) => {
-                    warn!(provider = provider.name(), error = %format!("{e:#}"), "VMs not listed");
-                    continue;
-                }
-            };
-            for candidate in candidates {
+            for candidate in provider.candidates() {
                 let known = candidate.names.iter().any(|n| n == name);
                 // A provider that does not know the names: the VM's own.
                 let probed = match &candidate.attach {
@@ -408,7 +370,7 @@ mod tests {
             assert_eq!(listed[0].names, ["desk"]);
         }
         assert!(matches!(
-            providers.find(UUID).await.unwrap(),
+            providers.find(UUID).await,
             Some(Found::Running(Attach::P2p { .. }))
         ));
         let uuid = providers.uuid_of("desk").await.unwrap();

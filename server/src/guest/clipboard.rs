@@ -1078,9 +1078,6 @@ fn viewer_data(asked: &[String], mime: String, data: Vec<u8>) -> Option<(String,
     Some((mime, data))
 }
 
-/// A viewer's data for the guest, in the agent's type and format.
-/// For a file list, also which of the viewer's files the guest got, in its order: the guest
-/// names files by their index in the list it got.
 /// The paths of a file list left out that a warning names, at most.
 const LEFT_OUT_NAMED: usize = 10;
 
@@ -1121,6 +1118,9 @@ fn file_entries(mut data: &[u8]) -> Option<usize> {
     Some(count)
 }
 
+/// A viewer's data for the guest, in the agent's type and format.
+/// For a file list, also which of the viewer's files the guest got, in its order: the guest
+/// names files by their index in the list it got.
 fn client_data(mime: &str, data: Vec<u8>) -> Option<(String, Vec<u8>, Option<Vec<u32>>)> {
     match mime {
         "" => None,

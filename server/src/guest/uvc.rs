@@ -870,7 +870,8 @@ impl Device {
                 if index as u8 == 1
                     && (selector == request::VS_PROBE || selector == request::VS_COMMIT) =>
             {
-                // bFormatIndex and bFrameIndex, 1-based; what is out of range takes the first.
+                // bFormatIndex and bFrameIndex, 1-based. A format out of range takes the last one
+                // offered (`format_of`), a frame size out of range the first.
                 let format = format_of(data.get(2).copied().unwrap_or(1), self.nv12);
                 let frame = usize::from(data.get(3).copied().unwrap_or(1));
                 let size = if (1..=self.sizes.len()).contains(&frame) {
@@ -1536,8 +1537,6 @@ mod tests {
         assert!(FrameSize::new(0, 1920, 1080, 1, 2).is_none());
     }
 
-    /// Every descriptor's length is its first byte, and they fill the configuration to its
-    /// total length; the class headers' total lengths cover their descriptors.
     /// Without a GPU that decodes H.264, the camera offers H.264 alone, and a probe of any
     /// other format takes it.
     #[test]
@@ -1554,6 +1553,8 @@ mod tests {
         assert_eq!(device.probed.0, FORMAT_H264);
     }
 
+    /// Every descriptor's length is its first byte, and they fill the configuration to its
+    /// total length; the class headers' total lengths cover their descriptors.
     #[test]
     fn configuration_adds_up() {
         let d = configuration_descriptor(&sizes(), &controls::Controls::new(Vec::new()), true);
@@ -1778,8 +1779,6 @@ mod tests {
         }
     }
 
-    /// The guest commits H.264: it asks for the client's format of the size, and gets its
-    /// access units from a keyframe, one each, whole and marked.
     /// An access unit that does not fit is dropped, and the next unit the camera takes says
     /// so, once.
     #[tokio::test]
@@ -1795,6 +1794,8 @@ mod tests {
         assert_eq!(units.recv().await, Some((vec![7], false)));
     }
 
+    /// The guest commits H.264: it asks for the client's format of the size, and gets its
+    /// access units from a keyframe, one each, whole and marked.
     #[test]
     fn h264_relays_access_units() {
         let mut device = Device::new("cam".into(), "1".into(), sizes(), Vec::new(), true);

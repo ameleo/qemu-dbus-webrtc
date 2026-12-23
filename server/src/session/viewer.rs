@@ -223,15 +223,8 @@ pub(crate) async fn viewer(
     // The user's USB devices, as many at once as the VM has slots: the VM's definition decides
     // (its usb-redir slots, and their filter), and the guest's own policies. Not a shadow
     // client's.
-    let usb_allowed = !shadow;
-    let usb_slots = if usb_allowed {
-        shared.usb.slots().await
-    } else {
-        0
-    };
-    let (usb, usb_follow) = shared
-        .usb
-        .viewer(usb_allowed, account, session_audit.devices());
+    let usb_slots = if shadow { 0 } else { shared.usb.slots().await };
+    let (usb, usb_follow) = shared.usb.viewer(account, session_audit.devices());
     let (clipboard, clip) = shared.clipboard.viewer();
     let mut state = ViewerState {
         input: ViewerInput::new(
@@ -973,7 +966,7 @@ async fn run(
                     Err(e) => warn!(error = %e, "undecodable control message"),
                 },
                 // The client's IPP printers, shown in the guest as IPP-over-USB printers in
-                // usb-redir slots; refused to a shadow client.
+                // usb-redir slots.
                 Some(Signal::Message(Channel::Ipp, bytes)) => match ipp_in.push(&bytes) {
                     Ok(Some(message)) => send_ipp(
                         session,

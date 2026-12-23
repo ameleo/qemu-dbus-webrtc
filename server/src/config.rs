@@ -23,8 +23,8 @@ pub const USAGE: &str = "usage: qemu-dbus-webrtc [--config <file.toml>] \
                          --tls <certificate.pem> <key.pem>\n       \
                          qemu-dbus-webrtc --codecs   (what the GPUs encode)";
 
-/// Where the viewer pages are served by default: this host only, since there is no
-/// authentication yet.
+/// Where the viewer pages are served by default: this host only, until the administrator opens
+/// them to a network.
 const DEFAULT_LISTEN: &str = "127.0.0.1:8090";
 
 /// The bandwidth estimation, in kbit/s, by default: never below the minimum (a desktop below
@@ -299,17 +299,18 @@ pub struct Config {
     pub metrics: Option<SocketAddr>,
 }
 
-/// The settings from the configuration file, if `--config` names one, then from the other
-/// options.
 /// The host's TPM by default: the kernel's resource manager.
 const DEFAULT_TPM: &str = "device:/dev/tpmrm0";
 /// Where the host keeps its certificate to the broker by default.
 const DEFAULT_STATE_DIR: &str = "/var/lib/qemu-dbus-webrtc/broker";
 
+/// The settings from the command line, as [`parse`] reads it.
 pub fn parse_args() -> Result<Config> {
     parse(std::env::args().skip(1).collect())
 }
 
+/// The settings from the configuration file, if `--config` names one, then from the other
+/// options.
 pub fn parse(args: Vec<String>) -> Result<Config> {
     // The file first, wherever --config is on the line: the options then override it.
     let mut file = File::default();

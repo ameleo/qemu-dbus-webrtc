@@ -545,8 +545,6 @@ fn add_reflexive(
     Ok(())
 }
 
-/// The addresses of the host a client may reach: neither loopback nor IPv6 link-local (which
-/// would need its interface in the candidate).
 /// A UDP socket on `address`: on a port of `ports` (inclusive) when given, the first free one
 /// from a port picked by the time, any port otherwise.
 fn bind(address: IpAddr, ports: Option<(u16, u16)>) -> std::io::Result<std::net::UdpSocket> {
@@ -583,6 +581,8 @@ fn route_source(ip: IpAddr) -> Option<IpAddr> {
     socket.local_addr().ok().map(|local| local.ip())
 }
 
+/// The addresses of the host a client may reach: neither loopback nor IPv6 link-local (which
+/// would need its interface in the candidate).
 pub(crate) fn host_addresses() -> Result<Vec<IpAddr>> {
     Ok(if_addrs::get_if_addrs()
         .context("listing the host's addresses")?
@@ -1739,7 +1739,6 @@ mod tests {
         feeder.join().unwrap();
     }
 
-    /// A pair's client side the candidates listed takes their kind; another is peer reflexive.
     /// The LAN: no relay, a client in one of the host's networks, IPv4 or IPv6, whatever the
     /// kind of its candidate.
     #[test]
@@ -1807,6 +1806,7 @@ mod tests {
         assert!(!same_network(ip("10.1.2.3"), ip("::1"), 0));
     }
 
+    /// A pair's client side the candidates listed takes their kind; another is peer reflexive.
     #[test]
     fn path_kinds() {
         let relay: SocketAddr = "203.0.113.5:3478".parse().unwrap();

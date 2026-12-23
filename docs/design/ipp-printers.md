@@ -111,8 +111,8 @@ client                                   server
 ```
 
 - The id is the client's, unique in the connection.
-- `IppPrinterAdded` with an error: no free usb-redir slot, the connection is a shadow one, or
-  the announcement is invalid. Later, the same message with an error when the printer is gone
+- `IppPrinterAdded` with an error: no free usb-redir slot, or the
+  announcement is invalid. Later, the same message with an error when the printer is gone
   on the server's side (the VM stopped).
 - A printer takes one usb-redir slot, as a USB device or a camera does; the
   `SessionDescription`'s `usb_slots` says how many the VM has. Which printers to use within
@@ -214,7 +214,8 @@ client                                        server
 - Parses each guest HTTP request, checks the path, and turns it into an exchange.
 - Rewrites the URIs under the printer's URI both ways in the IPP attributes (the printer's
   and its jobs'); everything else, including the document, passes unchanged.
-- Refuses the channel's printers to shadow connections, as it does cameras and USB devices.
+- Ignores the channel's messages from shadow connections, as it does those of cameras and USB
+  devices.
 
 ## Measurements
 
