@@ -39,14 +39,6 @@ impl Codec {
         }
     }
 
-    /// The usual file extension of the recorded stream.
-    pub fn extension(self) -> &'static str {
-        match self {
-            Self::Av1 | Self::Vp9 => "ivf",
-            Self::Hevc => "h265",
-        }
-    }
-
     /// Its name on the command line and in the configuration.
     pub fn name(self) -> &'static str {
         match self {

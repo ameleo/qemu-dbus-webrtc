@@ -13,7 +13,6 @@ use tracing::{Instrument, debug, info, info_span, warn};
 
 use qdw_qemu::display::{self, Attach, DisplayEvent, VmProxy};
 use qdw_screen::encode::{EncodedFrame, Encoder, Settings};
-use qdw_screen::record;
 
 use crate::config::VmConfig;
 use crate::guest::agent;
@@ -61,21 +60,11 @@ const LATENCY_INTERVAL: Duration = Duration::from_secs(1);
 /// How often the rates of each console are reported.
 const RATE_INTERVAL: Duration = Duration::from_secs(5);
 
-/// Where an encoder's output goes: to the console's viewers if it has any, and to a file when
-/// recording.
+/// Where an encoder's output goes: to the console's viewers, if it has any.
 fn stream_sink(
-    args: &VmConfig,
     console: u32,
     viewers: Option<VideoViewers>,
 ) -> impl FnMut(&EncodedFrame) + Send + 'static {
-    let codec = args.settings.codec;
-    // The file is made with the first frame: an encoder that fails, and is made again at each
-    // framebuffer of the guest, leaves none.
-    let mut to_record = args
-        .record
-        .as_ref()
-        .map(|prefix| format!("{prefix}-{console}"));
-    let mut recorder = None;
     move |frame: &EncodedFrame| {
         // What a keyframe weighs: a large one takes the pacer a while to send, during which
         // no other frame of the screen goes.
@@ -84,24 +73,6 @@ fn stream_sink(
         }
         if let Some(viewers) = &viewers {
             transport::fan_out(viewers, frame);
-        }
-        if let Some(stem) = to_record.take() {
-            recorder = match record::Recorder::create(&stem, codec) {
-                Ok((recorder, path)) => {
-                    info!(console, path = %path.display(), "recording");
-                    Some(recorder)
-                }
-                Err(e) => {
-                    warn!(console, stem, error = %e, "not recorded");
-                    None
-                }
-            };
-        }
-        if let Some(r) = &mut recorder
-            && let Err(e) = r.write(&frame.data)
-        {
-            warn!(console, error = %e, "recording stopped");
-            recorder = None;
         }
     }
 }
@@ -236,11 +207,6 @@ async fn start_in(
     span.record("name", name.as_str());
     let ids = vm.console_ids().await?;
     info!(uuid = %vm_uuid, consoles = ?ids, "attached");
-    // Its streams recorded apart from the other VMs'.
-    let mut args = config.clone();
-    if let Some(prefix) = &mut args.record {
-        *prefix = format!("{prefix}-{vm_uuid}");
-    }
 
     let (events_tx, mut events) = mpsc::unbounded_channel();
     let mut listeners = Vec::new();
@@ -350,8 +316,8 @@ async fn start_in(
         name: name.clone(),
         uuid: vm_uuid.clone(),
         vm_stopped: stopped_rx,
-        codec: args.settings.codec,
-        full_chroma: args.settings.full_chroma,
+        codec: config.settings.codec,
+        full_chroma: config.settings.full_chroma,
         screens: screens.clone(),
         audio_viewers: audio_viewers.clone(),
         mic: audio.mic.clone(),
@@ -368,8 +334,8 @@ async fn start_in(
         agent,
         consents,
         power: power.map(Arc::new),
-        bitrates: args.bitrates,
-        network: args.network.clone(),
+        bitrates: config.bitrates,
+        network: config.network.clone(),
         depths: Default::default(),
     };
     let (stop_tx, stop_rx) = oneshot::channel::<()>();
@@ -384,13 +350,13 @@ async fn start_in(
     // The VM in the screens' metrics, forgotten with them once detached.
     let metrics_uuid = vm_uuid.clone();
     let metrics_consoles = ids.clone();
+    let mut settings = config.settings.clone();
     let display_task = tokio::spawn(
         async move {
             let mut stop = stop_rx;
     let mut last_keyframe: HashMap<u32, Instant> = HashMap::new();
-    // The video bitrate, and when it last changed: new encoders start at it.
-    let mut settings = args.settings.clone();
     crate::metrics::bit_depth(&metrics_uuid, settings.ten_bits);
+    // The video bitrate, and when it last changed: new encoders start at it.
     let mut bitrate_changed = Instant::now();
     // The video bitrate the user's last estimate allows, for the reports.
     let mut estimated: Option<u32> = None;
@@ -400,10 +366,6 @@ async fn start_in(
     // When the guest last drew on each console, and the consoles in use at the last share.
     let mut last_drawn: HashMap<u32, Instant> = HashMap::new();
     let mut in_use: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
-    // A console is encoded when someone watches it (a paused viewer does not) or records it:
-    // otherwise its updates cost nothing. A viewer that comes or resumes asks for a keyframe,
-    // which encodes the screen as it is.
-    let recording = args.record.is_some();
     // How many screens the user's client shows (its monitor layout), once it said: the guest
     // may keep a screen on that the client asked off (viogpu ignores it), and a screen nobody
     // sees is not encoded.
@@ -416,13 +378,15 @@ async fn start_in(
             .get(&console)
             .is_none_or(|&screen| screen < shown_screens.load(std::sync::atomic::Ordering::Relaxed))
     };
+    // A console is encoded when someone watches it (a paused viewer does not): otherwise its
+    // updates cost nothing. A viewer that comes or resumes asks for a keyframe, which encodes
+    // the screen as it is.
     let watched = |console: u32| {
         in_layout(console)
             && viewers
                 .get(&console)
                 .is_some_and(|v| !v.lock().unwrap().is_empty())
     };
-    let wanted = |console: u32| recording || watched(console);
 
     let mut encoders: HashMap<u32, Encoder> = HashMap::new();
     // The size of each console's screen while it is on: the screens share the bitrate by it.
@@ -466,7 +430,7 @@ async fn start_in(
                 debug!(?count, "screens the client shows");
                 // A screen shown again needs a keyframe; the bitrate goes to the screens shown.
                 for (&console, encoder) in &encoders {
-                    if in_layout(console) && !before.contains(&console) && wanted(console) {
+                    if !before.contains(&console) && watched(console) {
                         last_keyframe.insert(console, Instant::now());
                         if let Err(e) = encoder.keyframe() {
                             warn!(console, error = %e, "keyframe not encoded");
@@ -478,7 +442,7 @@ async fn start_in(
             }
             () = tokio::time::sleep(next_due.unwrap_or_default()), if next_due.is_some() => {
                 for console in std::mem::take(&mut due) {
-                    if wanted(console)
+                    if watched(console)
                         && let Some(encoder) = encoders.get(&console)
                         && let Err(e) = encoder.frame()
                     {
@@ -570,7 +534,7 @@ async fn start_in(
                         }
                         // A screen the client does not show is not encoded: its track gets no
                         // frame, for which a receiver asks a keyframe every few seconds.
-                        if due && wanted(console) && let Some(encoder) = encoders.get(&console) {
+                        if due && watched(console) && let Some(encoder) = encoders.get(&console) {
                             info!(console, "keyframe requested");
                             last_keyframe.insert(console, Instant::now());
                             if let Err(e) = encoder.keyframe() {
@@ -616,7 +580,6 @@ async fn start_in(
                     let fd = copy.fd()?;
                     scanout(
                         viewers.get(&console).cloned(),
-                        &args,
                         &settings,
                         &mut encoders,
                         console,
@@ -663,7 +626,6 @@ async fn start_in(
                 rebalance = true;
                 if let Err(e) = scanout(
                     viewers.get(&console).cloned(),
-                    &args,
                     &settings,
                     &mut encoders,
                     console,
@@ -710,7 +672,6 @@ async fn start_in(
                 rebalance = true;
                 if let Err(e) = scanout(
                     viewers.get(&console).cloned(),
-                    &args,
                     &settings,
                     &mut encoders,
                     console,
@@ -836,7 +797,7 @@ async fn start_in(
         if let Some(console) = drawn {
             *updates.entry(console).or_default() += 1;
             fresh.remove(&console);
-            if wanted(console)
+            if watched(console)
                 && let Some(encoder) = encoders.get(&console)
             {
                 if !encoder.until_next_frame().is_zero() {
@@ -848,7 +809,7 @@ async fn start_in(
         }
         if events.is_empty() {
             for console in fresh.drain() {
-                if wanted(console)
+                if watched(console)
                     && let Some(encoder) = encoders.get(&console)
                     && let Err(e) = encoder.frame()
                 {
@@ -1018,10 +979,8 @@ fn linear(modifier: u64, stride: u32, width: u32) -> bool {
 }
 
 /// A console has a new framebuffer: encode it from now on, with a new encoder if it has none.
-#[allow(clippy::too_many_arguments)]
 fn scanout(
     viewers: Option<VideoViewers>,
-    args: &VmConfig,
     settings: &Settings,
     encoders: &mut HashMap<u32, Encoder>,
     console: u32,
@@ -1050,7 +1009,7 @@ fn scanout(
     let encoder = match encoders.entry(console) {
         std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
         std::collections::hash_map::Entry::Vacant(entry) => {
-            entry.insert(Encoder::new(settings, stream_sink(args, console, viewers))?)
+            entry.insert(Encoder::new(settings, stream_sink(console, viewers))?)
         }
     };
     match source {

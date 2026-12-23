@@ -22,10 +22,14 @@ What each release brings. The packages are on the
   must take: the native Windows client and Chrome's web client decode them; other decoders
   are UNTESTED.
 
+### Removed
+
+- **`--record` and `[video] record`.** They wrote each screen's video to a file, a development
+  aid that recorded the user's screen without telling them. A command line or a configuration
+  that still has one is refused at start: remove it.
+
 ### Fixed
 
-- **`--record` no longer writes over the last recording.** Each time the server attached to a VM,
-  its files started again from nothing. Each recording now has its own.
 - **A print request or answer with a value that no longer fits is refused.** Rewritten for the
   printer or the guest, a value over 65,535 bytes had a wrong length, which garbled the rest.
 - **Signing out of the portal ends its consoles.** Those already open stayed so until the session's
