@@ -42,6 +42,12 @@ doubled at each further failure, up to an hour. At 100 consecutive failures it i
 the server restarts. A successful sign-in starts the count over. Unknown names are counted the
 same way, and a refused attempt gets the same answer as a wrong password.
 
+Passwords are checked two at a time, as each check takes 64 MiB. The addresses that sign in
+take turns (in IPv6, each /48), so that a flood from one does not hold up the others, and at most
+64 sign-ins wait: past that, one from the address with the most is refused, and the page tries
+again. Behind a reverse proxy, all the users have the proxy's address: limit the rate of sign-ins
+there. A user name takes at most 255 bytes.
+
 A signed-in session, the portal's or a console's, lasts 12 hours (`[auth] session_hours`, from 1
 to 720). Then the server ends it, and the page asks for the password again. The portal's
 sessions are kept in memory: a restart of the server signs everyone out.
@@ -155,6 +161,7 @@ which host it is.
 | `qdw_ipp_printers` | gauge | | Client IPP printers shown in the VMs as USB printers |
 | `qdw_guest_agent_connected` | gauge | `vm` | 1 while the VM's guest agent is connected |
 | `qdw_auth_failures_total` | counter | | Sign-ins refused for a wrong user or password |
+| `qdw_auth_busy_total` | counter | | Sign-ins refused without a check, as too many waited for theirs: a flood of sign-ins |
 | `qdw_auth_wait_seconds` | histogram | | Time a sign-in waited for its turn to check a password: Argon2 runs a few at once, so a long wait means a flood of sign-ins |
 | `qdw_unrouted_datagrams_total` | counter | | Datagrams on the shared UDP port (`udp_port`) that no session claimed, dropped: a scan or a flood shows here |
 

@@ -44,7 +44,7 @@ pub async fn serve(
         catalog: super::portal::Catalog::new(vms.clone()),
         vms,
         auth,
-        checks: Arc::new(tokio::sync::Semaphore::new(CHECKS_AT_ONCE)),
+        checks: Arc::default(),
         sessions: Arc::default(),
     };
     let app = routes()
@@ -202,17 +202,28 @@ pub(super) fn from_this_page(headers: &axum::http::HeaderMap) -> bool {
 pub(super) struct AppState {
     pub(super) vms: Arc<Vms>,
     pub(super) auth: Auth,
-    /// Password checks at once: each takes 64 MiB and a CPU for a while (Argon2), so that many
-    /// logins at once, an attacker's, wait their turn rather than exhaust the host.
-    pub(super) checks: Arc<tokio::sync::Semaphore>,
+    /// The password checks: a few at once, and a few that wait, so that a flood of sign-ins
+    /// does not exhaust the host.
+    pub(super) checks: Arc<crate::host::access::Checks>,
     /// The portal's signed-in sessions.
     pub(super) sessions: Arc<super::portal::Sessions>,
     /// The VMs, for the portals open.
     pub(super) catalog: Arc<super::portal::Catalog>,
 }
 
-/// How many password checks run at once.
-const CHECKS_AT_ONCE: usize = 2;
+/// The largest message a client's WebSocket takes, as the broker's does: a hello, an answer and
+/// candidates take tens of KiB. By default 64 MiB, for anyone, before any sign-in.
+const MAX_MESSAGE: usize = 1024 * 1024;
+/// What a WebSocket holds for a client that does not read, at most: well above any message of
+/// the server's. Without a limit, the pongs to a client that only sends pings add up for ever.
+const MAX_UNREAD: usize = 2 * 1024 * 1024;
+
+/// `ws`, with limits on what a client makes the server hold: messages of `message` bytes at most.
+pub(super) fn bounded(ws: WebSocketUpgrade, message: usize) -> WebSocketUpgrade {
+    ws.max_message_size(message)
+        .max_frame_size(message)
+        .max_write_buffer_size(MAX_UNREAD)
+}
 
 /// The longest VM id taken: a UUID, or a VM's name.
 const MAX_ID: usize = 255;
@@ -241,19 +252,20 @@ async fn upgrade(
         return (StatusCode::NOT_FOUND, "no such VM on this host").into_response();
     }
     let stopping = vms.stopping();
-    ws.on_upgrade(move |socket| async move {
-        info!(%peer, id, "viewer connected");
-        let admission = Admission::Local {
-            auth: &auth,
-            checks: &checks,
-            peer: peer.ip(),
-            session: token.map(|token| (&*sessions, token)),
-        };
-        if let Err(e) = open(Socket::direct(socket), &vms, admission, &id, stopping).await {
-            warn!(%peer, id, error = %format!("{e:#}"), "viewer session ended");
-        }
-    })
-    .into_response()
+    bounded(ws, MAX_MESSAGE)
+        .on_upgrade(move |socket| async move {
+            info!(%peer, id, "viewer connected");
+            let admission = Admission::Local {
+                auth: &auth,
+                checks: &checks,
+                peer: peer.ip(),
+                session: token.map(|token| (&*sessions, token)),
+            };
+            if let Err(e) = open(Socket::direct(socket), &vms, admission, &id, stopping).await {
+                warn!(%peer, id, error = %format!("{e:#}"), "viewer session ended");
+            }
+        })
+        .into_response()
 }
 
 #[cfg(test)]
@@ -281,7 +293,7 @@ mod tests {
             catalog: super::super::portal::Catalog::new(vms.clone()),
             vms,
             auth: Auth::Password(accounts),
-            checks: Arc::new(tokio::sync::Semaphore::new(CHECKS_AT_ONCE)),
+            checks: Arc::default(),
             sessions: Arc::default(),
         };
         routes()
@@ -452,6 +464,60 @@ mod tests {
             let response = call(&app, get(path, Some(&cookie))).await;
             assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
         }
+    }
+
+    /// A client's WebSocket takes messages up to the limit only. The pongs to a client that
+    /// sends pings and does not read are held up to a limit too: past it they are left out,
+    /// and the connection goes on.
+    #[tokio::test]
+    async fn what_a_websocket_holds_is_bounded() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        let (got_tx, mut got) = tokio::sync::mpsc::unbounded_channel();
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::get(move |ws: WebSocketUpgrade| {
+                let got = got_tx.clone();
+                async move {
+                    bounded(ws, 1024).on_upgrade(move |mut socket| async move {
+                        while let Some(message) = socket.recv().await {
+                            use axum::extract::ws::Message as Received;
+                            let end = message.is_err();
+                            if matches!(message, Ok(Received::Binary(_))) {
+                                let _ = socket.send(Received::Text("got it".into())).await;
+                            }
+                            if !matches!(message, Ok(Received::Ping(_))) {
+                                let _ = got.send(message.map(|m| m.into_data().len()).ok());
+                            }
+                            if end {
+                                break;
+                            }
+                        }
+                    })
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let (mut client, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+
+        // More than the connection's own buffers and `MAX_UNREAD` together.
+        let pings = 32 * 1024 * 1024 / 125;
+        for _ in 0..pings {
+            let ping = Message::Ping(vec![0; 125].into());
+            client.feed(ping).await.unwrap();
+        }
+        let binary = |length| Message::Binary(vec![0; length].into());
+        client.send(binary(1024)).await.unwrap();
+        let mut pongs = 0;
+        while let Some(Ok(Message::Pong(_))) = client.next().await {
+            pongs += 1;
+        }
+        assert!(pongs < pings, "{pongs} pongs of {pings}: all were held");
+        assert_eq!(got.recv().await, Some(Some(1024)));
+        client.send(binary(1025)).await.unwrap();
+        assert_eq!(got.recv().await, Some(None), "too long");
     }
 
     #[test]

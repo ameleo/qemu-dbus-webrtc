@@ -17,6 +17,7 @@ use super::transport::Path;
 use super::viewer::{Departure, viewer};
 use crate::config::Auth;
 use crate::guest::agent;
+use crate::host::access::{Checks, MAX_USER};
 use crate::host::audit;
 use crate::vms::Vms;
 use str0m::CandidateKind;
@@ -38,6 +39,8 @@ const ACCOUNT_REQUIRED: &str = "an account is required";
 /// How long a client has to say hello, its account in it: the page and the native client say
 /// it as soon as the WebSocket opens, and a connection that says nothing is not kept.
 const HELLO_TIME: std::time::Duration = std::time::Duration::from_secs(10);
+/// The most codecs a hello lists: a browser's has some twenty.
+const MAX_CODECS: usize = 256;
 /// How long a client has to take a signalling message: small and rare, they fit the connection's
 /// buffers unless the client stopped reading.
 const SEND_TIME: Duration = Duration::from_secs(10);
@@ -51,7 +54,7 @@ pub enum Admission<'a> {
     /// This server: its accounts, the client's in its hello.
     Local {
         auth: &'a Auth,
-        checks: &'a std::sync::Arc<tokio::sync::Semaphore>,
+        checks: &'a std::sync::Arc<Checks>,
         /// The client's address, for the audit trail: the reverse proxy's when there is one.
         peer: std::net::IpAddr,
         /// The portal's sessions and the page's session cookie, if it sent one: a user signed
@@ -90,6 +93,10 @@ pub async fn open(
         Ok(Err(e)) => return Err(e),
         Ok(Ok(Some(_))) | Err(_) => anyhow::bail!("no hello"),
     };
+    // Each takes far more room here than in the message, kept while the sign-in waits.
+    if hello.codecs.len() > MAX_CODECS {
+        anyhow::bail!("{} codecs in the hello", hello.codecs.len());
+    }
     let mut shadow = hello.shadow;
     // The VMs the client may open: all without accounts, those of its account otherwise; the one
     // the broker names, for a connection it relays. And what else it may do, as its account or
@@ -138,12 +145,19 @@ pub async fn open(
         } => {
             let signed_in = session.and_then(|(sessions, token)| sessions.current(&token));
             let (account, expires) = if !hello.user.is_empty() {
-                let Some(account) =
-                    sign_in(accounts, checks, &hello.user, &hello.password, peer).await?
-                else {
-                    info!(id, user = hello.user, "wrong user or password");
-                    refuse(&mut socket, "wrong user or password").await;
-                    return Ok(());
+                let signed = sign_in(accounts, checks, &hello.user, &hello.password, peer).await?;
+                let account = match signed {
+                    SignIn::Done(account) => account,
+                    SignIn::Wrong => {
+                        refuse(&mut socket, "wrong user or password").await;
+                        return Ok(());
+                    }
+                    SignIn::Busy => {
+                        // Without an Error, which would be final: the page tries again, later
+                        // each time, after a connection the server failed.
+                        close(&mut socket, axum::extract::ws::close_code::ERROR).await;
+                        return Ok(());
+                    }
                 };
                 let expires = tokio::time::Instant::now() + accounts.session_lifetime;
                 (account, expires)
@@ -337,21 +351,44 @@ fn tell_after(departure: Departure) -> Option<Duration> {
 /// meanwhile: as long as a VM stays attached for a client that was cut off.
 const TELL_AFTER_LOST: Duration = Duration::from_secs(60);
 
-/// The account of `user` if `password` is its, or `None` after `REFUSAL_DELAY`: guessing
+/// What a sign-in came to.
+pub(crate) enum SignIn {
+    Done(crate::host::access::Account),
+    /// The user or the password is wrong.
+    Wrong,
+    /// Too many sign-ins wait: nothing was checked.
+    Busy,
+}
+
+/// The account of `user` if `password` is its, or `Wrong` after `REFUSAL_DELAY`: guessing
 /// passwords takes that long each. Argon2 takes its time and memory: the check runs off the
 /// async threads, a few at once (`checks`), and goes in the audit trail and the metrics.
 pub(crate) async fn sign_in(
     accounts: &crate::host::access::Accounts,
-    checks: &std::sync::Arc<tokio::sync::Semaphore>,
+    checks: &std::sync::Arc<Checks>,
     user: &str,
     password: &str,
     peer: std::net::IpAddr,
-) -> Result<Option<crate::host::access::Account>> {
-    let (accounts, user, password) = (accounts.clone(), user.to_owned(), password.to_owned());
+) -> Result<SignIn> {
+    if user.len() > MAX_USER {
+        // No account's, and not for the logs or the memory of the failures.
+        info!(%peer, length = user.len(), "wrong user or password: the user's name is too long");
+        audit::authenticated(user, Some(peer), false);
+        crate::metrics::metrics().auth_failures.inc();
+        tokio::time::sleep(REFUSAL_DELAY).await;
+        return Ok(SignIn::Wrong);
+    }
     let waited = std::time::Instant::now();
     // The turn is the check's, not the caller's: kept until the check ends, which goes on if the
     // caller is dropped (a request cancelled), so that no more than `checks` ever run at once.
-    let turn = checks.clone().acquire_owned().await?;
+    let Some(turn) = checks.turn(peer).await else {
+        // Not at `info`: a flood would fill the logs. The metric tells it.
+        debug!(%peer, user, "sign-in refused without a check: too many wait");
+        crate::metrics::metrics().auth_busy.inc();
+        return Ok(SignIn::Busy);
+    };
+    let name = user;
+    let (accounts, user, password) = (accounts.clone(), user.to_owned(), password.to_owned());
     crate::metrics::metrics()
         .auth_wait
         .observe(waited.elapsed().as_secs_f64());
@@ -367,10 +404,14 @@ pub(crate) async fn sign_in(
         account
     })
     .await?;
-    if account.is_none() {
-        tokio::time::sleep(REFUSAL_DELAY).await;
-    }
-    Ok(account)
+    Ok(match account {
+        Some(account) => SignIn::Done(account),
+        None => {
+            info!(%peer, user = name, "wrong user or password");
+            tokio::time::sleep(REFUSAL_DELAY).await;
+            SignIn::Wrong
+        }
+    })
 }
 
 /// Whether `grant` names the VM `uuid`: "*", its UUID, or a name the VM goes by now. A name
@@ -613,7 +654,7 @@ mod tests {
         )
         .unwrap();
         let accounts = crate::host::access::Accounts::new(vec![account]).unwrap();
-        let checks = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let checks = std::sync::Arc::new(Checks::default());
         let signing_in = {
             let checks = checks.clone();
             tokio::spawn(async move {
@@ -621,14 +662,19 @@ mod tests {
                 sign_in(&accounts, &checks, "alice", "not it", peer).await
             })
         };
-        while checks.available_permits() == 1 {
+        while checks.running() == 0 {
             tokio::task::yield_now().await;
         }
         signing_in.abort();
         let _ = signing_in.await;
-        assert_eq!(checks.available_permits(), 0, "the check still runs");
-        let turn = tokio::time::timeout(Duration::from_secs(30), checks.acquire()).await;
-        assert!(turn.is_ok(), "the turn comes back when the check ends");
+        assert_eq!(checks.running(), 1, "the check still runs");
+        let ended = async {
+            while checks.running() > 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let ended = tokio::time::timeout(Duration::from_secs(30), ended).await;
+        assert!(ended.is_ok(), "the turn comes back when the check ends");
     }
 
     /// An idle client is pinged; answering (its library does, as browsers), it stays.

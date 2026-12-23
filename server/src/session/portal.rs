@@ -22,6 +22,7 @@ use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
 use super::http::{AppState, from_this_page, same_origin};
+use super::signalling::SignIn;
 use crate::config::Auth;
 use crate::host::access::{Account, Grant};
 use crate::vms::Vms;
@@ -37,6 +38,9 @@ const LIST_EVERY: Duration = Duration::from_secs(5);
 /// How often a portal's WebSocket is pinged, and its session checked: a proxy on the way
 /// drops a connection it has seen idle for a while.
 const PING_EVERY: Duration = Duration::from_secs(30);
+
+/// The largest message a portal's WebSocket takes: the page sends none.
+const MAX_MESSAGE: usize = 4096;
 
 /// A user signed in on the portal, until `expires`.
 #[derive(Debug, Clone)]
@@ -236,10 +240,10 @@ pub(super) async fn login(
     )
     .await
     {
-        Ok(Some(account)) => account,
-        Ok(None) => {
-            info!(%peer, user, "portal: wrong user or password");
-            return wrong();
+        Ok(SignIn::Done(account)) => account,
+        Ok(SignIn::Wrong) => return wrong(),
+        Ok(SignIn::Busy) => {
+            return (StatusCode::SERVICE_UNAVAILABLE, api_headers()).into_response();
         }
         Err(e) => {
             warn!(%peer, user, error = %format!("{e:#}"), "portal: sign-in failed");
@@ -398,10 +402,11 @@ pub(super) async fn events(
     };
     let token = token(&headers).map(str::to_owned);
     let origin = origin(&headers);
-    ws.on_upgrade(move |socket| async move {
-        follow(socket, state, who.grant(), origin, token).await;
-    })
-    .into_response()
+    super::http::bounded(ws, MAX_MESSAGE)
+        .on_upgrade(move |socket| async move {
+            follow(socket, state, who.grant(), origin, token).await;
+        })
+        .into_response()
 }
 
 async fn follow(
