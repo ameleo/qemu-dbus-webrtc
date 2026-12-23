@@ -19,7 +19,7 @@ use crate::vms::providers::{Providers, Source};
 pub const USAGE: &str = "usage: qemu-dbus-webrtc [--config <file.toml>] \
                          [--qmp <QMP socket> | --dbus <D-Bus address>]... \
                          [--codec av1|vp9|hevc] [--chroma 420|444] [--software] [--bitrate <max kbit/s>] \
-                         [--record <path prefix>] [--listen <address:port>] \
+                         [--listen <address:port>] \
                          --tls <certificate.pem> <key.pem>\n       \
                          qemu-dbus-webrtc --codecs   (what the GPUs encode)";
 
@@ -200,7 +200,8 @@ struct Video {
     chroma: Option<String>,
     software: Option<bool>,
     framerate: Option<u32>,
-    record: Option<String>,
+    /// Removed. Named, for a clear error.
+    record: Option<serde::de::IgnoredAny>,
 }
 
 /// In kbit/s.
@@ -237,8 +238,6 @@ pub struct VmConfig {
     /// A codec was asked for: no other codec in its place.
     pub codec_given: bool,
     pub bitrates: transport::Bitrates,
-    /// Record each console's stream to `<prefix>-<vm uuid>-<console>.<extension>`.
-    pub record: Option<String>,
     /// How clients reach the host from outside.
     pub network: transport::Network,
 }
@@ -333,6 +332,9 @@ pub fn parse(args: Vec<String>) -> Result<Config> {
              (certbot, step...) and give its files in [listen] certificate and key"
         );
     }
+    if file.video.record.is_some() {
+        bail!("[video] record is no longer supported: the server records no video");
+    }
     let mut listen = file.listen;
     let mut video = file.video;
     let bitrate = file.bitrate;
@@ -345,6 +347,9 @@ pub fn parse(args: Vec<String>) -> Result<Config> {
         if option == "--software" {
             video.software = Some(true);
             continue;
+        }
+        if option == "--record" {
+            bail!("--record is no longer supported: the server records no video");
         }
         let Some(value) = args.next() else {
             bail!(USAGE)
@@ -366,7 +371,6 @@ pub fn parse(args: Vec<String>) -> Result<Config> {
             "--codec" => video.codec = Some(value),
             "--chroma" => video.chroma = Some(value),
             "--bitrate" => max_bitrate = Some(value.parse().context(USAGE)?),
-            "--record" => video.record = Some(value),
             "--listen" => listen.address = Some(value.parse().context(USAGE)?),
             "--tls" => {
                 let Some(key) = args.next() else { bail!(USAGE) };
@@ -618,7 +622,6 @@ pub fn parse(args: Vec<String>) -> Result<Config> {
             },
             codec_given,
             bitrates,
-            record: video.record,
             network,
         },
         listen,
@@ -989,6 +992,27 @@ mod tests {
                 .expect("refused")
         );
         assert!(error.contains("[acme] is no longer supported"), "{error}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Recording is gone: a configuration or a command line that still asks for it is told so.
+    #[test]
+    fn record_is_gone() {
+        let dir = std::env::temp_dir().join(format!("qdw-config-record-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "[video]\nrecord = \"/var/tmp/qdw\"\n").unwrap();
+        for (line, option) in [
+            (format!("--config {}", path.display()), "[video] record"),
+            ("--record /var/tmp/qdw".into(), "--record"),
+            ("--record".into(), "--record"),
+        ] {
+            let error = format!("{:#}", parse(args(&line)).err().expect("refused"));
+            assert!(
+                error.contains(&format!("{option} is no longer supported")),
+                "{error}"
+            );
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -51,7 +51,7 @@ flowchart LR
 |---|---|---|
 | `crates/protocol` | `qdw-protocol` | The `.proto` files and the generated Rust types |
 | `crates/qemu` | `qdw-qemu` | QEMU attachment: QMP, D-Bus display and audio, the guest agent |
-| `crates/screen` | `qdw-screen` | Per-screen encoding on a dedicated thread, frame dropping, recording |
+| `crates/screen` | `qdw-screen` | Per-screen encoding on a dedicated thread, frame dropping |
 | `crates/audio` | `qdw-audio` | Opus encoding of the guest audio, microphone decoding |
 | `server` | `qemu-dbus-webrtc` | The server (modules below) |
 
