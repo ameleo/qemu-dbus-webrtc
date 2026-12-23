@@ -7,26 +7,21 @@
 //! being resized sends many), the guest is asked for it, one guest screen per monitor in order
 //! (`UIInfo.Apply`, with the refresh rate the video is encoded at, or `SetUIInfo` on a QEMU
 //! without it), and its other screens are turned off: the guest arranges its desktop as the
-//! client's, and the pointer goes from one screen to the next as on the client. A request can
-//! be lost: sent while the guest is still booting, before its display driver can apply a mode,
-//! it is ignored, and the driver then restores the mode Windows remembered. So the layout stays
-//! the goal: when a guest screen is still at another size a while after a request, the request
-//! goes again, a few times at most in case the guest refuses the mode.
+//! client's, and the pointer goes from one screen to the next as on the client.
+//!
+//! A layout the guest does not apply, while it boots for instance, is not asked again until the
+//! client sends one: QEMU ignores a request equal to the last one it took
+//! (`qemu_console_set_ui_info`), and keeps that one for the guest's driver to read.
 
 use std::time::Duration;
 
 use qdw_protocol::v1::Monitor;
 use qdw_qemu::display::{ConsoleProxy, UiInfoDict, UiInfoProxy};
 use tokio::sync::watch;
-use tokio::time::Instant;
 use tracing::{info, warn};
 
 /// How long a layout must stay the same before the guest is asked for it.
 const SETTLE: Duration = Duration::from_millis(300);
-/// How long the guest has to apply a layout before it counts as missed.
-const APPLY_TIME: Duration = Duration::from_secs(3);
-/// Requests sent again for one layout, when the guest misses it.
-const RETRIES: u8 = 3;
 /// The sizes a guest screen may have (those of RDP's display control, MS-RDPEDISP 2.2.2.2.1:
 /// 200 to 8192 pixels, the width even; the height is made even too, for the video's 4:2:0).
 const MIN_SIZE: u32 = 200;
@@ -185,62 +180,26 @@ fn matches(screens: &[Size], shown: &[(u32, u32)]) -> bool {
             .all(|(s, &shown)| shown == (s.width, s.height))
 }
 
-/// When to look whether the guest missed `goal`: only while it shows other sizes and requests
-/// are left. Once it shows the goal, no timer: a time already past would fire at once, again and
-/// again; a later change of the guest's sizes wakes the loop anyway.
-fn check_at(goal: Option<&(Vec<Size>, Instant, u8)>, shown: &[(u32, u32)]) -> Option<Instant> {
-    goal.filter(|(screens, _, left)| *left > 0 && !matches(screens, shown))
-        .map(|(_, sent, _)| *sent + APPLY_TIME)
-}
-
 async fn run(
     consoles: Vec<Screen>,
     refresh: u32,
     mut wanted: watch::Receiver<Option<Vec<Size>>>,
-    mut shown: watch::Receiver<Vec<(u32, u32)>>,
+    shown: watch::Receiver<Vec<(u32, u32)>>,
 ) {
-    // The layout last asked of the guest, when, and the requests left for it.
-    let mut goal: Option<(Vec<Size>, Instant, u8)> = None;
-    loop {
-        let check = check_at(goal.as_ref(), &shown.borrow());
-        tokio::select! {
-            changed = wanted.changed() => {
-                if changed.is_err() {
-                    return;
-                }
-                // Wait for the layout to settle.
-                while let Ok(Ok(())) = tokio::time::timeout(SETTLE, wanted.changed()).await {}
-                let Some(screens) = wanted.borrow_and_update().clone() else { continue };
-                if goal.as_ref().is_some_and(|(g, _, _)| *g == screens) && matches(&screens, &shown.borrow()) {
-                    continue;
-                }
-                info!(screens = %describe(&screens), "guest screens requested");
-                apply(&consoles, &screens, refresh).await;
-                goal = Some((screens, Instant::now(), RETRIES));
-            }
-            changed = shown.changed() => {
-                if changed.is_err() {
-                    return;
-                }
-            }
-            () = async { tokio::time::sleep_until(check.unwrap()).await }, if check.is_some() => {}
+    // The layout last asked of the guest.
+    let mut asked: Option<Vec<Size>> = None;
+    while wanted.changed().await.is_ok() {
+        // Wait for the layout to settle.
+        while let Ok(Ok(())) = tokio::time::timeout(SETTLE, wanted.changed()).await {}
+        let Some(screens) = wanted.borrow_and_update().clone() else {
+            continue;
+        };
+        if asked.as_ref() == Some(&screens) && matches(&screens, &shown.borrow()) {
+            continue;
         }
-        // A miss: a guest screen shows at another size, past the time it has to apply the goal.
-        if let Some((screens, sent, left)) = &mut goal
-            && *left > 0
-            && sent.elapsed() >= APPLY_TIME
-            && !matches(screens, &shown.borrow_and_update())
-        {
-            *left -= 1;
-            info!(
-                screens = %describe(screens),
-                shown = ?*shown.borrow(),
-                left = *left,
-                "the guest screens are not at the requested sizes: requested again"
-            );
-            apply(&consoles, screens, refresh).await;
-            *sent = Instant::now();
-        }
+        info!(screens = %describe(&screens), "guest screens requested");
+        apply(&consoles, &screens, refresh).await;
+        asked = Some(screens);
     }
 }
 
@@ -291,28 +250,6 @@ mod tests {
         let size = Size::of(&monitor(100, 9000)).unwrap();
         assert_eq!((size.width, size.height), (200, 8192));
         assert_eq!(Size::of(&monitor(0, 1080)), None);
-    }
-
-    #[test]
-    fn a_goal_reached_sets_no_timer() {
-        let screens = vec![Size {
-            x: 0,
-            y: 0,
-            width: 1920,
-            height: 1080,
-            width_mm: 0,
-            height_mm: 0,
-        }];
-        let sent = Instant::now();
-        let goal = (screens, sent, RETRIES);
-        assert_eq!(check_at(Some(&goal), &[(1920, 1080)]), None);
-        assert_eq!(
-            check_at(Some(&goal), &[(1024, 768)]),
-            Some(sent + APPLY_TIME)
-        );
-        let spent = (goal.0.clone(), sent, 0);
-        assert_eq!(check_at(Some(&spent), &[(1024, 768)]), None);
-        assert_eq!(check_at(None, &[(1024, 768)]), None);
     }
 
     #[test]

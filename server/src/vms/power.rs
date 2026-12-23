@@ -28,7 +28,7 @@ pub enum Control {
 
 impl Control {
     /// What asks the power actions of the VM `uuid`, which the server attaches to by `attach`.
-    pub async fn of(providers: &Providers, uuid: &str, attach: &Attach) -> Option<Self> {
+    pub fn of(providers: &Providers, uuid: &str, attach: &Attach) -> Option<Self> {
         if let Some(reset) = providers.adapters.reset_control(uuid) {
             return Some(Self::Adapter(reset));
         }

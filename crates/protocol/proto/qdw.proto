@@ -595,7 +595,8 @@ message Monitor {
 // The client finds its printers (DNS-SD `_ipp._tcp` and `_ipps._tcp`, or as the user gives
 // them) and announces those the user chose (IppPrinterAnnounce), with an id of its choosing,
 // unique in the connection. The server answers IppPrinterAdded once a slot took the printer,
-// or with an error (no free usb-redir slot, a shadow client). Each printer takes one slot.
+// or with an error (no free usb-redir slot). Each printer takes one slot. A shadow client's
+// announcements are ignored.
 //
 // Exchanges: the server sends an IPP request as IppRequest, then, if it has a document,
 // IppRequestData for each piece in order and IppRequestEnd; the client acknowledges the

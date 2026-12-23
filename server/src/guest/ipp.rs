@@ -499,7 +499,6 @@ pub fn leaves_root(target: &str) -> bool {
 /// A scanner's eSCL root: an `http://` or `https://` URL, without query nor fragment.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EsclRoot {
-    pub scheme: String,
     pub authority: String,
     /// Without its trailing `/`: empty for a root at `/`.
     pub path: String,
@@ -510,8 +509,10 @@ impl EsclRoot {
     /// fragment.
     pub fn parse(text: &str) -> Option<Self> {
         let (scheme, rest) = text.split_once("://")?;
-        let scheme = scheme.to_ascii_lowercase();
-        if scheme != "http" && scheme != "https" {
+        if !["http", "https"]
+            .iter()
+            .any(|s| scheme.eq_ignore_ascii_case(s))
+        {
             return None;
         }
         let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
@@ -523,7 +524,6 @@ impl EsclRoot {
             return None;
         }
         Some(Self {
-            scheme,
             authority: authority.to_owned(),
             path: rest.trim_end_matches('/').to_owned(),
         })
@@ -1033,12 +1033,8 @@ mod tests {
     fn escl_roots() {
         let root = EsclRoot::parse("HTTP://192.168.1.78:80/eSCL/").unwrap();
         assert_eq!(
-            (
-                root.scheme.as_str(),
-                root.authority.as_str(),
-                root.path.as_str()
-            ),
-            ("http", "192.168.1.78:80", "/eSCL")
+            (root.authority.as_str(), root.path.as_str()),
+            ("192.168.1.78:80", "/eSCL")
         );
         assert_eq!(EsclRoot::parse("https://scanner").unwrap().path, "");
         assert_eq!(EsclRoot::parse("ipp://scanner/eSCL"), None);

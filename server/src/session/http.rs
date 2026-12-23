@@ -121,7 +121,8 @@ async fn host_from_authority(mut request: axum::extract::Request) -> axum::extra
 /// The largest request body taken: a user and a password.
 const BODY_LIMIT: usize = 4096;
 
-/// The pages' TLS, from `tls`'s files: reloaded in place when they change (`reload`).
+/// The pages' TLS, from `tls`'s files, read once: a renewed certificate is taken at the
+/// next start.
 pub async fn load_tls(tls: &Tls) -> Result<axum_server::tls_rustls::RustlsConfig> {
     // One crypto provider for the process (aws-lc-rs, post-quantum key exchange first).
     crate::tls::provider();

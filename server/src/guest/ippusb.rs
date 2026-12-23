@@ -1157,7 +1157,8 @@ impl Pipe {
                 return;
             }
             let (target, query) = rest.split_once('?').unwrap_or((rest, ""));
-            // Within START, which parse saw the budget had: the head is at most MAX_HEAD.
+            // Within START, which parse saw the budget had, unless many bytes of the head were not
+            // UTF-8: each takes three once replaced.
             let Some(held) = cx.hold(rest.len() + content_type.len() + 64) else {
                 self.phase = Phase::Body(framing, Request::local(host, 503));
                 return;

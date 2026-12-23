@@ -611,7 +611,6 @@ mod tests {
         assert!(text.ends_with("# EOF\n"), "{text}");
     }
 
-    /// A VM detached: its series go, the other VMs' stay.
     /// The video settings of the tests: the process's, set once, the same in every test.
     fn test_video() {
         video(&qdw_screen::encode::Settings {
@@ -658,6 +657,7 @@ mod tests {
         assert!(metrics.sessions_video.ten_bits.lock().unwrap().is_empty());
     }
 
+    /// A VM detached: its series go, the other VMs' stay.
     #[test]
     fn a_vm_forgotten() {
         let metrics = Metrics::new();
