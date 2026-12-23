@@ -13,7 +13,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow};
 use qdw_protocol::broker::v1::broker_client::BrokerClient;
@@ -125,19 +125,16 @@ async fn stay_connected(
 ) {
     let mut wait = RETRY_FIRST;
     loop {
+        let start = Instant::now();
         match connected(settings, identity, vms, &mut renewed).await {
             Ok(End::Renewed) => {
                 info!("connecting to the broker again, with the host's new certificate");
                 wait = RETRY_FIRST;
                 continue;
             }
-            // Connected for a while, then lost: the next try at once.
-            Ok(End::Lost) => {
-                info!(
-                    url = settings.url,
-                    "connection to the broker lost: connecting again"
-                );
-                wait = RETRY_FIRST;
+            Ok(End::Lost(reason)) => {
+                wait = next_wait(wait, start.elapsed());
+                warn!(url = settings.url, reason, retry_in = ?wait, "connection to the broker lost");
             }
             Err(e) => {
                 warn!(url = settings.url, error = %format!("{e:#}"), retry_in = ?wait, "broker not reached");
@@ -152,11 +149,22 @@ async fn stay_connected(
     }
 }
 
+/// How long to wait after a connection that lasted `lasted`, `wait` being next: from the first
+/// wait again only if it held for a while. A broker that refuses the host (removed, enrolled
+/// elsewhere) may take the connection first, and end it at once.
+fn next_wait(wait: Duration, lasted: Duration) -> Duration {
+    if lasted >= RETRY_LONGEST {
+        RETRY_FIRST
+    } else {
+        wait
+    }
+}
+
 /// How a connection to the broker ended, once the host was connected.
 #[derive(Debug, PartialEq, Eq)]
 enum End {
-    /// It dropped.
-    Lost,
+    /// It dropped, or the broker ended it: why.
+    Lost(String),
     /// The host ended it, to connect again with its new certificate.
     Renewed,
 }
@@ -248,10 +256,10 @@ async fn connected(
                 }
                 // A message of a newer broker that this host does not know.
                 Ok(Some(_)) => {}
-                Ok(None) => return Ok(End::Lost),
+                Ok(None) => return Ok(End::Lost("the broker ended the stream".into())),
                 Err(status) => {
-                    debug!(%status, "control stream ended");
-                    return Ok(End::Lost);
+                    let reason = format!("{:?}: {}", status.code(), status.message());
+                    return Ok(End::Lost(reason));
                 }
             },
             _ = async {
@@ -274,7 +282,7 @@ async fn connected(
                     listed = now;
                     let message = host_message::Message::Inventory(listed.clone());
                     if to_broker.send(HostMessage { message: Some(message) }).await.is_err() {
-                        return Ok(End::Lost);
+                        return Ok(End::Lost("the stream to the broker closed".into()));
                     }
                 }
             }
@@ -808,6 +816,14 @@ mod tests {
         assert!(!leave_for_new_certificate(1, now, now + day));
         assert!(leave_for_new_certificate(1, now, now + LAST_MOMENT));
         assert!(leave_for_new_certificate(1, now, now - day));
+    }
+
+    /// A connection that held starts the waits over; one the broker ended at once does not.
+    #[test]
+    fn the_wait_after_a_connection() {
+        let wait = Duration::from_secs(8);
+        assert_eq!(next_wait(wait, Duration::from_millis(1)), wait);
+        assert_eq!(next_wait(wait, RETRY_LONGEST), RETRY_FIRST);
     }
 
     /// The broker's side of a relay stream: the user's messages pass, a Close that revokes the

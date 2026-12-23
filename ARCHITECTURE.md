@@ -318,7 +318,8 @@ The host keeps a gRPC connection to the broker, in mutual TLS
   connection, and tries again until it succeeds. It connects again with the new one once it
   relays no session, or 5 minutes before the old one ends: the broker ends a host's sessions with
   its connection. The TPM's attestation key has a certificate too, renewed the same way.
-- **Reconnection:** when the connection drops, the host retries after 1 s, doubling up to 30 s.
+- **Reconnection:** when the connection drops, the host retries after 1 s, doubling up to 30 s until
+  a connection holds for 30 s.
 
 ```mermaid
 sequenceDiagram

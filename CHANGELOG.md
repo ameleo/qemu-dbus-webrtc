@@ -37,6 +37,10 @@ What each release brings. The packages are on the
   load its key or a renewal was cut between the two files, instead of failing every connection
   until the next renewal. A TPM that is not ready when the server starts is tried again, and a
   replaced `ca_bundle` is read at each renewal.
+- **A host its broker refuses says why, and no longer connects every second.** A broker that takes
+  the connection, then ends it as the host was removed or enrolled again elsewhere, was tried
+  again after 1 s for ever, its reason logged at the debug level only. The reason is now a
+  warning, and the wait doubles up to 30 s.
 - **A maximum bitrate beyond the codec's highest level no longer blanks the screen** (qdw-video
   0.3.1): the encoder refused to open, at 200 Mbit/s in AV1 or 500 Mbit/s in HEVC 4:4:4; the
   bitrate is now brought down to the codec's ceiling.
