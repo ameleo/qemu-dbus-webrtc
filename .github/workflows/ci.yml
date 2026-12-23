@@ -3,8 +3,13 @@ name: CI
 on:
   push:
     branches: [main]
+    # Documentation alone: nothing to build or test.
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "mkdocs.yml"
+      - ".mkdocs/**"
   pull_request:
-    # Documentation alone: nothing to build, test or fuzz.
     paths-ignore:
       - "**.md"
       - "docs/**"
