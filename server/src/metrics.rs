@@ -175,6 +175,7 @@ pub struct Metrics {
     sessions_video: std::sync::Arc<SessionsVideo>,
     pub auth_failures: Counter,
     pub auth_busy: Counter,
+    pub connections_refused: Counter,
     pub auth_wait: Histogram,
     pub unrouted: Counter,
     /// The attachment whose series each VM's are, by UUID: an older attachment that ends after
@@ -226,6 +227,7 @@ impl Metrics {
             sessions_video: Default::default(),
             auth_failures: Counter::default(),
             auth_busy: Counter::default(),
+            connections_refused: Counter::default(),
             // 1 ms to about 16 s.
             auth_wait: Histogram::new(exponential_buckets(0.001, 2.0, 15)),
             unrouted: Counter::default(),
@@ -348,6 +350,11 @@ impl Metrics {
             "auth_busy",
             "Sign-ins refused without a check, as too many waited for theirs",
             metrics.auth_busy.clone(),
+        );
+        r.register(
+            "connections_refused",
+            "Connections to the HTTPS server closed as they came, as too many were open",
+            metrics.connections_refused.clone(),
         );
         r.register_with_unit(
             "auth_wait",

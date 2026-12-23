@@ -68,6 +68,12 @@ const PLAYOUT_DELAY: (u64, u64) = (0, 0);
 /// come back.
 const DISCONNECTED_GRACE: Duration = Duration::from_secs(10);
 
+/// The messages that wait for their data channel holding nothing of a budget (`Command::Send`),
+/// at most, and their bytes: small ones, answers and notices, whose number the client or the
+/// guest decides. A client that lets more wait does not take what it is sent: its session ends.
+const MAX_UNHELD: usize = 65_536;
+const MAX_UNHELD_BYTES: usize = 64 * 1024 * 1024;
+
 /// What the data channels may hold for sending, all together, until the client acknowledges
 /// it: an IPP request's window (`IPP_WINDOW`, 1 MiB) must fit, with the other channels'.
 const MAX_BUFFERED: usize = 2 * 1024 * 1024;
@@ -364,6 +370,7 @@ impl Peer {
             open: HashMap::new(),
             outgoing: HashMap::new(),
             ahead: HashMap::new(),
+            unheld: Unheld::default(),
             next_bulk: 0,
             bulk: priority::Bulk::new(Instant::now()),
             signals: signals.clone(),
@@ -753,6 +760,8 @@ struct State {
     /// The messages for each channel, in order, until it takes them, with what each holds
     /// until then.
     outgoing: HashMap<Channel, VecDeque<Outgoing>>,
+    /// Those of `outgoing` and `ahead` that hold nothing.
+    unheld: Unheld,
     /// The bulk channels' messages that go ahead of their payload.
     ahead: HashMap<Channel, VecDeque<Vec<u8>>>,
     /// The bulk channel to try first next, in turn (`priority`).
@@ -801,6 +810,40 @@ fn buffered(rtc: &mut Rtc, open: &HashMap<Channel, ChannelId>) -> usize {
 
 /// A data channel message waiting for its channel, with what it holds until then.
 type Outgoing = (Vec<u8>, Option<OwnedSemaphorePermit>);
+
+/// Whether what a message holds bounds nothing: no permits, or none in them.
+fn holds_nothing(held: &Option<OwnedSemaphorePermit>) -> bool {
+    held.as_ref().is_none_or(|held| held.num_permits() == 0)
+}
+
+/// The messages waiting that hold nothing of a budget, and their bytes.
+#[derive(Debug, Default)]
+struct Unheld {
+    messages: usize,
+    bytes: usize,
+}
+
+impl Unheld {
+    /// One of `bytes` waits: an error if too many do.
+    fn waits(&mut self, bytes: usize) -> Result<()> {
+        self.messages += 1;
+        self.bytes += bytes;
+        if self.messages > MAX_UNHELD || self.bytes > MAX_UNHELD_BYTES {
+            anyhow::bail!(
+                "the client does not take what it is sent: {} messages of {} bytes wait",
+                self.messages,
+                self.bytes
+            );
+        }
+        Ok(())
+    }
+
+    /// One of `bytes` went.
+    fn went(&mut self, bytes: usize) {
+        self.messages -= 1;
+        self.bytes -= bytes;
+    }
+}
 
 /// Write the front message of `channel`'s `queue` if the channel is open and has room: its
 /// length if it went.
@@ -972,6 +1015,9 @@ impl State {
                         "data channel message too large"
                     );
                 } else {
+                    if holds_nothing(&held) {
+                        self.unheld.waits(message.len())?;
+                    }
                     self.outgoing
                         .entry(channel)
                         .or_default()
@@ -979,6 +1025,7 @@ impl State {
                 }
             }
             Command::SendAhead(channel, message) => {
+                self.unheld.waits(message.len())?;
                 self.ahead.entry(channel).or_default().push_back(message);
             }
             Command::Answer(sdp) => {
@@ -1019,9 +1066,13 @@ impl State {
             let Some(queue) = self.outgoing.get_mut(&channel) else {
                 continue;
             };
+            let unheld = queue.front().is_some_and(|(_, held)| holds_nothing(held));
             if let Some(length) = write_front(&mut self.rtc, &self.open, channel, queue, |m| &m.0)?
             {
                 self.bulk.wrote(length);
+                if unheld {
+                    self.unheld.went(length);
+                }
                 return Ok(true);
             }
         }
@@ -1031,6 +1082,7 @@ impl State {
             };
             if let Some(length) = write_front(&mut self.rtc, &self.open, channel, queue, |m| m)? {
                 self.bulk.wrote(length);
+                self.unheld.went(length);
                 return Ok(true);
             }
         }
@@ -1051,9 +1103,13 @@ impl State {
             if !room {
                 break;
             }
+            let unheld = queue.front().is_some_and(|(_, held)| holds_nothing(held));
             if let Some(length) = write_front(&mut self.rtc, &self.open, channel, queue, |m| &m.0)?
             {
                 self.bulk.wrote(length);
+                if unheld {
+                    self.unheld.went(length);
+                }
                 self.next_bulk = (self.next_bulk + i + 1) % bulk.len();
                 return Ok(true);
             }
@@ -1342,6 +1398,24 @@ fn path_kind(kinds: &HashMap<SocketAddr, CandidateKind>, remote: SocketAddr) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A client that takes nothing ends its session, whether by the number of the messages that
+    /// wait or by their bytes; those that went are counted no more.
+    #[test]
+    fn what_waits_is_bounded() {
+        let mut unheld = Unheld::default();
+        for _ in 0..3 * MAX_UNHELD {
+            unheld.waits(1).unwrap();
+            unheld.went(1);
+        }
+        for _ in 0..MAX_UNHELD {
+            unheld.waits(1).unwrap();
+        }
+        assert!(unheld.waits(1).is_err());
+        let mut unheld = Unheld::default();
+        unheld.waits(MAX_UNHELD_BYTES).unwrap();
+        assert!(unheld.waits(1).is_err());
+    }
 
     /// More than a test's session ever has waiting.
     const SIGNALS: usize = 64 * 1024 * 1024;

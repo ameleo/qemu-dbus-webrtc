@@ -39,6 +39,13 @@ What each release brings. The packages are on the
   guest's next reads were taken for files of the new list: the paste failed, or got another
   file's content. The files the guest locked now stay those of their own list, and a read
   without a lock is refused once the client copied something else.
+- **The connections of direct access are bounded.** The server holds at most 512, 256 from one
+  address or IPv6 /48, and closes one that sends no request within 10 seconds, or, in HTTP/1,
+  none for 30 seconds after the last. `qdw_connections_refused_total` counts those closed as they came.
+- **Failed sign-ins under made-up names no longer reset another user's wait.** The server follows
+  10,000 names, and forgot the oldest, accounts included. It now keeps the accounts' failures.
+- **A client that stops taking its messages no longer has the server hold them without limit.**
+  Its session now ends once 65,536 of them, or 64 MiB, wait.
 - **Listing the VMs no longer takes the display from the session of a VM given by its QMP socket.**
   Under a broker, or while a portal page is open, the server lists its VMs every 5 seconds. It
   read such a VM's UUID by attaching to its display, and QEMU keeps one such client only: the

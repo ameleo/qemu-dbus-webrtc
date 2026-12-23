@@ -17,6 +17,7 @@ use tracing::{info, warn};
 
 use std::sync::Arc;
 
+use super::connections;
 use super::signalling::{Admission, Socket, open};
 use crate::config::Auth;
 use crate::vms::Vms;
@@ -51,7 +52,12 @@ pub async fn serve(
         .with_state(state)
         .into_make_service_with_connect_info::<SocketAddr>();
     info!(%listen, "serving the viewer page in HTTPS");
-    axum_server::bind_rustls(listen, tls).serve(app).await?;
+    let acceptor = axum_server::tls_rustls::RustlsAcceptor::new(tls);
+    let server =
+        axum_server::bind(listen).acceptor(acceptor.acceptor(connections::Connections::default()));
+    connections::timed(server, connections::Times::default())
+        .serve(app)
+        .await?;
     Ok(())
 }
 
