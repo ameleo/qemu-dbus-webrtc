@@ -332,12 +332,11 @@ pub(crate) async fn viewer(
         if *shared.vm_stopped.borrow() {
             return;
         }
+        // Told apart: a guest that does not answer holds up nothing here.
+        state.clipboard.release();
         let release = async {
             if let Err(e) = state.input.release_all().await {
                 debug!(error = %format!("{e:#}"), "keys not released");
-            }
-            if let Err(e) = state.clipboard.release().await {
-                debug!(error = %format!("{e:#}"), "clipboard not released");
             }
         };
         if tokio::time::timeout(RELEASE_TIME, release).await.is_err() {
@@ -565,7 +564,7 @@ const STOP_SEEN_TIME: std::time::Duration = std::time::Duration::from_secs(2);
 /// How long a `Leave` may come after the peer connection closed.
 const LEAVE_TIME: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// How long the guest has to release what a session that ends held: keys and the clipboard.
+/// How long the guest has to release the keys a session that ends held.
 const RELEASE_TIME: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The client hears of the bandwidth estimate at most this often.
@@ -885,7 +884,7 @@ async fn run(
                     }
                     Err(e) => warn!(error = %e, "undecodable input"),
                 },
-                Some(Signal::Message(Channel::Clipboard, bytes)) => match clipboard.message(&bytes).await {
+                Some(Signal::Message(Channel::Clipboard, bytes)) => match clipboard.message(&bytes) {
                     Ok(messages) => send_clipboard(session, messages),
                     Err(e) => warn!(error = %format!("{e:#}"), "clipboard"),
                 },
