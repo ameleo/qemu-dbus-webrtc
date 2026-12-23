@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{Instrument, debug, info, info_span, warn};
 
@@ -67,19 +67,16 @@ fn stream_sink(
     args: &VmConfig,
     console: u32,
     viewers: Option<VideoViewers>,
-) -> Result<impl FnMut(&EncodedFrame) + Send + 'static> {
-    let mut recorder = match &args.record {
-        Some(prefix) => {
-            let path = format!("{prefix}-{console}.{}", args.settings.codec.extension());
-            info!(console, %path, "recording");
-            Some(
-                record::Recorder::create(path.as_ref(), args.settings.codec)
-                    .with_context(|| format!("creating {path}"))?,
-            )
-        }
-        None => None,
-    };
-    Ok(move |frame: &EncodedFrame| {
+) -> impl FnMut(&EncodedFrame) + Send + 'static {
+    let codec = args.settings.codec;
+    // The file is made with the first frame: an encoder that fails, and is made again at each
+    // framebuffer of the guest, leaves none.
+    let mut to_record = args
+        .record
+        .as_ref()
+        .map(|prefix| format!("{prefix}-{console}"));
+    let mut recorder = None;
+    move |frame: &EncodedFrame| {
         // What a keyframe weighs: a large one takes the pacer a while to send, during which
         // no other frame of the screen goes.
         if frame.keyframe {
@@ -88,13 +85,25 @@ fn stream_sink(
         if let Some(viewers) = &viewers {
             transport::fan_out(viewers, frame);
         }
+        if let Some(stem) = to_record.take() {
+            recorder = match record::Recorder::create(&stem, codec) {
+                Ok((recorder, path)) => {
+                    info!(console, path = %path.display(), "recording");
+                    Some(recorder)
+                }
+                Err(e) => {
+                    warn!(console, stem, error = %e, "not recorded");
+                    None
+                }
+            };
+        }
         if let Some(r) = &mut recorder
             && let Err(e) = r.write(&frame.data)
         {
             warn!(console, error = %e, "recording stopped");
             recorder = None;
         }
-    })
+    }
 }
 
 /// Log a console's new scanout: at info level when it differs from the previous one (size,
@@ -1041,10 +1050,9 @@ fn scanout(
     }
     let encoder = match encoders.entry(console) {
         std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-        std::collections::hash_map::Entry::Vacant(entry) => entry.insert(Encoder::new(
-            settings,
-            stream_sink(args, console, viewers)?,
-        )?),
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            entry.insert(Encoder::new(settings, stream_sink(args, console, viewers))?)
+        }
     };
     match source {
         Source::Dmabuf {

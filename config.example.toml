@@ -119,7 +119,8 @@ software = false
 # The most frames a second each screen sends, from 1 to 240, and the refresh rate its guest
 # screen is asked for (with QEMU's org.qemu.Display1.UIInfo). Default: 60.
 framerate = 60
-# Record each screen's stream to <prefix>-<vm uuid>-<console>.<extension>.
+# Record each screen's stream to <prefix>-<vm uuid>-<console>.<extension>, then to
+# <prefix>-<vm uuid>-<console>-2.<extension>, -3... for the next ones: none is written over.
 # record = "/var/tmp/qdw"
 
 [bitrate]

@@ -24,6 +24,10 @@ What each release brings. The packages are on the
 
 ### Fixed
 
+- **`--record` no longer writes over the last recording.** Each time the server attached to a VM,
+  its files started again from nothing. Each recording now has its own.
+- **A print request or answer with a value that no longer fits is refused.** Rewritten for the
+  printer or the guest, a value over 65,535 bytes had a wrong length, which garbled the rest.
 - **Signing out of the portal ends its consoles.** Those already open stayed so until the session's
   lifetime was over. A console signed in with its own user and password is not affected.
 - **A name that several VMs share no longer tells their UUIDs to a user who may not open them.**

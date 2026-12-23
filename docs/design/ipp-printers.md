@@ -154,7 +154,9 @@ client                                    server
   devices. Its responses the guest has not read hold at most 1 MiB and one response per
   interface: past that, the server takes no next request until the guest reads them.
 - Sizes: an operation over 4 MiB less 64 KiB, once rewritten, is answered
-  `client-error-request-entity-too-large` by the server; document pieces are cut so that each
+  `client-error-request-entity-too-large` by the server, and one with a value over 65,535 bytes,
+  once rewritten, `client-error-request-value-too-long`; a response with such a value becomes
+  `server-error-service-unavailable`; document pieces are cut so that each
   `IppRequestData` fits in one data channel message.
 
 ### Scans
