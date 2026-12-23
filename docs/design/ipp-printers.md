@@ -86,7 +86,8 @@ Print Support App waited on it while it was answered 404. Other URIs (`printer-m
 `printer-supply-info-uri`) pass unchanged.
 
 The scanner, when there is one, is at `/eSCL` (Mopria eSCL). The server relays `GET`, `POST`,
-`PUT` and `DELETE` there and answers 501 to other methods. A response's body goes to the guest
+`PUT` and `DELETE` there and answers 501 to other methods, and 404 to a target that could lead
+out of that root (a dot segment, plain or percent-encoded, or a character no target has). A response's body goes to the guest
 with its Content-Length, chunked without one, with none for a 204 or a 304; a status outside
 200 to 599 becomes 502. A `Location` under the scanner's eSCL root becomes
 `http://<Host>/eSCL/...` (6.2): Windows follows it to fetch the pages of a job. Header values

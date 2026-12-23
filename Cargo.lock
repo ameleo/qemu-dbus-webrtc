@@ -2358,6 +2358,7 @@ dependencies = [
  "qdw-protocol",
  "qdw-qemu",
  "qdw-screen",
+ "qdw-video",
  "qdw-video-vaapi",
  "qdw-web",
  "rcgen",

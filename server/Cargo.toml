@@ -23,6 +23,7 @@ qdw-web.workspace = true
 qdw-adapter.workspace = true
 qdw-qemu.workspace = true
 qdw-screen.workspace = true
+qdw-video.workspace = true
 qdw-video-vaapi.workspace = true
 rustix = { workspace = true, features = ["fs", "net"] }
 ring.workspace = true
