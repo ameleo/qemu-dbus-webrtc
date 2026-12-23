@@ -24,6 +24,12 @@ What each release brings. The packages are on the
 
 ### Fixed
 
+- **Listing the VMs no longer takes the display from the session of a VM given by its QMP socket.**
+  Under a broker, or while a portal page is open, the server lists its VMs every 5 seconds. It
+  read such a VM's UUID by attaching to its display, and QEMU keeps one such client only: the
+  session lost the screen, the keyboard and the mouse. The UUID and the name are now read over
+  QMP. libvirt's VMs were not concerned; an adapter's VM with a QMP display and no name was, when
+  a VM was looked up by its name.
 - **A client can no longer fill the server's memory before it signs in.** A WebSocket took
   messages of 64 MiB, held without limit the answers to a client that did not read them, and a
   refused user name was remembered whatever its length. Messages are now limited to 1 MiB, as

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! A minimal QMP client: just enough to hand QEMU a peer-to-peer D-Bus display connection
-//! (`-display dbus,p2p=on`), through `getfd` and `add_client`, and to run commands without
-//! arguments.
+//! (`-display dbus,p2p=on`), through `getfd` and `add_client`, to ask which VM it runs, and to
+//! run commands without arguments.
 
 use std::io::{BufRead, BufReader, IoSlice, Write};
 use std::mem::MaybeUninit;
@@ -32,9 +32,14 @@ pub struct Qmp {
 impl Qmp {
     /// Connect to a QMP socket and leave capabilities negotiation mode.
     pub fn connect(path: &Path) -> Result<Self> {
-        let stream = connect_within(path, IO_TIME)
+        Self::connect_timeout(path, IO_TIME)
+    }
+
+    /// `connect`, with `time` for the connection, then for each command.
+    pub fn connect_timeout(path: &Path, time: Duration) -> Result<Self> {
+        let stream = connect_within(path, time)
             .with_context(|| format!("connecting to QMP at {}", path.display()))?;
-        let mut qmp = Self::over(stream, IO_TIME)?;
+        let mut qmp = Self::over(stream, time)?;
         let greeting = qmp.read_message(Instant::now() + qmp.time)?;
         if greeting.get("QMP").is_none() {
             bail!("{} did not greet as QMP", path.display());
@@ -67,6 +72,16 @@ impl Qmp {
             None,
         )?;
         Ok(())
+    }
+
+    /// The VM's UUID and its name, empty when it has none. Its display is left alone, whoever
+    /// it is attached to.
+    pub fn identity(&mut self) -> Result<(String, String)> {
+        let uuid = self.execute("query-uuid", None, None)?;
+        let uuid = uuid["UUID"].as_str().context("QMP query-uuid: no UUID")?;
+        let name = self.execute("query-name", None, None)?;
+        let name = name["name"].as_str().unwrap_or_default();
+        Ok((uuid.to_owned(), name.to_owned()))
     }
 
     /// Run a command without arguments (`system_reset`, `system_powerdown`, `quit`...).
