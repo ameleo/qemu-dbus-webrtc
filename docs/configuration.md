@@ -15,7 +15,7 @@ Command-line options override the file.
 | `--bitrate <kbit/s>` | Maximum bitrate off the host's own networks (`[bitrate] max`) |
 | `--listen <address:port>` | Listening address |
 | `--tls <cert.pem> <key.pem>` | Certificate and key, unless set in the file |
-| `--record <path prefix>` | Record each screen's stream to a file |
+| `--record <path prefix>` | Record each screen's stream to `<prefix>-<VM's UUID>-<console>.<extension>`, then `-2`, `-3`... before the extension for the next ones: none is written over |
 | `--dbus <address>`, `--qmp <socket>` | A static VM |
 | `--codecs` | List the codecs each GPU, and the CPU, can encode |
 | `hash-password` | Hash a password for the configuration |

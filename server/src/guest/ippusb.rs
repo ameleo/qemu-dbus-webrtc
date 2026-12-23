@@ -67,6 +67,8 @@ const MAX_OPERATION: usize = MAX_IPP_MESSAGE - 64 * 1024;
 const DATA_PIECE: usize = MAX_CHUNK - 64;
 /// client-error-request-entity-too-large (RFC 8011, B.1.4.9).
 const TOO_LARGE: u16 = 0x0408;
+/// client-error-request-value-too-long (RFC 8011, B.1.4.10).
+const VALUE_TOO_LONG: u16 = 0x0409;
 /// The bytes of a printer's requests waiting for the client's connection, at most: a request
 /// holds of it until the connection takes it, and the guest is read no further meanwhile, as
 /// for the USB devices (usb.rs). Its largest request (MAX_OPERATION) fits.
@@ -1364,13 +1366,20 @@ fn operation_read(request: &mut Request, cx: &mut Cx) {
                 exchange = request.exchange,
                 "IPP request"
             );
-            request.operation = ipp::encode(&message);
-            if request.operation.len() > MAX_OPERATION {
-                // Grown by the rewriting.
-                warn!("an IPP operation over {MAX_OPERATION} bytes");
-                request.answer_ipp(TOO_LARGE);
-                return;
-            }
+            // Grown by the rewriting, it may not fit any more.
+            request.operation = match ipp::encode(&message) {
+                Ok(operation) if operation.len() <= MAX_OPERATION => operation,
+                Ok(_) => {
+                    warn!("an IPP operation over {MAX_OPERATION} bytes");
+                    request.answer_ipp(TOO_LARGE);
+                    return;
+                }
+                Err(e) => {
+                    warn!(error = %format!("{e:#}"), "an IPP request the printer cannot get");
+                    request.answer_ipp(VALUE_TOO_LONG);
+                    return;
+                }
+            };
             request.stage = Stage::Deciding;
         }
         Err(e) => {
@@ -1690,6 +1699,8 @@ impl Device {
                     ));
                     request.stage = Stage::Discard;
                 } else if http_status == 200 {
+                    // `None`: rewritten, the response no longer fits. As it was, it would name
+                    // the printer where the guest does not reach it.
                     let body = match ipp::parse(&body) {
                         Ok(mut message) => {
                             Names {
@@ -1703,15 +1714,22 @@ impl Device {
                                 "IPP response"
                             );
                             ipp::encode(&message)
+                                .inspect_err(|e| warn!(exchange, error = %format!("{e:#}"), "an IPP response the guest cannot get"))
+                                .ok()
                         }
                         Err(e) => {
                             warn!(exchange, error = %format!("{e:#}"), "IPP response not understood: given as it is");
-                            body
+                            Some(body)
                         }
                     };
-                    request.response =
-                        Some(http_response(&request.host, 200, Some((IPP_TYPE, &body))));
-                    request.stage = Stage::Discard;
+                    match body {
+                        Some(body) => {
+                            request.response =
+                                Some(http_response(&request.host, 200, Some((IPP_TYPE, &body))));
+                            request.stage = Stage::Discard;
+                        }
+                        None => request.unavailable(),
+                    }
                 } else {
                     info!(exchange, http_status, "HTTP error of the printer");
                     request.response = Some(http_response(&request.host, http_status, None));
@@ -2029,6 +2047,7 @@ mod tests {
             }],
             data: data.to_vec(),
         })
+        .unwrap()
     }
 
     struct Test {
@@ -2441,7 +2460,8 @@ mod tests {
                 )],
             }],
             data: Vec::new(),
-        });
+        })
+        .unwrap();
         device
             .command(Command::Response {
                 exchange: 1,
@@ -2797,7 +2817,8 @@ mod tests {
                 attributes,
             }],
             data: Vec::new(),
-        });
+        })
+        .unwrap();
         let mut wire = format!(
             "POST /ipp/print HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
             ipp.len()
@@ -2813,6 +2834,105 @@ mod tests {
         let body = &out.as_bytes()[out.find("\r\n\r\n").unwrap() + 4..];
         let answer = ipp::parse(body).unwrap();
         assert_eq!((answer.code, answer.request_id), (TOO_LARGE, 9));
+    }
+
+    /// A value that no longer fits its length once rewritten: the request is answered here, its
+    /// document dropped, and the next request of the pipe goes to the client.
+    #[test]
+    fn a_value_grown_too_long_is_answered_here() {
+        let post = |ipp: &[u8]| {
+            let mut wire = format!(
+                "POST /ipp/print HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+                ipp.len()
+            )
+            .into_bytes();
+            wire.extend(ipp);
+            wire
+        };
+        // Its real URI is longer than the guest's.
+        let uri = format!("{:a<65535}", "ipp://a/ipp/print/");
+        let ipp = ipp::encode(&Message {
+            version: (2, 0),
+            code: 0x0002,
+            request_id: 9,
+            groups: vec![Group {
+                tag: tag::OPERATION,
+                attributes: vec![Attribute::new(tag::URI, "printer-uri", uri.as_bytes())],
+            }],
+            data: vec![0x5A; 100_000],
+        })
+        .unwrap();
+        let mut t = Test::new();
+        t.write(0, &post(&ipp));
+        assert!(t.events.is_empty());
+        let out = t.output();
+        let body = &out.as_bytes()[out.find("\r\n\r\n").unwrap() + 4..];
+        let answer = ipp::parse(body).unwrap();
+        assert_eq!((answer.code, answer.request_id), (VALUE_TOO_LONG, 9));
+
+        t.write(1, &post(&request(0x000B, b"")));
+        // The refused one had its number.
+        assert!(
+            matches!(t.events.as_slice(), [Event::Request { exchange: 2, .. }]),
+            "{:?}",
+            t.events
+        );
+    }
+
+    /// A response whose value no longer fits once rewritten: the guest is told the printer is
+    /// unavailable, and its next request goes to the client.
+    #[test]
+    fn a_response_grown_too_long_is_not_given() {
+        let identity = Identity::new("MFG:HP;MDL:X;", "").unwrap();
+        let real = Uri::parse("ipp://p/ipp/print").unwrap();
+        let mut device = Device::new(identity, real, None, Arc::new(AtomicU32::new(1)));
+        device.configuration = 1;
+        let ipp = request(0x000B, b"");
+        let mut wire = format!(
+            "POST /ipp/print HTTP/1.1\r\nHost: localhost:60000\r\nContent-Length: {}\r\n\r\n",
+            ipp.len()
+        )
+        .into_bytes();
+        wire.extend(&ipp);
+        send(&mut device, 0, &wire);
+        let uri = format!("{:a<65535}", "ipp://p/ipp/print/");
+        let body = ipp::encode(&Message {
+            version: (2, 0),
+            code: 0,
+            request_id: 7,
+            groups: vec![Group {
+                tag: tag::PRINTER,
+                attributes: vec![Attribute::new(
+                    tag::URI,
+                    "printer-more-info",
+                    uri.as_bytes(),
+                )],
+            }],
+            data: Vec::new(),
+        })
+        .unwrap();
+        device
+            .command(Command::Response {
+                exchange: 1,
+                http_status: 200,
+                body,
+                error: String::new(),
+                content_type: String::new(),
+            })
+            .unwrap();
+        let out: Vec<u8> = device.pipes[0].output.drain(..).collect();
+        let head = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let answer = ipp::parse(&out[head + 4..]).unwrap();
+        assert_eq!(
+            (answer.code, answer.request_id),
+            (ipp::SERVICE_UNAVAILABLE, 7)
+        );
+
+        send(&mut device, 0, &wire);
+        assert!(matches!(
+            device.events.last(),
+            Some(Event::Request { exchange: 2, .. })
+        ));
     }
 
     #[test]

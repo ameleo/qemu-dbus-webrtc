@@ -155,7 +155,9 @@ pub fn parse(bytes: &[u8]) -> Result<Message> {
     }
 }
 
-pub fn encode(message: &Message) -> Vec<u8> {
+/// The message's bytes: an error if a name or a value is longer than its 16-bit length says
+/// (RFC 8010, 3.1), as a rewritten one may be. Cut, it would shift all that follows.
+pub fn encode(message: &Message) -> Result<Vec<u8>> {
     let mut out = vec![message.version.0, message.version.1];
     out.extend_from_slice(&message.code.to_be_bytes());
     out.extend_from_slice(&message.request_id.to_be_bytes());
@@ -164,16 +166,20 @@ pub fn encode(message: &Message) -> Vec<u8> {
         for attribute in &group.attributes {
             for e in &attribute.entries {
                 out.push(e.tag);
-                out.extend_from_slice(&(e.name.len() as u16).to_be_bytes());
-                out.extend_from_slice(&e.name);
-                out.extend_from_slice(&(e.value.len() as u16).to_be_bytes());
-                out.extend_from_slice(&e.value);
+                for field in [&e.name, &e.value] {
+                    // Without the attribute's name: the guest's or the printer's own bytes, which
+                    // could forge lines in the log.
+                    let length = u16::try_from(field.len())
+                        .with_context(|| format!("{} bytes in an IPP attribute", field.len()))?;
+                    out.extend_from_slice(&length.to_be_bytes());
+                    out.extend_from_slice(field);
+                }
             }
         }
     }
     out.push(tag::END);
     out.extend_from_slice(&message.data);
-    out
+    Ok(out)
 }
 
 /// A response to the request starting `request`, of status `status` and no other attribute
@@ -200,6 +206,7 @@ pub fn status_response(request: &[u8], status: u16) -> Vec<u8> {
         }],
         data: Vec::new(),
     })
+    .expect("short names and values")
 }
 
 /// server-error-service-unavailable (RFC 8011, B.1.5.3).
@@ -645,13 +652,32 @@ mod tests {
             .collect()
     }
 
+    /// A value longer than its 16-bit length can say is refused, not cut.
+    #[test]
+    fn a_value_too_long_is_refused() {
+        let with = |value: &[u8]| Message {
+            version: (2, 0),
+            code: 0,
+            request_id: 1,
+            groups: vec![Group {
+                tag: tag::PRINTER,
+                attributes: vec![Attribute::new(tag::URI, "printer-uri", value)],
+            }],
+            data: b"document".to_vec(),
+        };
+        let most = with(&vec![b'a'; 65_535]);
+        assert_eq!(parse(&encode(&most).unwrap()).unwrap(), most);
+        let error = encode(&with(&vec![b'a'; 65_536])).unwrap_err().to_string();
+        assert_eq!(error, "65536 bytes in an IPP attribute");
+    }
+
     #[test]
     fn messages_go_back_as_they_came() {
         let m = message(vec![Group {
             tag: tag::OPERATION,
             attributes: vec![uri("printer-uri", &["ipp://localhost/ipp/print"])],
         }]);
-        let bytes = encode(&m);
+        let bytes = encode(&m).unwrap();
         assert_eq!(parse(&bytes).unwrap(), m);
         let whole = Some(bytes.len() - 4);
         assert_eq!(operation_length(&bytes, &mut ATTRIBUTES.clone()), whole);
@@ -1106,7 +1132,7 @@ mod tests {
 
     #[test]
     fn a_status_response_answers_its_request() {
-        let request = encode(&message(Vec::new()));
+        let request = encode(&message(Vec::new())).unwrap();
         let response = parse(&status_response(&request, SERVICE_UNAVAILABLE)).unwrap();
         assert_eq!(
             (response.version, response.code, response.request_id),
