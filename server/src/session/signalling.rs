@@ -103,6 +103,9 @@ pub async fn open(
     // the broker says (never without accounts): ask the VM's power actions, watch its session.
     // Who, for the audit trail: the account, the client's address when the server sees it.
     // When a signed-in session ends, for its user to sign in again: with the server's accounts.
+    // And what turns true when its user signs out of the portal: never, its sender gone, for a
+    // session opened otherwise.
+    let mut signed_out = tokio::sync::watch::channel(false).1;
     let (grant, rights, account, addr, expires) = match admission {
         Admission::Broker {
             user,
@@ -168,6 +171,7 @@ pub async fn open(
             }) {
                 // Signed in on the portal: until its session ends.
                 let expires = tokio::time::Instant::from_std(session.expires);
+                signed_out = session.signed_out.clone();
                 (account.clone(), expires)
             } else {
                 // No account given: the client asks for one, with no delay (nothing is guessed).
@@ -231,8 +235,17 @@ pub async fn open(
             refuse(&mut socket, "no such VM on this host").await;
             return Ok(());
         }
+        // Several VMs go by the name: which ones is for a client that may open them all, and
+        // the same answer as for no VM otherwise.
         Err(e) => {
-            refuse(&mut socket, &format!("{e:#}")).await;
+            let message = format!("{e:#}");
+            warn!(id, error = message, "client refused");
+            audited.refused("vm");
+            let told = match grant {
+                crate::host::access::Grant::All => &message,
+                crate::host::access::Grant::Only(_) => "no such VM on this host",
+            };
+            refuse(&mut socket, told).await;
             return Ok(());
         }
     };
@@ -273,7 +286,7 @@ pub async fn open(
     // it stop meanwhile.
     let departing = (!shadow).then(|| vms.departing());
     let (ended, user) = viewer(
-        socket, &client, codecs, shadow, rights, audited, stopping, expires,
+        socket, &client, codecs, shadow, rights, audited, stopping, expires, signed_out,
     )
     .instrument(span.clone())
     .await;
@@ -339,9 +352,11 @@ pub async fn open(
 /// user took the session, the VM stopped, a shadow client's watching stopped).
 fn tell_after(departure: Departure) -> Option<Duration> {
     match departure {
-        Departure::Left | Departure::ServerStopping | Departure::Expired | Departure::Revoked => {
-            Some(Duration::ZERO)
-        }
+        Departure::Left
+        | Departure::ServerStopping
+        | Departure::Expired
+        | Departure::SignedOut
+        | Departure::Revoked => Some(Duration::ZERO),
         Departure::Lost => Some(TELL_AFTER_LOST),
         Departure::TakenOver | Departure::VmStopped | Departure::ConsentStopped => None,
     }
@@ -615,6 +630,7 @@ mod tests {
     fn guest_told_at_once_when_revoked() {
         assert_eq!(tell_after(Departure::Revoked), Some(Duration::ZERO));
         assert_eq!(tell_after(Departure::Left), Some(Duration::ZERO));
+        assert_eq!(tell_after(Departure::SignedOut), Some(Duration::ZERO));
         assert_eq!(tell_after(Departure::Lost), Some(TELL_AFTER_LOST));
     }
 

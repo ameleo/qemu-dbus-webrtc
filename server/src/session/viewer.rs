@@ -82,6 +82,8 @@ pub(crate) enum Departure {
     ConsentStopped,
     /// The sign-in's lifetime is over: the user signs in again.
     Expired,
+    /// The user signed out of the portal session it was opened with.
+    SignedOut,
     /// The connection broker withdrew the user's access.
     Revoked,
 }
@@ -89,7 +91,7 @@ pub(crate) enum Departure {
 /// The session of a client of the VM: `codecs` it decodes, from its hello, whether it only
 /// watches, and what else it may do (`rights`). Returns how it ended, and the id of its user
 /// (`None` for a shadow client, or a session that did not start). A session signed in with an
-/// account ends at `expires`.
+/// account ends at `expires`, or when `signed_out` turns true.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn viewer(
     mut socket: Socket,
@@ -100,6 +102,7 @@ pub(crate) async fn viewer(
     audited: crate::host::audit::Client,
     server_stopping: watch::Receiver<bool>,
     expires: Option<tokio::time::Instant>,
+    signed_out: watch::Receiver<bool>,
 ) -> (Result<Departure>, Option<u64>) {
     let stopping = server_stopping.clone();
     let shared = client.shared().clone();
@@ -107,16 +110,21 @@ pub(crate) async fn viewer(
     // A shadow client watches only once the user signed in to the guest agreed, before anything
     // of the guest reaches it.
     let watching = if shadow {
-        match consented(&mut socket, &shared, &rights.who).await {
+        let answered = tokio::select! {
+            biased;
+            () = turned(signed_out.clone()) => None,
+            answered = consented(&mut socket, &shared, &rights.who) => Some(answered),
+        };
+        let Some(answered) = answered else {
+            info!("the user signed out of the portal before the guest's user answered");
+            end_early(&mut socket, ended::Reason::Expired).await;
+            return (Ok(Departure::SignedOut), None);
+        };
+        match answered {
             Ok(granted) => Some(granted),
             Err(NotWatching { revoked: true, .. }) => {
                 info!("the broker withdrew the user's access before the guest's user answered");
-                let ended = Ended {
-                    reason: ended::Reason::Revoked.into(),
-                };
-                let told = send(&mut socket, server_message::Message::Ended(ended));
-                let _ = tokio::time::timeout(TELL_TIME, told).await;
-                close(&mut socket, axum::extract::ws::close_code::NORMAL).await;
+                end_early(&mut socket, ended::Reason::Revoked).await;
                 return (Ok(Departure::Revoked), None);
             }
             Err(NotWatching {
@@ -184,9 +192,25 @@ pub(crate) async fn viewer(
             return (Err(e), None);
         }
     };
-    let user = match shadow {
-        true => None,
-        false => Some(shared.user.take_over().await),
+    // A user who signed out meanwhile takes the VM from nobody.
+    let taken = tokio::select! {
+        biased;
+        () = turned(signed_out.clone()) => None,
+        user = async {
+            match shadow {
+                true => None,
+                false => Some(shared.user.take_over().await),
+            }
+        } => Some(user),
+    };
+    let Some(user) = taken else {
+        info!("the user signed out of the portal before the session started");
+        drop(session);
+        let _ = shared
+            .requests
+            .send(Request::TenBits(shared.depths.leave(depth_id)));
+        end_early(&mut socket, ended::Reason::Expired).await;
+        return (Ok(Departure::SignedOut), None);
     };
     info!(shadow, "viewer session");
     let _counted = crate::metrics::session(shadow);
@@ -239,6 +263,7 @@ pub(crate) async fn viewer(
         server_stopping,
         vm_stopped: vm_stopped.clone(),
         expires,
+        signed_out,
         cut: socket.cut(),
         overflowed: signals.overflowed(),
     };
@@ -304,7 +329,8 @@ pub(crate) async fn viewer(
         Ok(Departure::Revoked) => Some(ended::Reason::Revoked),
         Ok(Departure::TakenOver) => Some(ended::Reason::TakenOver),
         Ok(Departure::ServerStopping) => Some(ended::Reason::ServerStopping),
-        Ok(Departure::Expired) => Some(ended::Reason::Expired),
+        // Either way, its user is to sign in again.
+        Ok(Departure::Expired | Departure::SignedOut) => Some(ended::Reason::Expired),
         Ok(Departure::Left | Departure::Lost | Departure::VmStopped) | Err(_) => None,
     };
     // Whatever ended the session, the WebSocket closes with a close frame, whose status tells
@@ -363,6 +389,21 @@ pub(crate) async fn viewer(
     (ended, user_id)
 }
 
+/// Tell a client whose session has not started why it will not, then close.
+async fn end_early(socket: &mut Socket, reason: ended::Reason) {
+    let reason = reason.into();
+    let told = send(socket, server_message::Message::Ended(Ended { reason }));
+    let _ = tokio::time::timeout(TELL_TIME, told).await;
+    close(socket, axum::extract::ws::close_code::NORMAL).await;
+}
+
+/// Waits for a flag that may never turn true, its sender gone.
+async fn turned(mut flag: watch::Receiver<bool>) {
+    if flag.wait_for(|set| *set).await.is_err() {
+        std::future::pending().await
+    }
+}
+
 /// What ends a session from outside of it.
 struct Over<'a, F> {
     /// For the user: another client took the session over. `None` for a shadow client.
@@ -375,6 +416,8 @@ struct Over<'a, F> {
     vm_stopped: watch::Receiver<bool>,
     /// When the sign-in's lifetime is over, if the session has one.
     expires: Option<tokio::time::Instant>,
+    /// Turns true when the user signs out of the portal session it was opened with.
+    signed_out: watch::Receiver<bool>,
     /// The broker's side of the session's signalling (`Socket::cut`).
     cut: futures_util::future::BoxFuture<'static, anyhow::Error>,
     /// The client sent more than the session keeps waiting.
@@ -387,18 +430,13 @@ async fn until_over(
     over: Over<'_, impl Future<Output = ()>>,
     session: impl Future<Output = Result<Departure>>,
 ) -> Result<Departure> {
-    /// Waits for a flag that may never turn true, its sender gone.
-    async fn turned(mut flag: watch::Receiver<bool>) {
-        if flag.wait_for(|set| *set).await.is_err() {
-            std::future::pending().await
-        }
-    }
     let Over {
         taken_over,
         watching,
         server_stopping,
         vm_stopped,
         expires,
+        signed_out,
         cut,
         overflowed,
     } = over;
@@ -438,6 +476,10 @@ async fn until_over(
         () = expired => {
             info!("the sign-in's lifetime is over: the session ends");
             Ok(Departure::Expired)
+        }
+        () = turned(signed_out) => {
+            info!("the user signed out of the portal: the session ends");
+            Ok(Departure::SignedOut)
         }
         () = turned(vm_stopped) => {
             info!("the VM stopped: the session ends");
@@ -1098,6 +1140,7 @@ mod tests {
         taken_over: oneshot::Sender<()>,
         server_stopping: watch::Sender<bool>,
         vm_stopped: watch::Sender<bool>,
+        sign_out: watch::Sender<bool>,
         revoke: oneshot::Sender<()>,
         signals: inbox::Sender<Signal>,
     }
@@ -1108,6 +1151,7 @@ mod tests {
         let (taken_over, last) = oneshot::channel();
         let (server_stopping, stopping) = watch::channel(false);
         let (vm_stopped, stopped) = watch::channel(false);
+        let (sign_out, signed_out) = watch::channel(false);
         let (revoke, revoked) = oneshot::channel();
         let (signals, received) = inbox::channel(1024);
         let over = Over {
@@ -1116,6 +1160,7 @@ mod tests {
             server_stopping: stopping,
             vm_stopped: stopped,
             expires,
+            signed_out,
             cut: Box::pin(async {
                 let _ = revoked.await;
                 crate::host::broker::Revoked.into()
@@ -1126,6 +1171,7 @@ mod tests {
             taken_over,
             server_stopping,
             vm_stopped,
+            sign_out,
             revoke,
             signals,
         };
@@ -1155,6 +1201,11 @@ mod tests {
         let (_o, over) = outside(Some(tokio::time::Instant::now() + ESTIMATE_INTERVAL));
         let ended = until_over(over, stuck()).await;
         assert_eq!(ended.unwrap(), Departure::Expired);
+
+        let (o, over) = outside(None);
+        o.sign_out.send(true).unwrap();
+        let ended = until_over(over, stuck()).await;
+        assert_eq!(ended.unwrap(), Departure::SignedOut);
 
         let (o, over) = outside(None);
         o.revoke.send(()).unwrap();
@@ -1190,6 +1241,16 @@ mod tests {
         let (_o, over) = outside(None);
         let ended = until_over(over, async { Ok(Departure::Left) }).await;
         assert_eq!(ended.unwrap(), Departure::Left);
+
+        // Nobody can sign out any more (a session with its own password, or relayed by the
+        // broker): not a sign-out.
+        let (o, over) = outside(None);
+        drop(o.sign_out);
+        let ended = until_over(over, async {
+            tokio::task::yield_now().await;
+            Ok(Departure::Left)
+        });
+        assert_eq!(ended.await.unwrap(), Departure::Left);
 
         let (o, over) = outside(None);
         o.taken_over.send(()).unwrap();

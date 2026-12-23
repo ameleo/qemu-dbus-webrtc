@@ -560,6 +560,9 @@ pub fn parse(args: Vec<String>) -> Result<Config> {
         Some("none") if file.auth.session_hours.is_some() => {
             bail!("[auth] session_hours is for accounts: method none has no sign-in")
         }
+        Some("none") if file.auth.user.is_some() || file.auth.password.is_some() => {
+            bail!("[auth] method none lets anyone in: no user nor password with it")
+        }
         Some("none") if file.account.is_empty() => Some(Auth::None),
         Some("none") => bail!("[auth] method none lets anyone in: no [[account]] with it"),
         Some(other) => bail!("[auth] method {other}: password or none"),
@@ -725,6 +728,12 @@ mod tests {
         assert!(parse_with(&no_vm).is_err());
         assert!(parse_with(&format!("{alone}{alone}")).is_err());
         assert!(parse_with(&format!("[auth]\nmethod = \"none\"\n{alone}")).is_err());
+        for account in [
+            format!("user = \"alice\"\npassword = \"{alice}\""),
+            "user = \"a\"".into(),
+        ] {
+            assert!(parse_with(&format!("[auth]\nmethod = \"none\"\n{account}\n")).is_err());
+        }
         // No account at all: nothing to serve with.
         assert!(parse_with("").unwrap().auth().is_err());
         std::fs::remove_dir_all(&dir).unwrap();

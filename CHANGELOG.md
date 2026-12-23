@@ -24,6 +24,13 @@ What each release brings. The packages are on the
 
 ### Fixed
 
+- **Signing out of the portal ends its consoles.** Those already open stayed so until the session's
+  lifetime was over. A console signed in with its own user and password is not affected.
+- **A name that several VMs share no longer tells their UUIDs to a user who may not open them.**
+  The refusal listed them before the user's rights were checked.
+- **`[auth] method = "none"` with a user or a password is refused at start**, as is an account
+  whose password hash is not a whole Argon2 one. The first ignored them and let anyone in; no
+  password opened the second.
 - **The server no longer crashes as it stops while a camera is redirected.** It exited while the
   camera's decoder was still closing the GPU's driver. It now waits for the decoder.
 - **The guest reaches the client's scanner only, not the rest of its web server.** A request to

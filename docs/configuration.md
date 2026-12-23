@@ -49,8 +49,9 @@ again. Behind a reverse proxy, all the users have the proxy's address: limit the
 there. A user name takes at most 255 bytes.
 
 A signed-in session, the portal's or a console's, lasts 12 hours (`[auth] session_hours`, from 1
-to 720). Then the server ends it, and the page asks for the password again. The portal's
-sessions are kept in memory: a restart of the server signs everyone out.
+to 720). Then the server ends it, and the page asks for the password again. Signing out of the
+portal also ends the consoles opened with that session, in any tab. The portal's sessions are kept
+in memory: a restart of the server signs everyone out.
 
 Accounts protect access to the server. The guest still requires its own logon. Accounts on the
 host (direct access) are meant for trials and testing; the recommended deployment uses a
