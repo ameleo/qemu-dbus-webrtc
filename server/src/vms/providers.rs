@@ -16,6 +16,7 @@ use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
 use qdw_protocol::broker::v1::VmState;
 use qdw_qemu::display::{self, Attach, VmProxy};
+use qdw_qemu::qmp::Qmp;
 use tracing::{debug, warn};
 
 use crate::vms::adapters::Adapters;
@@ -246,6 +247,10 @@ impl Providers {
     /// The UUID of the VM named `name`, if a provider runs one by that name; an error when
     /// several VMs go by it.
     pub async fn uuid_of(&self, name: &str) -> Result<Option<String>> {
+        // A VM without a name has an empty one.
+        if name.is_empty() {
+            return Ok(None);
+        }
         let mut found: Vec<(String, &'static str)> = Vec::new();
         for provider in self.all() {
             let candidates = match provider.candidates().await {
@@ -304,12 +309,23 @@ impl Providers {
             return Some(probed.clone());
         }
         let read = async {
-            let connection = display::attach(attach).await?;
-            let vm = VmProxy::new(&connection).await?;
-            anyhow::Ok(Probed {
-                uuid: vm.uuid().await?,
-                name: vm.name().await?,
-            })
+            let (uuid, name) = match attach {
+                Attach::Bus { .. } => {
+                    let connection = display::attach(attach).await?;
+                    let vm = VmProxy::new(&connection).await?;
+                    (vm.uuid().await?, vm.name().await?)
+                }
+                // Not through its display: QEMU has one peer-to-peer client at a time, and
+                // attaching would take it from the session under way.
+                Attach::P2p { qmp } => {
+                    let qmp = qmp.clone();
+                    tokio::task::spawn_blocking(move || {
+                        Qmp::connect_timeout(&qmp, PROBE_TIME)?.identity()
+                    })
+                    .await??
+                }
+            };
+            anyhow::Ok(Probed { uuid, name })
         };
         match tokio::time::timeout(PROBE_TIME, read).await {
             Ok(Ok(probed)) => {
@@ -340,5 +356,92 @@ impl Providers {
         if let Attach::Bus { address } = attach {
             self.probed.lock().unwrap().remove(address);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::sync::Arc;
+
+    use super::*;
+
+    const UUID: &str = "2f0c5e0a-6d0e-4a55-9f0e-0f6f3a1c7b11";
+
+    /// The VMs given by their QMP socket are listed and found without touching their display:
+    /// QEMU has one peer-to-peer client at a time, which another would replace.
+    #[tokio::test]
+    async fn a_vm_is_read_without_its_display() {
+        let dir = std::env::temp_dir().join(format!("qdw-providers-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("qmp.sock");
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let seen = commands.clone();
+        // A fake QEMU, one client after the other; it ends with the test.
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                stream.write_all(b"{\"QMP\": {}}\n").unwrap();
+                for line in BufReader::new(stream.try_clone().unwrap()).lines() {
+                    let command: serde_json::Value = serde_json::from_str(&line.unwrap()).unwrap();
+                    let command = command["execute"].as_str().unwrap().to_owned();
+                    let result = match command.as_str() {
+                        "query-uuid" => serde_json::json!({ "UUID": UUID }),
+                        "query-name" => serde_json::json!({ "name": "desk" }),
+                        _ => serde_json::json!({}),
+                    };
+                    seen.lock().unwrap().push(command);
+                    let reply = serde_json::json!({ "return": result });
+                    stream.write_all(format!("{reply}\n").as_bytes()).unwrap();
+                }
+            }
+        });
+
+        let providers = Providers::new(vec![Source::Qmp(path)]);
+        for _ in 0..2 {
+            let listed = providers.inventory().await;
+            assert_eq!(listed.len(), 1);
+            assert_eq!((&*listed[0].uuid, listed[0].running), (UUID, true));
+            assert_eq!(listed[0].names, ["desk"]);
+        }
+        assert!(matches!(
+            providers.find(UUID).await.unwrap(),
+            Some(Found::Running(Attach::P2p { .. }))
+        ));
+        let uuid = providers.uuid_of("desk").await.unwrap();
+        assert_eq!(uuid.as_deref(), Some(UUID));
+        // No name is no VM's: none is even asked.
+        assert_eq!(providers.uuid_of("").await.unwrap(), None);
+        let read = ["qmp_capabilities", "query-uuid", "query-name"];
+        assert_eq!(*commands.lock().unwrap(), read.repeat(4));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The same on a real QEMU, whose QMP socket is `QDW_TEST_QMP`, started with
+    /// `-display dbus,p2p=on -name desk -uuid <UUID>`: a display attached before stays.
+    #[tokio::test]
+    #[ignore = "needs a QEMU of its own"]
+    async fn a_real_vm_keeps_its_display() {
+        let qmp = PathBuf::from(std::env::var("QDW_TEST_QMP").unwrap());
+        let display = display::attach(&Attach::P2p { qmp: qmp.clone() })
+            .await
+            .unwrap();
+        let providers = Providers::new(vec![Source::Qmp(qmp)]);
+        for _ in 0..3 {
+            let listed = providers.inventory().await;
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[0].uuid, UUID);
+            assert_eq!(listed[0].names, ["desk"]);
+        }
+        // Not a cached property: a call that QEMU has to answer.
+        let peer = Some("org.freedesktop.DBus.Peer");
+        let ping = display.call_method(None::<&str>, "/org/qemu/Display1/VM", peer, "Ping", &());
+        tokio::time::timeout(PROBE_TIME, ping)
+            .await
+            .expect("the display was replaced")
+            .unwrap();
     }
 }
