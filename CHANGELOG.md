@@ -24,6 +24,8 @@ What each release brings. The packages are on the
 
 ### Fixed
 
+- **The server no longer crashes as it stops while a camera is redirected.** It exited while the
+  camera's decoder was still closing the GPU's driver. It now waits for the decoder.
 - **The guest reaches the client's scanner only, not the rest of its web server.** A request to
   `/eSCL/../` went to the client, whose HTTP library may resolve it to any page of the printer,
   its settings included. Such a path is now answered 404.

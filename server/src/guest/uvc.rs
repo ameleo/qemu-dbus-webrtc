@@ -1312,14 +1312,14 @@ async fn play(
     started: &mut Option<u32>,
 ) -> Result<()> {
     // The decoder, for NV12, on a thread of its own: it ends when `to_decoder` goes, with
-    // this function.
+    // this function. The runtime's, which waits for it when the server stops: the process
+    // would otherwise exit, and the GPU's driver free its global state, while the decoder
+    // closes that driver.
     let (to_decoder, decoder_units) = mpsc::channel(DECODER_QUEUE);
     let (decoder_out, mut decoded) = mpsc::channel(2);
     if let Some(decoder) = decoder {
         let name = device.name.clone();
-        std::thread::Builder::new()
-            .name("uvc-decoder".into())
-            .spawn(move || decode(&name, decoder, decoder_units, decoder_out))?;
+        tokio::task::spawn_blocking(move || decode(&name, decoder, decoder_units, decoder_out));
     }
 
     stream.write_all(&hello()).await?;
