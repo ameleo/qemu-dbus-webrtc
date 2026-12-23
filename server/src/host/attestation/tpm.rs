@@ -6,8 +6,8 @@
 //!
 //! - The endorsement key (EK), from the TCG's default template, its certificate and the
 //!   manufacturer's intermediates as the TPM keeps them in NV (TCG EK Credential Profile).
-//! - An attestation key (AK) under the EK: a restricted ECDSA P-256 key. The broker certifies it
-//!   once: it wraps an HMAC key to the EK, which only this TPM can import (TPM2_Import), and
+//! - An attestation key (AK) under the EK: a restricted ECDSA P-256 key. The broker certifies it:
+//!   it wraps an HMAC key to the EK, which only this TPM can import (TPM2_Import), and
 //!   that key certifies the AK for the broker's nonce (TPM2_Certify).
 //! - The host's key under the storage root key (SRK): an ECDSA P-256 signing key, fixed to this
 //!   TPM, which the AK certifies for the challenge (TPM2_Certify), and which signs the host's

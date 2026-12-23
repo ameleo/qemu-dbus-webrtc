@@ -572,13 +572,12 @@ pub fn parse(args: Vec<String>) -> Result<Config> {
             if !directory.starts_with("https://") {
                 bail!("[broker] acme_directory: {directory}: not https://");
             }
-            let roots = match &b.ca_bundle {
-                Some(path) => Some(
-                    std::fs::read(path)
-                        .with_context(|| format!("[broker] ca_bundle {}", path.display()))?,
-                ),
-                None => None,
-            };
+            // Read for each connection and each renewal; now, to say it at once when it is not
+            // there.
+            if let Some(path) = &b.ca_bundle {
+                std::fs::read(path)
+                    .with_context(|| format!("[broker] ca_bundle {}", path.display()))?;
+            }
             let tpm = match b.tpm.as_deref() {
                 None => Some(DEFAULT_TPM.to_owned()),
                 Some("none") => None,
@@ -587,7 +586,7 @@ pub fn parse(args: Vec<String>) -> Result<Config> {
             let attestation = crate::host::attestation::Settings {
                 directory: directory.clone(),
                 host_id: b.host_id.clone(),
-                roots,
+                roots: b.ca_bundle.clone(),
                 state: b
                     .state_dir
                     .clone()

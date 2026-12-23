@@ -40,7 +40,7 @@ impl Answer {
     }
 
     /// The problem document of an error (RFC 7807), as a message.
-    fn problem(&self) -> String {
+    pub fn problem(&self) -> String {
         match serde_json::from_str::<Value>(&self.body) {
             Ok(problem) => format!(
                 "{} {}: {}",

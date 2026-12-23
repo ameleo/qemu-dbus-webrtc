@@ -4,24 +4,29 @@
 //! it (`host.pem`), and its key: in the TPM, which signs through a thread of its own (the TPM's
 //! context does not move between threads), or in a file for a host without one.
 //!
-//! Both are read again for each connection, so that a renewed certificate is taken at once.
+//! Both are read again for each connection, so that the next one takes a renewed certificate.
 
 use std::path::PathBuf;
-use std::sync::{Arc, mpsc};
-use std::time::{Duration, SystemTime};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::time::SystemTime;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::sign::{CertifiedKey, Signer, SigningKey};
 use rustls::{SignatureAlgorithm, SignatureScheme};
+use tokio::sync::Notify;
 use tracing::warn;
 
-use super::Settings;
 use super::tpm::{Blobs, Tpm};
+use super::{Settings, Validity};
 
 pub struct Identity {
     state: PathBuf,
     tpm: Option<TpmWorker>,
+    /// The key the TPM did not load, by its blobs: it was cleared since, or it failed.
+    refused: Mutex<Option<Vec<u8>>>,
+    /// Told when the TPM refuses a key: the certificate no longer serves.
+    pub no_longer_serves: Notify,
 }
 
 impl Identity {
@@ -34,11 +39,15 @@ impl Identity {
         Ok(Identity {
             state: settings.state.clone(),
             tpm,
+            refused: Mutex::default(),
+            no_longer_serves: Notify::new(),
         })
     }
 
-    /// The certificate, its chain, and the key, as they are now.
-    pub fn certified_key(&self) -> Result<Arc<CertifiedKey>> {
+    /// The certificate and its chain, when it holds, and the key, as the files say now: an error
+    /// when they are not each other's. They are two files, and a renewal cut short may have
+    /// replaced only one: every handshake would fail until the next one.
+    fn stored(&self) -> Result<(Vec<CertificateDer<'static>>, Validity, Stored)> {
         let path = self.state.join("host.pem");
         let pem = std::fs::read(&path).with_context(|| {
             format!(
@@ -47,44 +56,89 @@ impl Identity {
             )
         })?;
         let chain = certificates(&pem)?;
-        let key: Arc<dyn SigningKey> = match &self.tpm {
-            Some(tpm) => {
+        let leaf = chain.first().context("an empty certificate file")?;
+        let (_, certificate) = x509_parser::parse_x509_certificate(leaf)?;
+        let certified = certificate.public_key();
+        let (key, same) = match &self.tpm {
+            Some(_) => {
                 let blobs = std::fs::read(self.state.join("host-key.blobs"))
                     .context("the host's key in the TPM")?;
-                tpm.load(blobs)?;
-                Arc::new(TpmKey(tpm.clone()))
+                let point = Tpm::point(&Blobs::from_bytes(&blobs)?.public)?;
+                (
+                    Stored::Tpm(blobs),
+                    certified.subject_public_key.data == point,
+                )
             }
             None => {
                 let pkcs8 =
                     std::fs::read(self.state.join("host-key.pk8")).context("the host's key")?;
-                rustls::crypto::aws_lc_rs::sign::any_ecdsa_type(&PrivateKeyDer::Pkcs8(
+                let key = rustls::crypto::aws_lc_rs::sign::any_ecdsa_type(&PrivateKeyDer::Pkcs8(
                     PrivatePkcs8KeyDer::from(pkcs8),
                 ))
-                .map_err(|e| anyhow!("the host's key: {e}"))?
+                .map_err(|e| anyhow!("the host's key: {e}"))?;
+                let same = key
+                    .public_key()
+                    .is_some_and(|key| key.as_ref() == certified.raw);
+                (Stored::File(key), same)
             }
         };
-        Ok(Arc::new(CertifiedKey::new(chain, key)))
+        ensure!(same, "the host's certificate is not its key's");
+        let validity = Validity::of(&certificate)?;
+        Ok((chain, validity, key))
     }
 
-    /// When to renew the certificate: two thirds of the way through its validity; now if there
-    /// is none, or it cannot be read.
-    pub fn renew_at(&self) -> SystemTime {
-        let read = || -> Result<SystemTime> {
-            let pem = std::fs::read(self.state.join("host.pem"))?;
-            let chain = certificates(&pem)?;
-            let leaf = chain.first().context("an empty certificate file")?;
-            let (_, certificate) = x509_parser::parse_x509_certificate(leaf)?;
-            let validity = certificate.validity();
-            let from = validity.not_before.timestamp();
-            let to = validity.not_after.timestamp();
-            let at = from + (to - from) * 2 / 3;
-            Ok(SystemTime::UNIX_EPOCH + Duration::from_secs(u64::try_from(at)?))
+    /// The certificate, its chain, and the key, as they are now; and when the certificate ends.
+    pub fn certified_key(&self) -> Result<(Arc<CertifiedKey>, SystemTime)> {
+        let (chain, validity, key) = self.stored()?;
+        let key = match (key, &self.tpm) {
+            (Stored::File(key), _) => key,
+            (Stored::Tpm(blobs), Some(tpm)) => {
+                let loaded = tpm.load(blobs.clone());
+                self.loaded(blobs, loaded.is_ok());
+                loaded.context("loading the host's key in the TPM")?;
+                Arc::new(TpmKey(tpm.clone()))
+            }
+            (Stored::Tpm(_), None) => bail!("the host's key is in a TPM"),
         };
-        read().unwrap_or_else(|e| {
-            warn!(error = %format!("{e:#}"), "the host's certificate: to get again");
-            SystemTime::now()
-        })
+        Ok((Arc::new(CertifiedKey::new(chain, key)), validity.to))
     }
+
+    /// Notes whether the TPM loaded the key of `blobs`.
+    fn loaded(&self, blobs: Vec<u8>, loaded: bool) {
+        let refused = (!loaded).then_some(blobs);
+        let mut noted = self.refused.lock().unwrap_or_else(PoisonError::into_inner);
+        if refused.is_some() && *noted != refused {
+            self.no_longer_serves.notify_one();
+        }
+        *noted = refused;
+    }
+
+    /// When the certificate holds; none if there is none, or it does not serve: it is not its
+    /// key's, or the TPM did not load that key.
+    pub fn validity(&self) -> Option<Validity> {
+        let serves = || {
+            let (_, validity, key) = self.stored()?;
+            if let Stored::Tpm(blobs) = key {
+                let refused = self.refused.lock().unwrap_or_else(PoisonError::into_inner);
+                ensure!(
+                    refused.as_ref() != Some(&blobs),
+                    "the TPM did not load its key"
+                );
+            }
+            Ok(validity)
+        };
+        serves()
+            .inspect_err(|e| {
+                warn!(error = %format!("{e:#}"), "the host's certificate: to get again");
+            })
+            .ok()
+    }
+}
+
+/// The host's key as it is kept: its blobs in the TPM, or itself.
+enum Stored {
+    Tpm(Vec<u8>),
+    File(Arc<dyn SigningKey>),
 }
 
 /// The certificates of a PEM file, in order.
@@ -240,5 +294,102 @@ impl rustls::client::ResolvesClientCert for Resolver {
 
     fn has_certs(&self) -> bool {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// A key file and a self-signed certificate of it, valid from `from` for 30 days.
+    fn write(state: &std::path::Path, from: SystemTime, names: [&str; 2]) {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.not_before = from.into();
+        params.not_after = (from + Duration::from_secs(30 * 86_400)).into();
+        let certificate = params.self_signed(&key).unwrap();
+        std::fs::write(state.join(names[0]), certificate.pem()).unwrap();
+        std::fs::write(state.join(names[1]), key.serialize_der()).unwrap();
+    }
+
+    /// The certificate is renewed two thirds of the way through; at once when it is not its
+    /// key's, as after a renewal cut between the two files, and then it is not used.
+    #[test]
+    fn a_certificate_and_its_key() {
+        let state = std::env::temp_dir().join(format!("qdw-identity-{}", std::process::id()));
+        std::fs::create_dir_all(&state).unwrap();
+        let identity = Identity {
+            state: state.clone(),
+            tpm: None,
+            refused: Mutex::default(),
+            no_longer_serves: Notify::new(),
+        };
+        assert!(identity.validity().is_none());
+        assert!(identity.certified_key().is_err());
+
+        // Whole seconds, as certificates have.
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+        let from = SystemTime::UNIX_EPOCH + Duration::from_secs(now.unwrap().as_secs());
+        let days = |n: u64| Duration::from_secs(n * 86_400);
+        write(&state, from, ["host.pem", "host-key.pk8"]);
+        assert_eq!(identity.validity().unwrap().renew_at(), from + days(20));
+        assert_eq!(identity.certified_key().unwrap().1, from + days(30));
+
+        write(&state, from, ["host.pem", "other-key.pk8"]);
+        assert!(identity.validity().is_none());
+        assert!(identity.certified_key().is_err());
+        std::fs::remove_dir_all(&state).unwrap();
+    }
+
+    /// Against a TPM (`QDW_TEST_TPM`, see `tpm::tests`): the certificate no longer serves once the
+    /// TPM did not load its key, as after it was cleared, until there is another key.
+    #[test]
+    fn a_key_the_tpm_does_not_load() {
+        let Ok(tcti) = std::env::var("QDW_TEST_TPM") else {
+            eprintln!("skipped: QDW_TEST_TPM, a TPM's TCTI, is not set");
+            return;
+        };
+        let state = std::env::temp_dir().join(format!("qdw-refused-{}", std::process::id()));
+        std::fs::create_dir_all(&state).unwrap();
+        // The TPM's context is closed before the identity's: a simulator takes one at a time.
+        let (key, foreign) = {
+            let mut tpm = Tpm::open(&tcti).unwrap();
+            let srk = tpm.srk().unwrap();
+            let key = tpm.create_host_key(srk).unwrap();
+            let other = tpm.create_host_key(srk).unwrap();
+            tpm.flush(srk);
+            let foreign = Blobs {
+                public: key.public.clone(),
+                private: other.private,
+            };
+            (key, foreign)
+        };
+        let issuer = rcgen::Issuer::new(
+            rcgen::CertificateParams::default(),
+            rcgen::KeyPair::generate().unwrap(),
+        );
+        let point = crate::host::attestation::tests::Point(Tpm::point(&key.public).unwrap());
+        let certificate = rcgen::CertificateParams::default()
+            .signed_by(&point, &issuer)
+            .unwrap();
+        std::fs::write(state.join("host.pem"), certificate.pem()).unwrap();
+        let blobs = state.join("host-key.blobs");
+        std::fs::write(&blobs, foreign.to_bytes().unwrap()).unwrap();
+
+        let identity = Identity {
+            state: state.clone(),
+            tpm: Some(TpmWorker::start(&tcti).unwrap()),
+            refused: Mutex::default(),
+            no_longer_serves: Notify::new(),
+        };
+        assert!(identity.validity().is_some());
+        assert!(identity.certified_key().is_err());
+        assert!(identity.validity().is_none());
+
+        std::fs::write(&blobs, key.to_bytes().unwrap()).unwrap();
+        assert!(identity.validity().is_some());
+        assert!(identity.certified_key().is_ok());
+        std::fs::remove_dir_all(&state).unwrap();
     }
 }

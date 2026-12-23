@@ -12,16 +12,17 @@
 
 pub mod acme;
 pub mod identity;
+pub mod renewal;
 pub mod tpm;
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail, ensure};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD as B64};
 use serde_json::{Value, json};
-use tracing::info;
+use tracing::{info, warn};
 
 use acme::Client;
 use tpm::{Blobs, Tpm};
@@ -33,8 +34,9 @@ pub struct Settings {
     pub directory: String,
     /// The host's identifier, as the broker names it.
     pub host_id: String,
-    /// The roots that authenticate the broker, PEM, instead of the system's.
-    pub roots: Option<Vec<u8>>,
+    /// The roots that authenticate the broker, a PEM file, instead of the system's: read each
+    /// time, as they may be replaced.
+    pub roots: Option<PathBuf>,
     pub state: PathBuf,
     /// The TPM's TCTI ("device:/dev/tpmrm0"); none for a host without a TPM.
     pub tpm: Option<String>,
@@ -70,7 +72,11 @@ pub async fn enroll(settings: &Settings) -> Result<()> {
         .with_context(|| format!("{}", settings.state.display()))?;
     let state = &settings.state;
     let key = acme::account_key(&state.join("account.pk8"))?;
-    let mut client = Client::new(&settings.directory, settings.roots.as_deref(), key).await?;
+    let roots = match &settings.roots {
+        Some(path) => Some(std::fs::read(path).with_context(|| format!("{}", path.display()))?),
+        None => None,
+    };
+    let mut client = Client::new(&settings.directory, roots.as_deref(), key).await?;
     let enrollment = settings
         .enrollment
         .as_ref()
@@ -78,10 +84,31 @@ pub async fn enroll(settings: &Settings) -> Result<()> {
     client.account(enrollment).await?;
     info!(directory = settings.directory, "ACME account");
     match &settings.tpm {
-        Some(tcti) => enroll_with_tpm(settings, &mut client, tcti).await,
+        Some(tcti) => match enroll_with_tpm(settings, &mut client, tcti).await {
+            // The broker no longer knows that attestation key: the host was enrolled again, or
+            // the broker's attestation CA was replaced. Once more, with a new one.
+            Err(e) if e.is::<KeptKeyRefused>() => {
+                warn!(error = %format!("{e:#}"), "a new attestation key");
+                std::fs::remove_file(state.join("ak.der"))?;
+                enroll_with_tpm(settings, &mut client, tcti).await
+            }
+            done => done,
+        },
         None => enroll_without_tpm(settings, &mut client).await,
     }
 }
+
+/// The broker refused the attestation made with the attestation key kept: its answer.
+#[derive(Debug)]
+struct KeptKeyRefused(String);
+
+impl std::fmt::Display for KeptKeyRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the attestation key kept is refused: {}", self.0)
+    }
+}
+
+impl std::error::Error for KeptKeyRefused {}
 
 /// The order for the host: its URL and its object.
 async fn new_order(client: &mut Client, host: &str) -> Result<(String, Value)> {
@@ -173,7 +200,7 @@ async fn enroll_without_tpm(settings: &Settings, client: &mut Client) -> Result<
 async fn enroll_with_tpm(settings: &Settings, client: &mut Client, tcti: &str) -> Result<()> {
     let state = &settings.state;
     let mut tpm = Tpm::open(tcti)?;
-    let (ak, ak_certificate) = attestation_key(&mut tpm, client, state).await?;
+    let (ak, ak_certificate, kept) = attestation_key(&mut tpm, client, state).await?;
 
     let (url, order) = new_order(client, &settings.host_id).await?;
     let authorization = order["authorizations"][0]
@@ -220,12 +247,17 @@ async fn enroll_with_tpm(settings: &Settings, client: &mut Client, tcti: &str) -
         host_key.public.marshall()?
     };
     let att_obj = attestation_object(&ak_certificate, &signature, &cert_info, &pub_area)?;
-    client
-        .expect(
+    let answer = client
+        .post(
             challenge_url,
             Some(&json!({ "attObj": B64.encode(&att_obj) })),
         )
         .await?;
+    match answer.status {
+        200..300 => {}
+        400..500 if kept => return Err(KeptKeyRefused(answer.problem()).into()),
+        _ => bail!("{challenge_url}: {}", answer.problem()),
+    }
     let order = wait_order(client, &url, "pending").await?;
     ensure!(
         order["status"] == "ready",
@@ -256,26 +288,97 @@ async fn enroll_with_tpm(settings: &Settings, client: &mut Client, tcti: &str) -
 }
 
 /// The attestation key, and its certificate from the broker: kept from a previous enrollment,
-/// or made and certified now.
+/// or made and certified now. The broker's certificate for it ends too: it is renewed as the
+/// host's is, the one kept serving until its end if that fails. The last value tells whether
+/// it is the one kept.
 async fn attestation_key(
     tpm: &mut Tpm,
     client: &mut Client,
     state: &Path,
-) -> Result<(Blobs, Vec<u8>)> {
-    let (blobs_path, certificate_path) = (state.join("ak.blobs"), state.join("ak.der"));
-    if let (Ok(blobs), Ok(certificate)) =
-        (std::fs::read(&blobs_path), std::fs::read(&certificate_path))
-    {
-        return Ok((Blobs::from_bytes(&blobs)?, certificate));
-    }
+) -> Result<(Blobs, Vec<u8>, bool)> {
     let ek = tpm.endorsement()?;
-    let result = certify_attestation_key(tpm, client, &ek).await;
+    let kept = kept_attestation_key(tpm, &ek, state).unwrap_or_else(|e| {
+        info!(reason = %format!("{e:#}"), "no attestation key to use again: a new one");
+        None
+    });
+    let now = SystemTime::now();
+    let result = match kept {
+        Some((ak, certificate, validity)) if now < validity.renew_at() => {
+            Ok((ak, certificate, true))
+        }
+        kept => match certify_attestation_key(tpm, client, &ek).await {
+            Ok((ak, certificate)) => {
+                keep_attestation_key(state, &ak, &certificate).map(|()| (ak, certificate, false))
+            }
+            Err(e) => match kept {
+                Some((ak, certificate, validity)) if now < validity.to => {
+                    warn!(error = %format!("{e:#}"), "the attestation key's certificate not renewed: the one kept still serves");
+                    Ok((ak, certificate, true))
+                }
+                _ => Err(e),
+            },
+        },
+    };
     tpm.flush(ek.handle);
-    let (ak, certificate) = result?;
-    write_private(&blobs_path, &ak.to_bytes()?)?;
-    write_private(&certificate_path, &certificate)?;
+    result
+}
+
+fn keep_attestation_key(state: &Path, ak: &Blobs, certificate: &[u8]) -> Result<()> {
+    write_private(&state.join("ak.blobs"), &ak.to_bytes()?)?;
+    write_private(&state.join("ak.der"), certificate)?;
     info!("attestation key certified by the broker");
-    Ok((ak, certificate))
+    Ok(())
+}
+
+/// The attestation key of a previous enrollment, its certificate and when that one holds: none
+/// before the first, an error when it no longer serves (the certificate is another key's, a
+/// write cut short; the TPM no longer loads the key, as it was cleared or replaced).
+fn kept_attestation_key(
+    tpm: &mut Tpm,
+    ek: &tpm::Endorsement,
+    state: &Path,
+) -> Result<Option<(Blobs, Vec<u8>, Validity)>> {
+    let (blobs, certificate) = (state.join("ak.blobs"), state.join("ak.der"));
+    if !blobs.exists() || !certificate.exists() {
+        return Ok(None);
+    }
+    let (blobs, certificate) = (std::fs::read(blobs)?, std::fs::read(certificate)?);
+    let ak = Blobs::from_bytes(&blobs)?;
+    let (_, parsed) = x509_parser::parse_x509_certificate(&certificate)?;
+    ensure!(
+        parsed.public_key().subject_public_key.data == Tpm::point(&ak.public)?,
+        "its certificate is another key's"
+    );
+    let validity = Validity::of(&parsed)?;
+    let handle = tpm
+        .load_ak(ek.handle, &ak)
+        .context("the TPM does not load it")?;
+    tpm.flush(handle);
+    Ok(Some((ak, certificate, validity)))
+}
+
+/// When a certificate holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Validity {
+    pub from: SystemTime,
+    pub to: SystemTime,
+}
+
+impl Validity {
+    pub fn of(certificate: &x509_parser::certificate::X509Certificate<'_>) -> Result<Self> {
+        let time = |at: x509_parser::time::ASN1Time| -> Result<SystemTime> {
+            Ok(SystemTime::UNIX_EPOCH + Duration::from_secs(u64::try_from(at.timestamp())?))
+        };
+        Ok(Self {
+            from: time(certificate.validity().not_before)?,
+            to: time(certificate.validity().not_after)?,
+        })
+    }
+
+    /// When to renew it: two thirds of the way through.
+    pub fn renew_at(&self) -> SystemTime {
+        self.from + self.to.duration_since(self.from).unwrap_or_default() * 2 / 3
+    }
 }
 
 async fn certify_attestation_key(
@@ -495,5 +598,73 @@ mod csr {
                 "{text}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    /// A P-256 public key by its point, for rcgen.
+    pub struct Point(pub Vec<u8>);
+
+    impl rcgen::PublicKeyData for Point {
+        fn der_bytes(&self) -> &[u8] {
+            &self.0
+        }
+
+        fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
+            &rcgen::PKCS_ECDSA_P256_SHA256
+        }
+    }
+
+    /// Against a TPM (`QDW_TEST_TPM`, see `tpm::tests`): the attestation key kept serves while
+    /// the TPM loads it and its certificate is its own.
+    #[test]
+    fn a_kept_attestation_key() {
+        let Ok(tcti) = std::env::var("QDW_TEST_TPM") else {
+            eprintln!("skipped: QDW_TEST_TPM, a TPM's TCTI, is not set");
+            return;
+        };
+        let mut tpm = Tpm::open(&tcti).unwrap();
+        let state = std::env::temp_dir().join(format!("qdw-ak-{}", std::process::id()));
+        std::fs::create_dir_all(&state).unwrap();
+        let ek = tpm.endorsement().unwrap();
+        assert!(
+            kept_attestation_key(&mut tpm, &ek, &state)
+                .unwrap()
+                .is_none()
+        );
+
+        // The certificate the broker would give it.
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let ca = rcgen::Issuer::new(rcgen::CertificateParams::default(), ca_key);
+        let certificate = |ak: &Blobs| {
+            let key = Point(Tpm::point(&ak.public).unwrap());
+            let params = rcgen::CertificateParams::default();
+            params.signed_by(&key, &ca).unwrap().der().to_vec()
+        };
+        let ak = tpm.create_ak(ek.handle).unwrap();
+        let issued = certificate(&ak);
+        keep_attestation_key(&state, &ak, &issued).unwrap();
+        let kept = kept_attestation_key(&mut tpm, &ek, &state)
+            .unwrap()
+            .unwrap();
+        assert_eq!(kept.1, issued);
+
+        // Another key's certificate: a write cut between the two files.
+        let other = tpm.create_ak(ek.handle).unwrap();
+        keep_attestation_key(&state, &ak, &certificate(&other)).unwrap();
+        assert!(kept_attestation_key(&mut tpm, &ek, &state).is_err());
+
+        // A private part this TPM did not wrap, as after it was cleared.
+        let foreign = Blobs {
+            public: ak.public.clone(),
+            private: other.private,
+        };
+        keep_attestation_key(&state, &foreign, &certificate(&ak)).unwrap();
+        assert!(kept_attestation_key(&mut tpm, &ek, &state).is_err());
+        tpm.flush(ek.handle);
+        std::fs::remove_dir_all(&state).unwrap();
     }
 }

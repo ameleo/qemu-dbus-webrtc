@@ -314,9 +314,12 @@ The host keeps a gRPC connection to the broker, in mutual TLS
 ([`broker.proto`](crates/protocol/proto/broker.proto)):
 
 - **Certificate:** issued by the broker's ACME server. The key lives in the host's TPM, proven by
-  `device-attest-01`. The host renews it two thirds of the way through its validity, then
-  connects again with the new one.
-- **Reconnection:** when the connection drops, the host retries after 1 s, doubling up to 30 s.
+  `device-attest-01`. The host renews it two thirds of the way through its validity, beside the
+  connection, and tries again until it succeeds. It connects again with the new one once it
+  relays no session, or 5 minutes before the old one ends: the broker ends a host's sessions with
+  its connection. The TPM's attestation key has a certificate too, renewed the same way.
+- **Reconnection:** when the connection drops, the host retries after 1 s, doubling up to 30 s until
+  a connection holds for 30 s.
 
 ```mermaid
 sequenceDiagram
