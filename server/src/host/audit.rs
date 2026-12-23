@@ -263,7 +263,8 @@ pub struct Devices(Client);
 impl Devices {
     /// A USB device of the client attached to the VM (`op=usb-attach`), refused (the same,
     /// `res=failed`), or taken out (`op=usb-detach`). `device` is what the client says of it,
-    /// its vendor and product ids and its name (field `device`); `slot` the VM's usb-redir slot
+    /// its vendor and product ids and its name (field `device`), or, for its cameras and printers,
+    /// the emulated device's ids and the name the client gives; `slot` the VM's usb-redir slot
     /// it took (field `resrc`), `None` when it took none.
     pub fn usb(&self, attach: bool, device: &str, slot: Option<&str>, ok: bool) {
         let client = &self.0;

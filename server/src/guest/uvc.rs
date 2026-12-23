@@ -47,8 +47,8 @@ use tracing::{debug, info, warn};
 /// The vendor id QEMU gives its own USB devices (0x46f4, the CRC-16 of "QEMU", which usb.ids
 /// lists as QEMU; not assigned by the USB-IF), with a product id far from QEMU's, which go
 /// from 0x0001 (usb-storage) to 0x0005 (u2f-key) in QEMU 11.
-const VENDOR_ID: u16 = 0x46f4;
-const PRODUCT_ID: u16 = 0x0100;
+pub const VENDOR_ID: u16 = 0x46f4;
+pub const PRODUCT_ID: u16 = 0x0100;
 
 /// The largest frame offered: 1920x1080.
 const MAX_WIDTH: u32 = 1920;
