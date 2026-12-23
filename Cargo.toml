@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["adapters/*", "crates/*", "server"]
+members = ["adapters/*", "crates/*", "gpu-metrics", "server"]
 
 [workspace.package]
 version = "0.11.0"
@@ -32,6 +32,8 @@ axum = { version = "0.8", features = ["ws"] }
 # TLS on the process's provider (aws-lc-rs, see rustls).
 axum-server = { version = "0.9", default-features = false, features = ["tls-rustls-no-provider"] }
 if-addrs = "0.15"
+# perf_event_open and the DRM ioctl of the GPU metrics service, which no safe crate wraps.
+libc = "0.2"
 base64 = "0.23"
 bindgen = "0.73"
 futures-util = "0.3"

@@ -2270,6 +2270,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "qdw-gpu-metrics"
+version = "0.11.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "prometheus-client",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "qdw-protocol"
 version = "0.11.0"
 dependencies = [

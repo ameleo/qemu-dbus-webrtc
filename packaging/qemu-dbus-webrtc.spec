@@ -57,7 +57,7 @@ Requires:       selinux-policy-targeted
 The targeted policy's module for libvirt's D-Bus display, which the distribution's policy does
 not cover (each VM's dbus-daemon, the GPU render node of gl='yes'), and a domain of its own for
 qemu-dbus-webrtc, with types for its configuration, certificate, state and adapters' socket,
-and one for the libvirt adapter.
+and one each for the libvirt adapter and the GPU metrics service.
 
 %package adapter-libvirt
 Summary:        libvirt's VMs for qemu-dbus-webrtc
@@ -69,13 +69,24 @@ Requires:       libvirt-dbus
 The VM adapter for libvirt: announces the domains with a D-Bus display to qemu-dbus-webrtc,
 follows their changes, starts, resets and powers them off through libvirt-dbus.
 
+%package gpu-metrics
+Summary:        GPU metrics for qemu-dbus-webrtc
+Requires:       %{name} = %{version}-%{release}
+
+%description gpu-metrics
+The metrics of the host's GPUs, for all processes and VMs (encoding, the guests' rendering): the
+engines' busy time, the memory in use, frequency, temperature, fans and energy. An optional
+service of its own, which holds the capability they take (CAP_PERFMON); qemu-dbus-webrtc puts
+them with its own metrics. The engines, the memory and the frequency are for Intel GPUs on the
+i915 driver.
+
 %prep
 %autosetup -p1
 
 %build
 # The commit the tarball comes from, logged by the server at startup.
 %{?commit:export QDW_COMMIT=%{commit}}
-cargo build --release --locked -p qemu-dbus-webrtc -p qdw-adapter-libvirt
+cargo build --release --locked -p qemu-dbus-webrtc -p qdw-adapter-libvirt -p qdw-gpu-metrics
 make -C packaging/selinux -f %{_datadir}/selinux/devel/Makefile qemu-dbus-webrtc.pp
 bzip2 -9c packaging/selinux/qemu-dbus-webrtc.pp > qemu-dbus-webrtc.pp.bz2
 
@@ -87,6 +98,9 @@ install -D -m 0755 target/release/qdw-adapter-libvirt %{buildroot}%{_bindir}/qdw
 install -D -m 0644 packaging/adapters/qdw-adapter-libvirt.service %{buildroot}%{_unitdir}/qdw-adapter-libvirt.service
 install -D -m 0644 %{SOURCE4} %{buildroot}%{_sysusersdir}/qdw-adapter-libvirt.conf
 install -D -m 0644 packaging/adapters/qdw-adapter-libvirt-dbus.conf %{buildroot}%{_datadir}/dbus-1/system.d/qdw-adapter-libvirt.conf
+install -D -m 0755 target/release/qdw-gpu-metrics %{buildroot}%{_bindir}/qdw-gpu-metrics
+install -D -m 0644 packaging/gpu-metrics/qdw-gpu-metrics.service %{buildroot}%{_unitdir}/qdw-gpu-metrics.service
+install -D -m 0644 packaging/gpu-metrics/qdw-gpu-metrics.socket %{buildroot}%{_unitdir}/qdw-gpu-metrics.socket
 install -D -m 0644 %{SOURCE3} %{buildroot}%{_tmpfilesdir}/qemu-dbus-webrtc.conf
 install -D -m 0640 config.example.toml %{buildroot}%{_sysconfdir}/qemu-dbus-webrtc/config.toml
 install -d -m 0750 %{buildroot}%{_sysconfdir}/qemu-dbus-webrtc/tls
@@ -119,6 +133,15 @@ install -D -m 0644 packaging/selinux/qemu-dbus-webrtc.if %{buildroot}%{_datadir}
 %postun adapter-libvirt
 %systemd_postun_with_restart qdw-adapter-libvirt.service
 
+%post gpu-metrics
+%systemd_post qdw-gpu-metrics.socket qdw-gpu-metrics.service
+
+%preun gpu-metrics
+%systemd_preun qdw-gpu-metrics.socket qdw-gpu-metrics.service
+
+%postun gpu-metrics
+%systemd_postun_with_restart qdw-gpu-metrics.service
+
 %pre selinux
 %selinux_relabel_pre -s targeted
 
@@ -149,6 +172,12 @@ install -D -m 0644 packaging/selinux/qemu-dbus-webrtc.if %{buildroot}%{_datadir}
 %{_unitdir}/qdw-adapter-libvirt.service
 %{_sysusersdir}/qdw-adapter-libvirt.conf
 %{_datadir}/dbus-1/system.d/qdw-adapter-libvirt.conf
+
+%files gpu-metrics
+%license LICENSE
+%{_bindir}/qdw-gpu-metrics
+%{_unitdir}/qdw-gpu-metrics.service
+%{_unitdir}/qdw-gpu-metrics.socket
 
 %files selinux
 %license LICENSE

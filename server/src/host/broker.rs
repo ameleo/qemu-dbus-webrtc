@@ -246,7 +246,7 @@ async fn connected(
                     let to_broker = to_broker.clone();
                     tokio::spawn(async move {
                         let _permit = permit;
-                        let text = crate::metrics::metrics().encode();
+                        let text = crate::metrics::text().await;
                         let metrics = host_message::Message::Metrics(Metrics { id: request.id, text });
                         let answer = HostMessage { message: Some(metrics) };
                         if tokio::time::timeout(METRICS_SEND_TIME, to_broker.send(answer)).await.is_err() {

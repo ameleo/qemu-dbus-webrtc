@@ -49,7 +49,7 @@ overview.
   comes with it, on the same device (Microsoft eSCL Class Driver on Windows). Each printer takes
   one of the VM's USB slots ([design/ipp-printers.md](design/ipp-printers.md)).
 - **Metrics** for Prometheus, in the OpenMetrics text format: sessions, media paths, encoding,
-  network (`[metrics] listen`, off by default).
+  network (`[metrics] listen`, off by default); the GPUs', with an optional service.
 
 ## With the guest agent
 

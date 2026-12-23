@@ -1,0 +1,45 @@
+[Unit]
+Description=The host's GPU metrics for qemu-dbus-webrtc
+Documentation=https://github.com/ameleo/qemu-dbus-webrtc/blob/main/docs/configuration.md#gpu-metrics
+Requires=qdw-gpu-metrics.socket
+After=qdw-gpu-metrics.socket
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/qdw-gpu-metrics
+Restart=on-failure
+RestartSec=2s
+
+# An account that exists while it runs: it owns no file.
+DynamicUser=yes
+# One capability: reading the performance counters of the whole system, and the GPU's free
+# memory (CAP_PERFMON).
+CapabilityBoundingSet=CAP_PERFMON
+AmbientCapabilities=CAP_PERFMON
+
+# Hardening: it reads sysfs, the GPU's counters and its render node, and writes to the
+# connections it gets on systemd's socket.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+DevicePolicy=closed
+DeviceAllow=char-drm r
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service perf_event_open
+SystemCallErrorNumber=EPERM
+# It opens no socket: systemd gives it its own.
+RestrictAddressFamilies=none

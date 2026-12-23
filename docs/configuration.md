@@ -171,7 +171,51 @@ server detaches from it, so that a VM no longer used is not named, and its count
 at 0 if it comes back. Behind a connection broker, the broker signs users in: the `qdw_auth_*`
 metrics stay at 0.
 
-Examples in PromQL:
+### GPU metrics
+
+The metrics of the host's GPUs come from an optional service, `qdw-gpu-metrics` (package
+`qemu-dbus-webrtc-gpu-metrics`):
+
+```
+systemctl enable --now qdw-gpu-metrics.socket
+```
+
+The server then adds them to its own, on `/metrics` and to the broker, with nothing to
+configure. Without the service, there are none. They cover the whole GPU, for all processes and VMs:
+this server's encoding, the guests' rendering (virgl), any other program.
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `qdw_gpu_engine_busy_seconds_total` | counter | `gpu`, `engine` | Time each engine was busy, since the service started or the GPU appeared: its rate is the engine's load, from 0 to 1 |
+| `qdw_gpu_memory_used_bytes`, `qdw_gpu_memory_size_bytes` | gauge | `gpu`, `region` | The GPU's own memory: in use, and in all. None for an integrated GPU, which uses the host's |
+| `qdw_gpu_frequency_hertz` | gauge | `gpu`, `gt` | Actual frequency, 0 while the GPU is powered down |
+| `qdw_gpu_idle_seconds_total` | counter | `gpu`, `gt` | Time spent powered down (RC6) |
+| `qdw_gpu_temperature_celsius` | gauge | `gpu`, `sensor` | Temperature |
+| `qdw_gpu_fan_rpm` | gauge | `gpu`, `sensor` | Speed of the fans |
+| `qdw_gpu_energy_joules_total` | counter | `gpu`, `sensor` | Energy used: its rate is the power, in watts |
+
+The `gpu` label is the GPU's PCI address. The engines have the names i915 gives them, one for
+each hardware unit:
+
+| Engine | Work |
+|---|---|
+| `rcs0` | 3D rendering (the guests' OpenGL, with virgl) and compute |
+| `vcs0`, `vcs1` | Video encoding and decoding |
+| `vecs0`, `vecs1` | Video enhancement: colour conversion and other image processing |
+| `bcs0` | Copies |
+| `ccs0` | Compute |
+
+The engines, the memory, the frequency and the idle time are for Intel GPUs on the i915 driver.
+A GPU on another driver, Intel's `xe` included, has the temperature, fans and energy its driver
+gives to hwmon (UNTESTED).
+
+Reading a whole GPU takes the `CAP_PERFMON` capability. The service, which has no network and
+reads nothing from its clients, holds it so that the server does not. It listens on
+`/run/qdw-gpu-metrics.sock`, which only root and the server's group may open.
+
+### Examples
+
+In PromQL:
 
 ```
 # Encoded bitrate of each screen, in bit/s
@@ -180,6 +224,12 @@ Examples in PromQL:
 rate(qdw_encode_seconds_total[1m]) / rate(qdw_encoded_frames_total[1m])
 # Share of frames dropped
 rate(qdw_dropped_frames_total[5m]) / (rate(qdw_dropped_frames_total[5m]) + rate(qdw_encoded_frames_total[5m]))
+# Load of the GPU's video engines, from 0 to 1 each
+rate(qdw_gpu_engine_busy_seconds_total{engine=~"vcs.*"}[1m])
+# Share of the GPU's memory in use
+qdw_gpu_memory_used_bytes / qdw_gpu_memory_size_bytes
+# Power of the GPU, in watts
+rate(qdw_gpu_energy_joules_total[1m])
 # Password guessing: more than 10 refused sign-ins in 5 minutes
 increase(qdw_auth_failures_total[5m]) > 10
 ```

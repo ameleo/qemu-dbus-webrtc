@@ -49,6 +49,14 @@ service refuses to start until each one is a real hash or removed.
    lets it list the domains, read their definition, state and properties, start, reset and
    power them off, and nothing else. An adapter of another VM manager joins the same group.
 
+5. For the GPUs' metrics, if you monitor the host, install and start their service (see
+   [GPU metrics](configuration.md#gpu-metrics)):
+
+   ```
+   dnf install ./qemu-dbus-webrtc-gpu-metrics-<version>-1.el10.x86_64.rpm
+   systemctl enable --now qdw-gpu-metrics.socket
+   ```
+
 For libvirt VMs, libvirt must let the service's account onto each VM's private display bus,
 which stock libvirt keeps to the QEMU user and root. Rebuild libvirt with the patch in
 [packaging/libvirt](../packaging/libvirt), then add to `/etc/libvirt/qemu.conf`:
@@ -96,7 +104,11 @@ module's interface:
 qemu_dbus_webrtc_stream_connect(my_adapter_t)
 ```
 
-It may listen on the HTTP ports (`http_port_t`: 443, 8443...) and any port from 1024 to 32767,
+The GPU metrics service has its own as well, `qdw_gpu_metrics_t` (`/usr/bin/qdw-gpu-metrics`,
+`qdw_gpu_metrics_exec_t`): it may read the GPUs and their performance counters, and answer the
+server on `/run/qdw-gpu-metrics.sock`, nothing else.
+
+The server may listen on the HTTP ports (`http_port_t`: 443, 8443...) and any port from 1024 to 32767,
 and connect to the same. A port outside them, for `[listen]` or a broker, needs its type:
 
 ```

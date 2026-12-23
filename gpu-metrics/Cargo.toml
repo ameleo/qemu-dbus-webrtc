@@ -1,0 +1,16 @@
+[package]
+name = "qdw-gpu-metrics"
+description = "The host's GPU metrics for qemu-dbus-webrtc, from the kernel's performance counters"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+libc.workspace = true
+prometheus-client.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
