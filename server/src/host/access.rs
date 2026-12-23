@@ -6,7 +6,8 @@
 //! `qemu-dbus-webrtc hash-password` makes them, from passwords long and uncommon enough
 //! (`acceptable`). Failed sign-ins slow a user down, then disable it (`Throttle`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -14,6 +15,7 @@ use anyhow::{Result, bail};
 use argon2::password_hash::rand_core::OsRng;
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::{Algorithm, Argon2, Params, Version};
+use tokio::sync::oneshot;
 
 /// The VMs an account may open.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,6 +45,10 @@ impl Grant {
     }
 }
 
+/// The longest user name, in bytes: a sign-in with a longer one is refused unseen, as the names
+/// that fail are remembered (`Throttle`).
+pub const MAX_USER: usize = 255;
+
 /// A user, its password's Argon2id hash in the PHC format, the VMs it may open, and whether it
 /// may ask their power actions.
 #[derive(Debug, Clone)]
@@ -63,6 +69,9 @@ impl Account {
     pub fn new(user: String, hash: String, grant: Grant) -> Result<Self> {
         if user.is_empty() {
             bail!("an empty user");
+        }
+        if user.len() > MAX_USER {
+            bail!("a user of {} bytes: {MAX_USER} at most", user.len());
         }
         if PasswordHash::new(&hash).is_err() {
             bail!(
@@ -303,9 +312,137 @@ pub fn hash(password: &str) -> Result<String> {
         .to_string())
 }
 
+/// How many password checks run at once: each takes 64 MiB and a CPU for a while (Argon2).
+const CHECKS_AT_ONCE: usize = 2;
+/// The sign-ins that wait for their check, at most. Past this, one gives way: the last of the
+/// source that has the most, or the new one.
+const MAX_WAITING: usize = 64;
+
+/// The turns to check a password: a few at once, and a bounded queue. The turns go round the
+/// sources (`source`), so that a flood from one holds up its own sign-ins, not the others'.
+/// Behind a reverse proxy, all the clients are one source.
+#[derive(Debug, Default)]
+pub struct Checks {
+    queue: Mutex<Queue>,
+}
+
+#[derive(Debug, Default)]
+struct Queue {
+    running: usize,
+    /// The sources with sign-ins that wait, the next to have a turn first, and their sign-ins,
+    /// in order: never an empty list.
+    sources: VecDeque<(IpAddr, VecDeque<oneshot::Sender<Turn>>)>,
+}
+
+/// A turn to check a password: the next sign-in has it when this is dropped.
+#[derive(Debug)]
+pub struct Turn {
+    checks: Arc<Checks>,
+}
+
+impl Checks {
+    /// A turn for a sign-in from `peer`, once it comes; none when too many wait.
+    pub async fn turn(self: &Arc<Self>, peer: IpAddr) -> Option<Turn> {
+        let turn = {
+            let mut queue = self.lock();
+            if queue.running < CHECKS_AT_ONCE {
+                queue.running += 1;
+                return Some(Turn {
+                    checks: self.clone(),
+                });
+            }
+            queue.wait(source(peer))?
+        };
+        // An error: it gave way to another.
+        turn.await.ok()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Queue> {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// How many checks run.
+    #[cfg(test)]
+    pub fn running(&self) -> usize {
+        self.lock().running
+    }
+}
+
+impl Queue {
+    /// A place for a sign-in from `source`: none when too many wait, unless another source has
+    /// more of them, by two at least (one less for it leaves it no worse off than this one).
+    fn wait(&mut self, source: IpAddr) -> Option<oneshot::Receiver<Turn>> {
+        // Those dropped while they waited.
+        for (_, waiting) in &mut self.sources {
+            waiting.retain(|turn| !turn.is_closed());
+        }
+        self.sources.retain(|(_, waiting)| !waiting.is_empty());
+        let own = self.sources.iter().position(|(s, _)| *s == source);
+        if self.sources.iter().map(|(_, w)| w.len()).sum::<usize>() >= MAX_WAITING {
+            let own = own.map_or(0, |i| self.sources[i].1.len());
+            let (_, most) = self.sources.iter_mut().max_by_key(|(_, w)| w.len())?;
+            if most.len() < own + 2 {
+                return None;
+            }
+            most.pop_back();
+        }
+        let (turn, given) = oneshot::channel();
+        match own {
+            Some(i) => self.sources[i].1.push_back(turn),
+            None => self.sources.push_back((source, VecDeque::from([turn]))),
+        }
+        Some(given)
+    }
+
+    /// The next sign-in to have a turn: the first of the next source, which goes last.
+    fn next(&mut self) -> Option<oneshot::Sender<Turn>> {
+        let (source, mut waiting) = self.sources.pop_front()?;
+        let next = waiting.pop_front();
+        if !waiting.is_empty() {
+            self.sources.push_back((source, waiting));
+        }
+        next
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        loop {
+            let next = {
+                let mut queue = self.checks.lock();
+                let next = queue.next();
+                if next.is_none() {
+                    queue.running -= 1;
+                }
+                next
+            };
+            // Given with the queue unlocked: a turn no one takes is dropped, and passes on.
+            match next {
+                None => return,
+                Some(next) if next.is_closed() => continue,
+                Some(next) => {
+                    let _ = next.send(Turn {
+                        checks: self.checks.clone(),
+                    });
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Whom an address counts for: itself, or in IPv6 its /48, the most one site has (RFC 6177).
+fn source(peer: IpAddr) -> IpAddr {
+    match peer.to_canonical() {
+        IpAddr::V6(v6) => Ipv6Addr::from_bits(v6.to_bits() >> 80 << 80).into(),
+        v4 => v4,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::sync::mpsc;
 
     fn account(user: &str, password: &str, vms: &[&str]) -> Account {
         let grant = Grant::new(vms.iter().map(|v| v.to_string()).collect()).unwrap();
@@ -339,6 +476,9 @@ mod tests {
         let grant = || Grant::All;
         assert!(Account::new("alice".into(), "secret".into(), grant()).is_err());
         assert!(Account::new(String::new(), hash("secret").unwrap(), grant()).is_err());
+        let named = |length| Account::new("a".repeat(length), hash("secret").unwrap(), grant());
+        assert!(named(MAX_USER).is_ok());
+        assert!(named(MAX_USER + 1).is_err());
         assert!(Accounts::new(Vec::new()).is_err());
         let twice = vec![account("alice", "a", &["*"]), account("alice", "b", &["x"])];
         assert!(Accounts::new(twice).is_err());
@@ -395,6 +535,109 @@ mod tests {
             assert!(accounts.check_at("bob", "x", start).is_none());
         }
         assert!(!accounts.throttle.lock().unwrap().allowed("bob", start));
+    }
+
+    fn address(i: u8) -> IpAddr {
+        IpAddr::from([192, 0, 2, i])
+    }
+
+    /// `count` sign-ins from `peer` that wait, each to give its name when it has its turn, and
+    /// ends at once; or "refused".
+    async fn sign_ins(
+        checks: &Arc<Checks>,
+        peer: IpAddr,
+        name: &'static str,
+        count: usize,
+        told: &mpsc::UnboundedSender<String>,
+    ) {
+        for _ in 0..count {
+            let (checks, told) = (checks.clone(), told.clone());
+            tokio::spawn(async move {
+                let turn = checks.turn(peer).await;
+                let _ = told.send(match turn {
+                    Some(_) => name.to_owned(),
+                    None => format!("{name} refused"),
+                });
+            });
+            tokio::task::yield_now().await;
+        }
+    }
+
+    async fn all_turns(checks: &Arc<Checks>) -> Vec<Turn> {
+        let mut turns = Vec::new();
+        for _ in 0..CHECKS_AT_ONCE {
+            turns.push(checks.turn(address(250)).await.unwrap());
+        }
+        turns
+    }
+
+    /// A flood from one address is bounded, and does not hold up another's sign-in: it has a
+    /// place though the queue is full, and its turn comes among the first.
+    #[tokio::test]
+    async fn a_flood_holds_up_its_own_sign_ins() {
+        let checks = Arc::new(Checks::default());
+        let turns = all_turns(&checks).await;
+        let (told_tx, mut told) = mpsc::unbounded_channel();
+        sign_ins(&checks, address(1), "flood", MAX_WAITING + 10, &told_tx).await;
+        for _ in 0..10 {
+            assert_eq!(told.recv().await.unwrap(), "flood refused");
+        }
+        sign_ins(&checks, address(2), "user", 1, &told_tx).await;
+        assert_eq!(told.recv().await.unwrap(), "flood refused", "gives way");
+        assert!(told.try_recv().is_err());
+        assert_eq!(checks.running(), CHECKS_AT_ONCE);
+        drop(turns);
+        drop(told_tx);
+        let mut order = Vec::new();
+        while let Some(name) = told.recv().await {
+            order.push(name);
+        }
+        assert_eq!(order.len(), MAX_WAITING);
+        let user = order.iter().position(|name| name == "user").unwrap();
+        assert!(user <= CHECKS_AT_ONCE, "turn {user}");
+        assert_eq!(checks.running(), 0);
+        assert!(checks.lock().sources.is_empty());
+    }
+
+    /// Sources with as many sign-ins each keep them: a new one does not drive out another.
+    #[tokio::test]
+    async fn no_sign_in_drives_out_its_equal() {
+        let checks = Arc::new(Checks::default());
+        let turns = all_turns(&checks).await;
+        let (told_tx, mut told) = mpsc::unbounded_channel();
+        for i in 0..MAX_WAITING as u8 {
+            sign_ins(&checks, address(i), "first", 1, &told_tx).await;
+        }
+        sign_ins(&checks, address(200), "late", 1, &told_tx).await;
+        assert_eq!(told.recv().await.unwrap(), "late refused");
+        assert!(told.try_recv().is_err());
+        drop(turns);
+    }
+
+    /// A sign-in dropped while it waits, or as its turn comes, leaves the turn to the next.
+    #[tokio::test]
+    async fn a_dropped_sign_in_passes_its_turn() {
+        let checks = Arc::new(Checks::default());
+        let turns = all_turns(&checks).await;
+        let mut waiting: Vec<_> = (0..3).map(|_| Box::pin(checks.turn(address(1)))).collect();
+        for turn in &mut waiting {
+            assert!(futures_util::poll!(turn).is_pending());
+        }
+        let last = waiting.pop().unwrap();
+        // One dropped before, one once its turn was given.
+        drop(waiting.remove(0));
+        drop(turns);
+        drop(waiting);
+        assert!(last.await.is_some());
+        assert_eq!(checks.running(), 0);
+    }
+
+    #[test]
+    fn whom_an_address_counts_for() {
+        let of = |address: &str| source(address.parse().unwrap()).to_string();
+        assert_eq!(of("192.0.2.7"), "192.0.2.7");
+        assert_eq!(of("::ffff:192.0.2.7"), "192.0.2.7");
+        assert_eq!(of("2001:db8:1:2:3:4:5:6"), "2001:db8:1::");
     }
 
     #[test]

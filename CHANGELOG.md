@@ -24,6 +24,17 @@ What each release brings. The packages are on the
 
 ### Fixed
 
+- **A client can no longer fill the server's memory before it signs in.** A WebSocket took
+  messages of 64 MiB, held without limit the answers to a client that did not read them, and a
+  refused user name was remembered whatever its length. Messages are now limited to 1 MiB, as
+  through the broker, and user names to 255 bytes.
+- **A flood of sign-ins from one address no longer holds up the others.** The password checks were
+  first come, first served, without limit. The addresses now take turns, and at most 64 sign-ins
+  wait. `qdw_auth_busy_total` counts those refused. Behind a reverse proxy, which gives all the
+  users one address, limit the rate of sign-ins there.
+- **The guest can no longer make up the type of its clipboard's data.** It went with every 60 KiB
+  of the data, whatever its length: some 100 MB could become tens of GB in the server. Only the
+  types asked for are taken.
 - **Renewing the host's certificate no longer ends the sessions a broker relays.** The host left
   its connection as soon as the renewal was due, which ended them all, and, while the renewal
   failed, again every minute until it succeeded or the certificate ended. It now renews beside

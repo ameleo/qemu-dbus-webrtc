@@ -42,24 +42,26 @@ const SHARED: [(&str, &str); 3] = [
 
 /// The agent's types, as the viewers know them.
 fn from_agent(mimes: &[String]) -> Vec<String> {
-    let known = |m: &String| {
-        SHARED
-            .iter()
-            .find(|(a, _)| a == m)
-            .map(|(_, ours)| ours.to_string())
-    };
-    mimes.iter().filter_map(known).collect()
+    known(mimes, SHARED)
 }
 
 /// The viewers' types, as the agent knows them.
 fn to_agent(mimes: &[String]) -> Vec<String> {
-    let known = |m: &String| {
-        SHARED
-            .iter()
-            .find(|(_, o)| o == m)
-            .map(|(agent, _)| agent.to_string())
-    };
-    mimes.iter().filter_map(known).collect()
+    known(mimes, SHARED.map(|(agent, ours)| (ours, agent)))
+}
+
+/// Those of `mimes` that `types` knows, as it translates them: in their order, each once, so
+/// that a list is never longer than ours.
+fn known(mimes: &[String], types: [(&str, &str); 3]) -> Vec<String> {
+    let mut known: Vec<String> = Vec::new();
+    for mime in mimes {
+        if let Some((_, to)) = types.iter().find(|(from, _)| from == mime)
+            && !known.iter().any(|k| k == to)
+        {
+            known.push(to.to_string());
+        }
+    }
+    known
 }
 
 /// The guest agent's clipboard interfaces, while it is connected.
@@ -864,7 +866,21 @@ impl ViewerClipboard {
 
 /// The guest clipboard's data, in the first of `mimes` (ours) it holds, as the viewers take it.
 async fn guest_data(agent: &Agent, mimes: &[String]) -> Option<(String, Vec<u8>)> {
-    let (mime, data) = agent.clipboard.request(to_agent(mimes)).await.ok()?;
+    let asked = to_agent(mimes);
+    let (mime, data) = agent.clipboard.request(asked.clone()).await.ok()?;
+    viewer_data(&asked, mime, data)
+}
+
+/// The agent's answer to a request for one of `asked`, as the viewers take it. Its type goes
+/// with every chunk of the data: one that was not asked is refused, whatever its length.
+fn viewer_data(asked: &[String], mime: String, data: Vec<u8>) -> Option<(String, Vec<u8>)> {
+    if !asked.contains(&mime) {
+        warn!(
+            length = mime.len(),
+            "guest clipboard data refused: not of a type asked"
+        );
+        return None;
+    }
     if data.len() > MAX_CLIPBOARD {
         return None;
     }
@@ -1173,6 +1189,24 @@ mod tests {
         ];
         assert_eq!(to_agent(&ours), [mime::FILE_LIST, mime::TEXT]);
         assert_eq!(from_agent(&to_agent(&ours)), [FILE_LIST_MIME, mime::TEXT]);
+        // Each once, however many times the other side says it.
+        let many = vec![mime::PNG.to_string(); 1000];
+        assert_eq!(from_agent(&many), [mime::PNG]);
+        assert_eq!(to_agent(&many), [mime::PNG]);
+    }
+
+    /// The guest's data goes in a type that was asked, never one the agent makes up: it is
+    /// repeated in every chunk.
+    #[test]
+    fn data_of_a_type_asked_only() {
+        let asked = [mime::TEXT.to_string()];
+        let answer = |mime: &str| viewer_data(&asked, mime.to_owned(), b"hi".to_vec());
+        assert_eq!(answer(mime::TEXT), Some((mime::TEXT.into(), b"hi".into())));
+        assert_eq!(answer(mime::PNG), None);
+        assert_eq!(answer(&"x".repeat(1 << 20)), None);
+        assert_eq!(answer(""), None);
+        let long = vec![0; MAX_CLIPBOARD + 1];
+        assert_eq!(viewer_data(&asked, mime::TEXT.into(), long), None);
     }
 
     /// The guest reads files by their index in the list it got, mapped to the viewer's, and a
