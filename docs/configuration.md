@@ -295,6 +295,21 @@ HEVC streams are at most at level 6.2, which allows 4,278,190,080 luma samples a
 beyond it, and the encoder refuses it, so that screen shows nothing. 3440x1440 and 3840x2160 stay
 within it up to 240.
 
-The encoder must keep up. Measured on an Arc A380, HEVC 4:4:4 at 3440x1440 and 120 Hz: the guest
-drew 117 to 120 frames a second, and some 111 were encoded, at 8 ms each, against 8.3 ms a frame
-has at that rate.
+**120 is the recommended maximum.** Higher values are supported, but rarely worth their cost:
+
+- A client's monitor shows no more frames than its refresh rate. The others still take guest, GPU
+  and network time: set the frame rate to that of the fastest monitors in use.
+- The encoder must keep up. When it does not, the frames it has no time for are skipped and the
+  latest one is encoded.
+
+Measured on an Arc A380, with a WebGL animation in a Linux guest on virgl:
+
+| Screen | `framerate` | Format | Drawn by the guest | Sent |
+|---|---|---|---|---|
+| 3440x1440 | 120 | AV1 4:2:0 | 120 fps | 120 fps |
+| 3308x1302 | 240 | AV1 4:2:0 | 190 to 240 fps | about 170 fps |
+| 3308x1302 | 240 | HEVC 4:2:0 | 190 to 240 fps | about 165 fps |
+
+A frame takes about 6 ms at these sizes, of the 8.3 ms it has at 120 fps and the 4.2 ms at 240.
+Smaller screens go higher: 1718x1304 reached 240 fps in AV1. HEVC 4:4:4 takes more, 8 ms a frame at
+3440x1440, which leaves little margin at 120.

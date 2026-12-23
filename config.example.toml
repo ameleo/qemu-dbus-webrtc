@@ -117,7 +117,8 @@ chroma = "420"
 # encoder.
 software = false
 # The most frames a second each screen sends, from 1 to 240, and the refresh rate its guest
-# screen is asked for (with QEMU's org.qemu.Display1.UIInfo). Default: 60.
+# screen is asked for (with QEMU's org.qemu.Display1.UIInfo). Default: 60. Recommended: 120 at
+# most, and no more than the clients' monitors show.
 framerate = 60
 
 [bitrate]
