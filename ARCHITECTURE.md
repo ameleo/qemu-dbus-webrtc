@@ -203,8 +203,8 @@ defined by the audit field dictionary, `?` when unknown.
 | | `consent` | A shadow client the guest's side did not let watch: no agent to ask, or its user said no, did not answer, or could not (nobody signed in, the session locked) |
 | `USER_LOGIN` | `login`, `shadow` | A session starts: for a shadow client, once the guest's user agreed |
 | `USER_LOGOUT` | `login`, `shadow` | The session ends, however it ends: a guard sends it when dropped |
-| `USER_DEVICE` | `usb-attach` | A client's USB device attached to the VM, or refused (`res=failed`): `device` is what the client says of it (vendor and product ids, name), `resrc` the slot it took, `?` when none |
-| | `usb-detach` | The device taken out: by the client, at the session's end, or when QEMU closed the slot |
+| `USER_DEVICE` | `usb-attach` | A client's USB device attached to the VM, or refused (`res=failed`): `device` is what the client says of it (vendor and product ids, name), `resrc` the slot it took, `?` when none. For a camera or a printer, the ids are the emulated device's |
+| | `usb-detach` | The device taken out: by the client, at the session's end, or when QEMU closed the slot. A camera kept in the guest after its session (see [Cameras](#cameras)) is taken out later, under the session that attached it, even if a later session of the same user took it back |
 
 `USER_ACCT` comes after the sign-in when the server has accounts. A shadow client that leaves
 before the guest's user answers is not refused: nothing is recorded. `vm` is the name the client
@@ -769,9 +769,10 @@ A camera whose client went away stays in the guest for 30 seconds: an applicatio
 sees a pause rather than an unplugged camera if the same user comes back with it.
 
 The offer reserves four receive-only H.264 tracks for cameras, which the client turns to send in
-its answer. The client keeps the camera resolution from the first frame. Otherwise WebRTC would
-lower it while its bandwidth estimate ramps up, and the guest decoder, set up for the announced
-format, would reject the stream.
+its answer. A camera opened while four others stream waits its turn for a track. The client keeps
+the camera resolution from the first frame. Otherwise WebRTC would lower it while its bandwidth
+estimate ramps up, and the guest decoder, set up for the announced format, would reject the
+stream.
 
 ### USB
 

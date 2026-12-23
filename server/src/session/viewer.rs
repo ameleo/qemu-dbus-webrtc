@@ -20,7 +20,7 @@ use super::shared::{Request, Shared};
 use super::signalling::{Rights, Socket, close, receive, refuse, report_path, send};
 use crate::guest::clipboard::{ViewerClipboard, ViewerFollow};
 use crate::guest::consent::{Granted, GrantedView, Kind, Refused};
-use crate::guest::usb::{UsbFollow, ViewerUsb};
+use crate::guest::usb::{CameraCall, UsbFollow, ViewerUsb};
 use crate::guest::uvc;
 use crate::session::inbox;
 use crate::session::input::ViewerInput;
@@ -653,6 +653,22 @@ struct Follow {
     who: String,
 }
 
+/// Ask the client to stream camera `id` in `format` on the track of `mid`.
+fn start_camera(session: &Session, id: u32, format: u32, mid: String) {
+    info!(id, format, mid, "client camera asked to stream");
+    let start = CameraIn::Start(CameraStart { id, format, mid });
+    session.send(Channel::Camera, camera_message(start));
+}
+
+/// A camera's track may be free: the next camera that waits for one, if any, streams on it. No
+/// keyframe is asked for here: the request could reach the client before `CameraStart`, and bring
+/// one of the track's last camera. The device asks for its own while it has none.
+fn start_waiting_camera(session: &Session, usb: &mut ViewerUsb) {
+    if let Some((id, format, mid)) = usb.camera_next(&session.camera_mids()) {
+        start_camera(session, id, format, mid);
+    }
+}
+
 /// A message of the camera channel, for the client.
 fn camera_message(message: CameraIn) -> Vec<u8> {
     CameraMessage {
@@ -901,8 +917,13 @@ async fn run(
                             let controls = uvc::controls(&a.controls);
                             let error = usb.camera(a.id, a.name, sizes, controls).await.err().unwrap_or_default();
                             session.send(Channel::Camera, camera_message(CameraIn::Added(CameraAdded { id: a.id, error })));
+                            // One of this id that ended may have held a track.
+                            start_waiting_camera(session, usb);
                         }
-                        Ok(Some(CameraIn::Remove(r))) => usb.camera_removed(r.id),
+                        Ok(Some(CameraIn::Remove(r))) => {
+                            usb.camera_removed(r.id);
+                            start_waiting_camera(session, usb);
+                        }
                         Ok(Some(CameraIn::ControlValue(v))) => {
                             if let Some(value) = uvc::control_value(&v) {
                                 usb.camera_control(v.id, value);
@@ -1063,20 +1084,25 @@ async fn run(
                 None => session.send(Channel::Clipboard, message),
             },
             // What the guest asks of the client's cameras.
-            Some((id, call)) = follow.usb.camera_calls.recv() => match call {
+            Some(CameraCall { id, serial, call }) = follow.usb.camera_calls.recv() => match call {
+                // Of a camera the client took back or announced again since. The client stops all
+                // the same: what the guest asks of the new one comes after.
+                call if !usb.camera_current(id, serial) => {
+                    if matches!(call, uvc::Call::Stop) {
+                        session.send(Channel::Camera, camera_message(CameraIn::Stop(CameraStop { id })));
+                    }
+                }
                 uvc::Call::Start(format) => {
                     // Its track if it streams already (another format), a free one otherwise.
-                    match usb.camera_start(id, session.camera_mids()) {
-                        Some(mid) => {
-                            info!(id, format, mid, "client camera asked to stream");
-                            session.send(Channel::Camera, camera_message(CameraIn::Start(CameraStart { id, format, mid })));
-                        }
-                        None => warn!(id, "no free camera track"),
+                    match usb.camera_start(id, format, &session.camera_mids()) {
+                        Some(mid) => start_camera(session, id, format, mid),
+                        None => info!(id, "client camera waits for a free track"),
                     }
                 }
                 uvc::Call::Stop => {
                     usb.camera_stopped(id);
                     session.send(Channel::Camera, camera_message(CameraIn::Stop(CameraStop { id })));
+                    start_waiting_camera(session, usb);
                 }
                 uvc::Call::Keyframe => {
                     if let Some(mid) = usb.camera_mid(id) {

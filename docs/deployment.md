@@ -218,7 +218,7 @@ stamps each record with the process's real identity.
 | `USER_AUTH` | A password checked: `res=success` or `res=failed` |
 | `USER_ACCT` | A client refused a VM (`op=vm`), watching its session without the right to (`op=shadow`), or without its guest user's consent (`op=consent`): `res=failed` |
 | `USER_LOGIN`, `USER_LOGOUT` | A session's start and end: `op=login` for its user, `op=shadow` for a client watching it |
-| `USER_DEVICE` | A client's USB device attached to the VM (`op=usb-attach`, `res=failed` when refused) or taken out (`op=usb-detach`): `device` its vendor and product ids and name, as the client gives them, `resrc` the VM's slot |
+| `USER_DEVICE` | A client's USB device attached to the VM (`op=usb-attach`, `res=failed` when refused) or taken out (`op=usb-detach`): `device` its vendor and product ids and name, as the client gives them, `resrc` the VM's slot. Its cameras and printers too, with the ids of the emulated device; a camera the guest keeps for its client to come back is taken out after the session's end |
 
 Each record but `USER_AUTH` names the VM: `vm` its name, `uuid` its UUID, `?` when the server
 does not know it.

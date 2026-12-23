@@ -31,6 +31,9 @@ What each release brings. The packages are on the
 - **`[auth] method = "none"` with a user or a password is refused at start**, as is an account
   whose password hash is not a whole Argon2 one. The first ignored them and let anyone in; no
   password opened the second.
+- **A camera opened while four others stream starts once one of them stops.** It never did, until
+  the guest's application opened it again.
+- **The cameras are in the audit trail**, as the other USB devices and the printers are.
 - **The server no longer crashes as it stops while a camera is redirected.** It exited while the
   camera's decoder was still closing the GPU's driver. It now waits for the decoder.
 - **The guest reaches the client's scanner only, not the rest of its web server.** A request to
