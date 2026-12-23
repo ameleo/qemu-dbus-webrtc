@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use argon2::password_hash::rand_core::OsRng;
-use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, Salt, SaltString};
 use argon2::{Algorithm, Argon2, Params, Version};
 use tokio::sync::oneshot;
 
@@ -73,7 +73,7 @@ impl Account {
         if user.len() > MAX_USER {
             bail!("a user of {} bytes: {MAX_USER} at most", user.len());
         }
-        if PasswordHash::new(&hash).is_err() {
+        if !checkable(&hash) {
             bail!(
                 "the password of {user} is not an Argon2 hash: make one with \
                  `qemu-dbus-webrtc hash-password`"
@@ -87,6 +87,23 @@ impl Account {
             shadow: false,
         })
     }
+}
+
+/// Whether a password can be checked against `hash`: an Argon2 one with a whole salt, its result and
+/// parameters Argon2 takes. Another algorithm's, or a truncated one, would refuse every password.
+fn checkable(hash: &str) -> bool {
+    PasswordHash::new(hash).is_ok_and(|hash| {
+        Algorithm::try_from(hash.algorithm).is_ok()
+            && hash
+                .version
+                .is_none_or(|version| Version::try_from(version).is_ok())
+            && Params::try_from(&hash).is_ok()
+            && hash.salt.is_some_and(|salt| {
+                salt.decode_b64(&mut [0; Salt::MAX_LENGTH])
+                    .is_ok_and(|salt| salt.len() >= argon2::MIN_SALT_LEN)
+            })
+            && hash.hash.is_some()
+    })
 }
 
 /// The server's accounts.
@@ -480,6 +497,35 @@ mod tests {
     fn accounts_are_checked_at_start() {
         let grant = || Grant::All;
         assert!(Account::new("alice".into(), "secret".into(), grant()).is_err());
+        // Another algorithm's hash, one cut before its result, parameters Argon2 refuses.
+        let good = hash("secret").unwrap();
+        let cut = &good[..good.rfind('$').unwrap()];
+        for bad in [
+            "$pbkdf2-sha256$i=600000,l=32$c2FsdHNhbHQ$Zm9vYmFyZm9vYmFyZm9vYmFy",
+            cut,
+            &good.replace("m=65536", "m=1"),
+            // A salt of 4 bytes, and one that is not in base64.
+            "$argon2id$v=19$m=64,t=1,p=1$c2FsdA$Zm9vYmFyZm9vYmFyZm9vYmFy",
+            "$argon2id$v=19$m=64,t=1,p=1$salt.with-dots$Zm9vYmFyZm9vYmFyZm9vYmFy",
+        ] {
+            assert!(
+                Account::new("alice".into(), bad.into(), grant()).is_err(),
+                "{bad}"
+            );
+        }
+        // Argon2's other variants, and a hash without its version.
+        for algorithm in [Algorithm::Argon2i, Algorithm::Argon2d] {
+            let params = Params::new(64, 1, 1, None).unwrap();
+            let hash = Argon2::new(algorithm, Version::V0x13, params)
+                .hash_password(b"secret", &SaltString::generate(&mut OsRng))
+                .unwrap()
+                .to_string();
+            for hash in [hash.replace("$v=19", ""), hash] {
+                let account = Account::new("alice".into(), hash, grant()).unwrap();
+                let accounts = Accounts::new(vec![account]).unwrap();
+                assert!(accounts.check("alice", "secret").is_some());
+            }
+        }
         assert!(Account::new(String::new(), hash("secret").unwrap(), grant()).is_err());
         let named = |length| Account::new("a".repeat(length), hash("secret").unwrap(), grant());
         assert!(named(MAX_USER).is_ok());

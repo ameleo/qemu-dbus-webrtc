@@ -47,39 +47,62 @@ const MAX_MESSAGE: usize = 4096;
 pub struct SignedIn {
     pub user: String,
     pub expires: Instant,
+    /// Turns true when the user signs out: the consoles opened with this session end. Not when
+    /// the session only leaves the table, for another's place.
+    pub signed_out: watch::Receiver<bool>,
 }
+
+/// The sessions by the key of their cookie, each with what tells its consoles it is signed out.
+type Table = HashMap<[u8; 32], (SignedIn, watch::Sender<bool>)>;
 
 /// The signed-in sessions, by the SHA-256 of their cookie: the cookie itself is kept nowhere
 /// on the server. In memory: a restart signs everyone out.
 #[derive(Default)]
 pub struct Sessions {
-    sessions: Mutex<HashMap<[u8; 32], SignedIn>>,
+    sessions: Mutex<Table>,
 }
 
 impl Sessions {
-    /// A new session for `user`, for `lifetime`: its cookie's value, 256 random bits.
-    fn open(&self, user: &str, lifetime: Duration, now: Instant) -> anyhow::Result<String> {
+    /// A new session for `user`, for `lifetime`: its cookie's value, 256 random bits. It takes
+    /// the place of the one of the cookie `last`, which the browser replaces: signing out ends
+    /// the consoles of both. Those of another user, whom nobody could sign out any more, end now.
+    fn open(
+        &self,
+        user: &str,
+        lifetime: Duration,
+        now: Instant,
+        last: Option<&str>,
+    ) -> anyhow::Result<String> {
         let mut bytes = [0u8; 32];
         ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes)
             .map_err(|_| anyhow::anyhow!("no random bytes"))?;
         let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
         let mut sessions = self.lock();
-        sessions.retain(|_, session| session.expires > now);
+        sessions.retain(|_, (session, _)| session.expires > now);
         if sessions.len() >= MAX_SESSIONS
             && let Some(first) = sessions
                 .iter()
-                .min_by_key(|(_, session)| session.expires)
+                .min_by_key(|(_, (session, _))| session.expires)
                 .map(|(key, _)| *key)
         {
             sessions.remove(&first);
         }
-        sessions.insert(
-            key(&token),
-            SignedIn {
-                user: user.to_owned(),
-                expires: now + lifetime,
-            },
-        );
+        let last = last.and_then(|last| sessions.remove(&key(last)));
+        let sign_out = match last {
+            Some((last, sign_out)) if last.user == user => sign_out,
+            last => {
+                if let Some((_, sign_out)) = last {
+                    sign_out.send_replace(true);
+                }
+                watch::Sender::new(false)
+            }
+        };
+        let session = SignedIn {
+            user: user.to_owned(),
+            expires: now + lifetime,
+            signed_out: sign_out.subscribe(),
+        };
+        sessions.insert(key(&token), (session, sign_out));
         Ok(token)
     }
 
@@ -88,7 +111,7 @@ impl Sessions {
         let mut sessions = self.lock();
         let key = key(token);
         match sessions.get(&key) {
-            Some(session) if session.expires > now => Some(session.clone()),
+            Some((session, _)) if session.expires > now => Some(session.clone()),
             Some(_) => {
                 sessions.remove(&key);
                 None
@@ -102,11 +125,14 @@ impl Sessions {
         self.get(token, Instant::now())
     }
 
+    /// The user signs out of the session of the cookie `token`: its consoles end.
     fn close(&self, token: &str) {
-        self.lock().remove(&key(token));
+        if let Some((_, sign_out)) = self.lock().remove(&key(token)) {
+            sign_out.send_replace(true);
+        }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<[u8; 32], SignedIn>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Table> {
         self.sessions.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
@@ -251,7 +277,10 @@ pub(super) async fn login(
         }
     };
     let lifetime = accounts.session_lifetime;
-    match state.sessions.open(&account.user, lifetime, Instant::now()) {
+    match state
+        .sessions
+        .open(&account.user, lifetime, Instant::now(), token(&headers))
+    {
         Ok(token) => {
             info!(%peer, user = account.user, "portal: signed in");
             let mut response = (StatusCode::NO_CONTENT, api_headers()).into_response();
@@ -635,15 +664,32 @@ mod tests {
         let sessions = Sessions::default();
         let now = Instant::now();
         let hour = Duration::from_secs(3600);
-        let token = sessions.open("alice", hour, now).unwrap();
+        let token = sessions.open("alice", hour, now, None).unwrap();
         assert_eq!(token.len(), 43, "256 bits in base64");
         assert_eq!(sessions.get(&token, now).unwrap().user, "alice");
         assert!(sessions.get("another", now).is_none());
         assert!(sessions.get(&token, now + hour).is_none(), "expired");
         assert!(sessions.get(&token, now).is_none(), "and forgotten");
-        let token = sessions.open("alice", hour, now).unwrap();
+        let token = sessions.open("alice", hour, now, None).unwrap();
+        let other = sessions.open("alice", hour, now, None).unwrap();
+        let console = sessions.get(&token, now).unwrap();
+        let others = sessions.get(&other, now).unwrap();
         sessions.close(&token);
         assert!(sessions.get(&token, now).is_none());
+        assert!(*console.signed_out.borrow(), "its consoles end");
+        assert!(!*others.signed_out.borrow(), "not another session's");
+        // Signing in again in the same browser: one session, whose end is that of both's
+        // consoles. Another user's sign-in ends them.
+        let again = sessions.open("alice", hour, now, Some(&other)).unwrap();
+        assert!(sessions.get(&other, now).is_none());
+        assert!(!*others.signed_out.borrow());
+        sessions.close(&again);
+        assert!(*others.signed_out.borrow());
+        let token = sessions.open("alice", hour, now, None).unwrap();
+        let alice = sessions.get(&token, now).unwrap();
+        let token = sessions.open("bob", hour, now, Some(&token)).unwrap();
+        assert!(*alice.signed_out.borrow());
+        assert!(!*sessions.get(&token, now).unwrap().signed_out.borrow());
         // The cookie itself is kept nowhere.
         assert!(
             !sessions
@@ -657,13 +703,20 @@ mod tests {
     fn past_the_most_sessions_the_first_to_end_goes() {
         let sessions = Sessions::default();
         let now = Instant::now();
-        let first = sessions.open("a", Duration::from_secs(10), now).unwrap();
+        let first = sessions
+            .open("a", Duration::from_secs(10), now, None)
+            .unwrap();
         for _ in 1..MAX_SESSIONS {
-            sessions.open("b", Duration::from_secs(60), now).unwrap();
+            sessions
+                .open("b", Duration::from_secs(60), now, None)
+                .unwrap();
         }
-        assert!(sessions.get(&first, now).is_some());
-        sessions.open("c", Duration::from_secs(60), now).unwrap();
+        let evicted = sessions.get(&first, now).unwrap();
+        sessions
+            .open("c", Duration::from_secs(60), now, None)
+            .unwrap();
         assert!(sessions.get(&first, now).is_none());
+        assert!(!*evicted.signed_out.borrow(), "nobody signed out");
         assert_eq!(sessions.lock().len(), MAX_SESSIONS);
     }
 
