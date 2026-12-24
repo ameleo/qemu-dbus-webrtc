@@ -3,7 +3,12 @@
 What each release brings. The packages are on the
 [releases page](https://github.com/ameleo/qemu-dbus-webrtc/releases).
 
-## Unreleased
+## 0.12.0 — 2026-12-24
+
+A review of the whole server: what clients, guests and unauthenticated connections can make it
+hold is now bounded, and a host's certificate is renewed without ending sessions. An optional
+service gives the GPU's metrics, clients on the host's own network get a higher bitrate, and
+`--record` is removed.
 
 ### Added
 
