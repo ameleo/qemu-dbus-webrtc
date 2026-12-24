@@ -310,13 +310,13 @@ dependencies = [
  "cexpr",
  "clang-sys",
  "log",
- "prettyplease 0.3.0",
+ "prettyplease 0.2.37",
  "proc-macro2",
  "quote",
  "regex",
  "rustc-hash",
  "shlex",
- "syn 3.0.10",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -2313,12 +2313,17 @@ name = "qdw-screen"
 version = "0.12.0"
 dependencies = [
  "anyhow",
- "qdw-video",
+ "qdw-video 0.4.0",
  "qdw-video-software",
  "qdw-video-vaapi",
  "rustix",
  "tracing",
 ]
+
+[[package]]
+name = "qdw-video"
+version = "0.3.0"
+source = "git+https://github.com/ameleo/qdw-video?tag=v0.3.0#0da3227fb5bc509d09027967df3db2f7b20159df"
 
 [[package]]
 name = "qdw-video"
@@ -2332,17 +2337,17 @@ source = "git+https://github.com/ameleo/qdw-video?tag=v0.4.0#63728d5d3644088c03c
 dependencies = [
  "bindgen",
  "pkg-config",
- "qdw-video",
+ "qdw-video 0.4.0",
 ]
 
 [[package]]
 name = "qdw-video-vaapi"
-version = "0.4.0"
-source = "git+https://github.com/ameleo/qdw-video?tag=v0.4.0#63728d5d3644088c03cb9404402742f2e285b49a"
+version = "0.3.0"
+source = "git+https://github.com/ameleo/qdw-video?tag=v0.3.0#0da3227fb5bc509d09027967df3db2f7b20159df"
 dependencies = [
  "bindgen",
  "pkg-config",
- "qdw-video",
+ "qdw-video 0.3.0",
 ]
 
 [[package]]
@@ -2369,7 +2374,7 @@ dependencies = [
  "qdw-protocol",
  "qdw-qemu",
  "qdw-screen",
- "qdw-video",
+ "qdw-video 0.4.0",
  "qdw-video-vaapi",
  "qdw-web",
  "rcgen",
