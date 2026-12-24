@@ -3,6 +3,29 @@
 What each release brings. The packages are on the
 [releases page](https://github.com/ameleo/qemu-dbus-webrtc/releases).
 
+## 0.12.1 — 2026-12-24
+
+What a client's camera can make the server decode is now bounded. Hosts that offer cameras should
+update.
+
+### Security
+
+- **A client's camera can no longer fill the server's memory.** The server decodes the camera's
+  H.264 for the guest's NV12 format. A signed-in client could send one message of a few
+  kilobytes that decodes to hundreds of pictures, all held at once: 3.3 kB took 910 MiB. The
+  decoder (qdw-video 0.4.1) now takes one picture per access unit, and bounds its slices and its
+  parameter sets.
+- **A camera's stream can no longer change its format or its parameter sets behind the checks.**
+  Such a stream could hand the GPU's driver a slice past the end of its picture, or pictures in
+  a format the decoder was not set up for.
+
+### Fixed
+
+- **Some cameras' pictures come out without delay.** A stream that never reorders its pictures but
+  does not say so outright was held back by up to 16 pictures.
+- **A camera that changes its crop in mid-stream** no longer has its last pictures before the
+  change cut to the new size.
+
 ## 0.12.0 — 2026-12-24
 
 A review of the whole server: what clients, guests and unauthenticated connections can make it

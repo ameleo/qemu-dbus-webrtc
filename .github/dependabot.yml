@@ -8,3 +8,6 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    ignore:
+      # Updated by hand, the three together: Dependabot takes an older tag for the latest.
+      - dependency-name: "qdw-video*"

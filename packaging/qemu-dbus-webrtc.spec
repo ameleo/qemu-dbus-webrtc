@@ -4,7 +4,7 @@
 # the CI's container has the network. The tarball's top directory is %{name}-%{version}.
 
 Name:           qemu-dbus-webrtc
-Version:        0.12.0
+Version:        0.12.1
 Release:        1%{?dist}
 Summary:        WebRTC console for QEMU virtual machines
 License:        MPL-2.0
@@ -185,6 +185,9 @@ install -D -m 0644 packaging/selinux/qemu-dbus-webrtc.if %{buildroot}%{_datadir}
 %{_datadir}/selinux/devel/include/distributed/qemu-dbus-webrtc.if
 
 %changelog
+* Thu Dec 24 2026 Mickaël Bourneuf <mickael.bourneuf@ameleo.fr> - 0.12.1-1
+- Bounds on what a client's camera makes the server decode and hold
+
 * Thu Dec 24 2026 Mickaël Bourneuf <mickael.bourneuf@ameleo.fr> - 0.12.0-1
 - New subpackage gpu-metrics: the GPU's metrics, from an optional service
 - --record and [video] record are removed: a configuration that has one is refused

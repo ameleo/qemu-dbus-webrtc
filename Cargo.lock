@@ -2229,7 +2229,7 @@ dependencies = [
 
 [[package]]
 name = "qdw-adapter"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "futures-util",
  "serde",
@@ -2240,7 +2240,7 @@ dependencies = [
 
 [[package]]
 name = "qdw-adapter-libvirt"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -2253,14 +2253,14 @@ dependencies = [
 
 [[package]]
 name = "qdw-agent-protocol"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "zbus",
 ]
 
 [[package]]
 name = "qdw-audio"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "anyhow",
  "bindgen",
@@ -2271,7 +2271,7 @@ dependencies = [
 
 [[package]]
 name = "qdw-gpu-metrics"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "anyhow",
  "libc",
@@ -2282,7 +2282,7 @@ dependencies = [
 
 [[package]]
 name = "qdw-protocol"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "prost",
  "prost-build",
@@ -2296,7 +2296,7 @@ dependencies = [
 
 [[package]]
 name = "qdw-qemu"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -2310,7 +2310,7 @@ dependencies = [
 
 [[package]]
 name = "qdw-screen"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "anyhow",
  "qdw-video",
@@ -2322,13 +2322,13 @@ dependencies = [
 
 [[package]]
 name = "qdw-video"
-version = "0.4.0"
-source = "git+https://github.com/ameleo/qdw-video?tag=v0.4.0#63728d5d3644088c03cb9404402742f2e285b49a"
+version = "0.4.1"
+source = "git+https://github.com/ameleo/qdw-video?tag=v0.4.1#9993aa4ac7f65b12a12d40bc9566c97e91fdb811"
 
 [[package]]
 name = "qdw-video-software"
-version = "0.4.0"
-source = "git+https://github.com/ameleo/qdw-video?tag=v0.4.0#63728d5d3644088c03cb9404402742f2e285b49a"
+version = "0.4.1"
+source = "git+https://github.com/ameleo/qdw-video?tag=v0.4.1#9993aa4ac7f65b12a12d40bc9566c97e91fdb811"
 dependencies = [
  "bindgen",
  "pkg-config",
@@ -2337,8 +2337,8 @@ dependencies = [
 
 [[package]]
 name = "qdw-video-vaapi"
-version = "0.4.0"
-source = "git+https://github.com/ameleo/qdw-video?tag=v0.4.0#63728d5d3644088c03cb9404402742f2e285b49a"
+version = "0.4.1"
+source = "git+https://github.com/ameleo/qdw-video?tag=v0.4.1#9993aa4ac7f65b12a12d40bc9566c97e91fdb811"
 dependencies = [
  "bindgen",
  "pkg-config",
@@ -2352,7 +2352,7 @@ source = "git+https://github.com/ameleo/qdw-web?tag=v0.3.0#a960e686c8f43c5da5b43
 
 [[package]]
 name = "qemu-dbus-webrtc"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "anyhow",
  "argon2",
