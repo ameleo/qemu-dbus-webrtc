@@ -3,6 +3,51 @@
 What each release brings. The packages are on the
 [releases page](https://github.com/ameleo/qemu-dbus-webrtc/releases).
 
+## Unreleased
+
+### Added
+
+- **A broker can limit what a session exchanges** between the client and the VM: the clipboard and
+  its files, each way, printing, scanning, USB devices (none, security keys only, all), cameras
+  and the microphone. The host enforces it and tells the client. Nothing changes with a broker
+  that does not send these rights, nor without a broker. See
+  [ARCHITECTURE.md](ARCHITECTURE.md#connection-broker).
+
+### Security
+
+- **The HTTPS server chooses the cipher suite**, AES-256-GCM first, instead of following the
+  client's order, and resumes no TLS session: every connection makes a new key exchange.
+
+## 0.12.2 — 2026-12-27
+
+The packaged service is more confined, and what a release holds can be checked. The server itself
+does not change.
+
+### Added
+
+- **Signed packages.** The RPMs are signed, and the release carries the public key.
+  [deployment.md](docs/deployment.md) says how to check them.
+- **Provenance and SBOMs.** GitHub attests which workflow and commit built each package, and each
+  release lists its programs' Rust dependencies (CycloneDX).
+
+### Security
+
+- **No core dump of the service is kept.** When the service crashed, systemd could keep a copy of
+  its memory, which can hold passwords, keys and pictures of the users' screens. Delete those of
+  earlier versions, if any, from `/var/lib/systemd/coredump`.
+- **The service opens the GPUs and the TPM only.** Its unit refuses the host's other devices, and
+  hides the other accounts' processes from it.
+
+### Changed
+
+- A `[broker] tpm` that names another device than `/dev/tpmrm0` now needs a drop-in of the unit
+  with its `DeviceAllow=`.
+
+### Documentation
+
+- What a guest reaches through QEMU's user-mode network, `SocketBindDeny=tcp` for hosts behind a
+  broker, and a longer security standards page.
+
 ## 0.12.1 — 2026-12-24
 
 What a client's camera can make the server decode is now bounded. Hosts that offer cameras should

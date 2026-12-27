@@ -19,6 +19,7 @@ use crate::config::Auth;
 use crate::guest::agent;
 use crate::host::access::{Checks, MAX_USER};
 use crate::host::audit;
+use crate::host::exchanges::Exchanges;
 use crate::vms::Vms;
 use str0m::CandidateKind;
 
@@ -29,6 +30,8 @@ pub(crate) struct Rights {
     pub(crate) power: bool,
     /// Watch the VM's session, with its guest user's consent.
     pub(crate) may_shadow: bool,
+    /// What it may exchange with the VM; nothing for a shadow client, whatever this says.
+    pub(crate) exchanges: Exchanges,
     /// Its user's name, which the guest's user is shown when asked.
     pub(crate) who: String,
 }
@@ -74,6 +77,8 @@ pub enum Admission<'a> {
         power: bool,
         /// The user may watch the VM's session, with its guest user's consent.
         may_shadow: bool,
+        /// What the session may exchange, as the broker says.
+        exchanges: Exchanges,
     },
 }
 
@@ -113,12 +118,22 @@ pub async fn open(
             shadow: view_only,
             power,
             may_shadow,
+            exchanges,
         } => {
             shadow |= view_only;
-            info!(id, user, shadow, power, may_shadow, "relayed by the broker");
+            info!(
+                id,
+                user,
+                shadow,
+                power,
+                may_shadow,
+                ?exchanges,
+                "relayed by the broker"
+            );
             let rights = Rights {
                 power,
                 may_shadow,
+                exchanges,
                 who: user,
             };
             (
@@ -135,7 +150,10 @@ pub async fn open(
             ..
         } => (
             crate::host::access::Grant::All,
-            Rights::default(),
+            Rights {
+                exchanges: Exchanges::ALL,
+                ..Rights::default()
+            },
             String::new(),
             Some(peer),
             None,
@@ -188,6 +206,7 @@ pub async fn open(
             let rights = Rights {
                 power: account.power,
                 may_shadow: account.shadow,
+                exchanges: Exchanges::ALL,
                 who: account.user.clone(),
             };
             (

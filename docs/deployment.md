@@ -57,6 +57,27 @@ service refuses to start until each one is a real hash or removed.
    systemctl enable --now qdw-gpu-metrics.socket
    ```
 
+**Checking the packages.** The RPMs are signed from 0.12.2 on. Import the key once, then
+check the packages before installing them; each line must end with `digests signatures OK`
+(`LC_ALL=C` keeps the messages in English, whatever the system's language):
+
+```
+rpm --import https://raw.githubusercontent.com/ameleo/qemu-dbus-webrtc/main/packaging/signing/RPM-GPG-KEY-qemu-dbus-webrtc
+LC_ALL=C rpmkeys --checksig qemu-dbus-webrtc*.rpm
+```
+
+The key's fingerprint is `9C7A 62A1 4505 EC7F F818 ADA3 7B84 EE4C 0C30 F9FF`. `digests OK` alone means that the package is not signed.
+
+With the GitHub CLI, a package can also be traced to the workflow and the commit that built it:
+
+```
+gh attestation verify qemu-dbus-webrtc-<version>-1.el10.x86_64.rpm --repo ameleo/qemu-dbus-webrtc
+```
+
+Each release also lists what its programs are made of (SBOM, CycloneDX): one `.cdx.json` file for
+each, with its Rust dependencies. The system libraries they load are the RPM's own dependencies
+(`rpm -qp --requires`).
+
 For libvirt VMs, libvirt must let the service's account onto each VM's private display bus,
 which stock libvirt keeps to the QEMU user and root. Rebuild libvirt with the patch in
 [packaging/libvirt](../packaging/libvirt), then add to `/etc/libvirt/qemu.conf`:
@@ -72,6 +93,43 @@ protection of its own account.
 For VMs reached through their QMP socket (an adapter's `qmp` display, or
 `[[vm]] qmp`), the socket must be writable by the service user, as `connect()` requires write
 access.
+
+**The devices it may open.** The unit lets the service open the GPUs' nodes (`/dev/dri`) and the
+TPM `/dev/tpmrm0`, nothing else. A `[broker] tpm` that names another device needs a drop-in
+(`systemctl edit qemu-dbus-webrtc`) with its `DeviceAllow=`.
+
+**Behind a broker, no TCP port.** The host then connects to the broker and accepts no TCP
+connection. A drop-in can hold it to that:
+
+```
+[Service]
+SocketBindDeny=tcp
+```
+
+Leave it out if the server listens itself, for its own page or for its metrics.
+
+**No core dump.** If the service crashes, systemd logs the crash but keeps no copy of its memory,
+which can hold passwords, keys and pictures of the users' screens. To analyse a crash that comes
+back, allow core dumps for a while with a drop-in, on a host without real users if possible:
+
+```
+[Service]
+LimitCORE=infinity
+```
+
+`coredumpctl info qemu-dbus-webrtc` then shows the crash. Once done, remove the drop-in, restart
+the service and delete its files from `/var/lib/systemd/coredump`.
+
+## The VMs' network
+
+The console does not use the VMs' network: any setup works, and the choice is yours. One thing to
+know about QEMU's user-mode network (libvirt's `<interface type='user'>`, QEMU's `-netdev user`):
+QEMU opens the guest's connections itself, as a process of the host. By default, the guest then:
+
+- reaches the services that listen on the host's loopback only, at `10.0.2.2` (a database on
+  `127.0.0.1`, for example);
+- reaches the local network from the host's address: the host's firewall sees these connections
+  as the host's own.
 
 ## SELinux
 
@@ -140,6 +198,12 @@ journal, `dbus-daemon`).
 them, the service's group reads them. A host behind a broker has none (the broker refuses them).
 The service picks up a renewed certificate on `systemctl restart qemu-dbus-webrtc`. Connected clients reconnect by themselves after the
 restart, to a guest session locked as on any departure.
+
+**HTTPS only (HSTS).** The server tells browsers to reach its host name in HTTPS only, for a year
+after each visit. Browsers apply this to every port of that name, and no longer let users pass a
+certificate error on it. So give the server a name of its own if the same name also serves plain
+HTTP pages, and renew the certificate before it expires. Subdomains are not affected, and browsers
+ignore it for an IP address or a certificate they do not trust.
 
 **Sealing the key to the TPM.** With a TPM 2.0, the key can be sealed to the machine, so that a
 copy of the disk or a backup does not expose it:

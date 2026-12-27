@@ -1493,15 +1493,6 @@ dependencies = [
 
 [[package]]
 name = "itertools"
-version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "413ee7dfc52ee1a4949ceeb7dbc8a33f2d6c088194d9f922fb8318faf1f01186"
-dependencies = [
- "either",
-]
-
-[[package]]
-name = "itertools"
 version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8b4baf93f58d4425749ca49a51c50ebab072c5df6994d08fed93541c331481dc"
@@ -1544,9 +1535,9 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "libc"
-version = "0.2.191"
+version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "libloading"
@@ -2154,7 +2145,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6e4d69d0fa3e7f6f9cf6b53a0e83e4fc99ba3586f65ce166cff30bd13bb4ad2"
 dependencies = [
  "heck",
- "itertools 0.13.0",
+ "itertools",
  "log",
  "multimap",
  "petgraph",
@@ -2173,7 +2164,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.13.0",
+ "itertools",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -2229,7 +2220,7 @@ dependencies = [
 
 [[package]]
 name = "qdw-adapter"
-version = "0.12.1"
+version = "0.12.2"
 dependencies = [
  "futures-util",
  "serde",
@@ -2240,7 +2231,7 @@ dependencies = [
 
 [[package]]
 name = "qdw-adapter-libvirt"
-version = "0.12.1"
+version = "0.12.2"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -2253,14 +2244,14 @@ dependencies = [
 
 [[package]]
 name = "qdw-agent-protocol"
-version = "0.12.1"
+version = "0.12.2"
 dependencies = [
  "zbus",
 ]
 
 [[package]]
 name = "qdw-audio"
-version = "0.12.1"
+version = "0.12.2"
 dependencies = [
  "anyhow",
  "bindgen",
@@ -2271,7 +2262,7 @@ dependencies = [
 
 [[package]]
 name = "qdw-gpu-metrics"
-version = "0.12.1"
+version = "0.12.2"
 dependencies = [
  "anyhow",
  "libc",
@@ -2282,7 +2273,7 @@ dependencies = [
 
 [[package]]
 name = "qdw-protocol"
-version = "0.12.1"
+version = "0.12.2"
 dependencies = [
  "prost",
  "prost-build",
@@ -2296,7 +2287,7 @@ dependencies = [
 
 [[package]]
 name = "qdw-qemu"
-version = "0.12.1"
+version = "0.12.2"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -2310,7 +2301,7 @@ dependencies = [
 
 [[package]]
 name = "qdw-screen"
-version = "0.12.1"
+version = "0.12.2"
 dependencies = [
  "anyhow",
  "qdw-video",
@@ -2352,7 +2343,7 @@ source = "git+https://github.com/ameleo/qdw-web?tag=v0.3.0#a960e686c8f43c5da5b43
 
 [[package]]
 name = "qemu-dbus-webrtc"
-version = "0.12.1"
+version = "0.12.2"
 dependencies = [
  "anyhow",
  "argon2",
@@ -2477,9 +2468,9 @@ checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
 
 [[package]]
 name = "rcgen"
-version = "0.14.11"
+version = "0.14.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83cc7c8e8367375810f3aaec74e67c1eeecbd2a32efabeaaa7fd210dc61f0ceb"
+checksum = "583c44c2a24fa99b42f798a62fb22a13ec819d1d381d58a424453ebfda8e724e"
 dependencies = [
  "aws-lc-rs",
  "pem",
@@ -2688,9 +2679,9 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.23.48"
+version = "0.23.49"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "86c8de8f13bac4bb046743409c751e2343621c0293a805c143ede57c5c95c3f8"
+checksum = "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
 dependencies = [
  "aws-lc-rs",
  "log",
@@ -3158,7 +3149,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.52.0",
@@ -3480,9 +3471,9 @@ checksum = "8df9b6e13f2d32c91b9bd719c00d1958837bc7dec474d94952798cc8e69eeec3"
 
 [[package]]
 name = "tracing"
-version = "0.1.44"
+version = "0.1.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63e71662fa4b2a2c3a26f570f037eb95bb1f85397f3cd8076caed2f026a6d100"
+checksum = "9261c4c33832b1ab2d4467efefbcb48b616461db0bc85dbbb398ef8058d71e77"
 dependencies = [
  "log",
  "pin-project-lite",
@@ -3492,13 +3483,13 @@ dependencies = [
 
 [[package]]
 name = "tracing-attributes"
-version = "0.1.31"
+version = "0.1.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7490cfa5ec963746568740651ac6781f701c9c5ea257c58e057f3ba8cf69e8da"
+checksum = "a1bf18edb3c3149ac77584ae2b04ad490ff938f9acf35a61296cf105509fef64"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -4218,7 +4209,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9a4c3078ad169d1dd76ffb4558d0ab04fe8768eccd85e58a4b691103f9950a56"
 dependencies = [
  "fancy-regex",
- "itertools 0.15.0",
+ "itertools",
  "lazy_static",
  "regex",
  "time",
