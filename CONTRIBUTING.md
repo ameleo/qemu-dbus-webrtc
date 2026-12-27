@@ -42,6 +42,10 @@ option, and its files start with `// SPDX-License-Identifier: MIT OR Apache-2.0`
 
       cd fuzz && cargo +nightly fuzz run <target>
 
+`main` only changes through pull requests, the maintainer's included, once the `rust`, `fuzz` and
+`sign-off` checks pass. The first two have nothing to build, and pass at once, when a pull request
+changes documentation only.
+
 ## AI-assisted contributions
 
 AI coding assistants may be used, as in the Linux kernel and LLVM, on these conditions:
