@@ -85,7 +85,7 @@ authenticated connection to the broker.
 
 | Recommendation | Status | How |
 |---|---|---|
-| ANSSI Admin R9--: an administration workstation reaching the office environment (for example a VDI) by remote connection only, with the functions exchanging information between the two disabled | Partial | Exchanges (clipboard, USB, printing, cameras) exist only when the VM's definition has their device (the guest agent's `fr.ameleo.agent.0` channel, `usb-redir`): a VM without them exchanges nothing. No per-account switch in the server yet |
+| ANSSI Admin R9--: an administration workstation reaching the office environment (for example a VDI) by remote connection only, with the functions exchanging information between the two disabled | Partial | Exchanges (clipboard, USB, printing, cameras) exist only when the VM's definition has their device (the guest agent's `fr.ameleo.agent.0` channel, `usb-redir`): a VM without them exchanges nothing, whatever a connection broker allows. A broker can allow less for a session ([ARCHITECTURE.md](../ARCHITECTURE.md#connection-broker)). No such setting in the server's own configuration yet |
 
 ## Other measures
 

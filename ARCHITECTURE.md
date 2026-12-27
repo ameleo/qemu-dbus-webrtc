@@ -367,6 +367,11 @@ only what is allowed:
   audit trail. A camera kept from the user's previous session is unplugged.
 - **Microphone:** the client is never asked for it, and what it sends is dropped.
 
+The VM's definition stays the limit: these rights only take away from it. A VM without `usb-redir`
+slots takes no USB device, camera, printer nor scanner, and one without the guest agent's channel
+copies nothing, whatever the broker allows. To shut an exchange for good, leave its device out of
+the definition: neither the broker nor the server can then open it.
+
 The host says in its `Hello` that it enforces them (`enforces_exchanges`), as an older host would
 ignore them.
 
@@ -814,8 +819,9 @@ A VM has a fixed number of USB slots: `usb-redir` devices whose character device
 D-Bus display, named `org.qemu.usbredir` (see [USB devices](docs/guests.md#usb-devices)). A slot
 stays out of the guest's sight until it opens. Whether a VM's users attach USB devices, and which,
 is for the VM's definition to say (its slots, and a `<redirfilter>`), not for the server's
-configuration. A broker can allow less for a session: no device, or security keys only. Inside the guest, its own policies apply to these devices as to any
-USB device: device installation restrictions, removable storage access, BitLocker To Go.
+configuration. A broker can allow less for a session, never more: no device, or security keys only.
+Inside the guest, its own policies apply to these devices as to any USB device: device
+installation restrictions, removable storage access, BitLocker To Go.
 
 The offer tells the client how many devices it may attach (`usb_slots`): none for a shadow client
 or a VM without slots. The client offers a device (`UsbAttach`), the server opens a free slot (D-Bus `Register` with one end of a socket
