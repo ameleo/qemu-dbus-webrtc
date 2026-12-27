@@ -95,7 +95,7 @@ Measures that are not tied to a numbered recommendation above.
 |---|---|---|
 | The page runs its own code only, and no other site can frame it | Met | Content Security Policy without inline script or style, `X-Frame-Options: DENY`, `nosniff`, `no-referrer` ([server/src/session/http.rs](../server/src/session/http.rs)) |
 | Another site's page cannot open a session from the user's browser | Met | The signaling refuses a WebSocket whose `Origin` is not the server's |
-| The browser keeps to HTTPS (HSTS) | Gap | The server does not send `Strict-Transport-Security` |
+| The browser keeps to HTTPS (HSTS) | Met | `Strict-Transport-Security` for a year on every answer of the server, without its subdomains ([deployment.md](deployment.md#certificate)) |
 | Input from the network and the guests is fuzzed | Met | On pull requests and every night ([fuzz.yml](../.github/workflows/fuzz.yml)) |
 | Known vulnerabilities in the dependencies are followed | Met | Dependabot's alerts and updates, on the versions of Cargo.lock |
 | Vulnerabilities can be reported privately | Met | [SECURITY.md](../SECURITY.md) |
