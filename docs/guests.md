@@ -70,7 +70,8 @@ memory.
 ## USB devices
 
 A user's USB devices (with the native client) reach the guest through `usb-redir` slots, one
-device per slot. The VM's definition decides: without slots, a VM takes no USB device. Give the VM
+device per slot. The VM's definition decides: without slots, a VM takes no USB device, camera nor
+printer, whatever a connection broker allows. This is the strictest setting. Otherwise, give the VM
 a USB controller and as many slots as devices a user may attach at once, each a `usb-redir` device
 whose character device is on the D-Bus display, named `org.qemu.usbredir`:
 

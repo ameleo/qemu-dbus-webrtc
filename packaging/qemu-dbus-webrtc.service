@@ -21,6 +21,9 @@ RestartSec=2s
 
 # Hardening: the server reads its configuration, talks to the VMs, the GPU and the network.
 NoNewPrivileges=yes
+# No core dump: the memory holds the users' passwords as they sign in, keys and pictures of their
+# screens. docs/deployment.md says how to take one.
+LimitCORE=0
 # One capability: writing the users' sign-ins and sessions to the audit trail (CAP_AUDIT_WRITE,
 # as sshd and login), nothing else. Without it, the server runs without its audit events.
 CapabilityBoundingSet=CAP_AUDIT_WRITE
@@ -36,12 +39,19 @@ StateDirectoryMode=0700
 ReadWritePaths=/run/qemu-dbus-webrtc
 ProtectHome=yes
 PrivateTmp=yes
+# Two kinds of device, besides /dev/null and the like: the GPUs' nodes (encoding), and the TPM
+# that holds the host's key to a broker ([broker] tpm, this one by default).
+DevicePolicy=closed
+DeviceAllow=char-drm rw
+DeviceAllow=/dev/tpmrm0 rw
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
 ProtectControlGroups=yes
 ProtectClock=yes
 ProtectHostname=yes
+# The other accounts' processes do not show in /proc.
+ProtectProc=invisible
 RestrictNamespaces=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes

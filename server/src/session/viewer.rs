@@ -22,6 +22,7 @@ use crate::guest::clipboard::{ViewerClipboard, ViewerFollow};
 use crate::guest::consent::{Granted, GrantedView, Kind, Refused};
 use crate::guest::usb::{CameraCall, UsbFollow, ViewerUsb};
 use crate::guest::uvc;
+use crate::host::exchanges::Exchanges;
 use crate::session::inbox;
 use crate::session::input::ViewerInput;
 use crate::session::layout::Size;
@@ -106,6 +107,12 @@ pub(crate) async fn viewer(
 ) -> (Result<Departure>, Option<u64>) {
     let stopping = server_stopping.clone();
     let shared = client.shared().clone();
+    // A shadow client exchanges nothing, whatever its rights.
+    let exchanges = if shadow {
+        Exchanges::default()
+    } else {
+        rights.exchanges
+    };
 
     // A shadow client watches only once the user signed in to the guest agreed, before anything
     // of the guest reaches it.
@@ -166,7 +173,7 @@ pub(crate) async fn viewer(
             ten_bits,
             viewers: shared.screens.iter().map(|s| s.viewers.clone()).collect(),
             audio_viewers: shared.audio_viewers.clone(),
-            mic: (!shadow).then(|| shared.mic.clone()),
+            mic: (!shadow && exchanges.microphone).then(|| shared.mic.clone()),
             bitrates: shared.bitrates,
             udp_ports: shared.network.udp_ports,
             mux: shared.network.udp_port.map(crate::network::mux::shared),
@@ -221,11 +228,17 @@ pub(crate) async fn viewer(
     let account = audited.account().to_owned();
     let session_audit = audited.session(shadow);
     // The user's USB devices, as many at once as the VM has slots: the VM's definition decides
-    // (its usb-redir slots, and their filter), and the guest's own policies. Not a shadow
-    // client's.
-    let usb_slots = if shadow { 0 } else { shared.usb.slots().await };
-    let (usb, usb_follow) = shared.usb.viewer(account, session_audit.devices());
-    let (clipboard, clip) = shared.clipboard.viewer();
+    // (its usb-redir slots, and their filter), what the session may exchange, and the guest's own
+    // policies.
+    let usb_slots = if exchanges.takes_slots() {
+        shared.usb.slots().await
+    } else {
+        0
+    };
+    let (usb, usb_follow) = shared
+        .usb
+        .viewer(account, session_audit.devices(), exchanges);
+    let (clipboard, clip) = shared.clipboard.viewer(exchanges);
     let mut state = ViewerState {
         input: ViewerInput::new(
             shared.input.clone(),
@@ -274,6 +287,7 @@ pub(crate) async fn viewer(
                 clip,
                 usb: usb_follow,
                 usb_slots,
+                exchanges,
                 user: !shadow,
                 // The VM's power actions, for a user who may ask them.
                 power_actions: match &shared.power {
@@ -636,6 +650,8 @@ struct Follow {
     usb: UsbFollow,
     /// How many USB devices the client may attach at once, as its offer says.
     usb_slots: u32,
+    /// What the session may exchange, as its offer says.
+    exchanges: Exchanges,
     /// The client is the VM's user, not a shadow client.
     user: bool,
     /// The power actions the user may ask; none for a shadow client.
@@ -744,6 +760,7 @@ async fn run(
     // A shadow client watches, and has the keyboard and pointer while the guest's user lets it;
     // it gets nothing of the guest's clipboard and brings no device.
     let user = follow.user;
+    let microphone = follow.exchanges.microphone;
     let ViewerState {
         input,
         clipboard,
@@ -890,6 +907,7 @@ async fn run(
                         relay_only: false,
                         power_actions: follow.power_actions.iter().map(|&a| a.into()).collect(),
                         usb_slots: follow.usb_slots,
+                        exchanges: Some(follow.exchanges.for_client()),
                     })).await?
                 }
                 // A shadow client's keyboard and pointer act only while the guest's user lets
@@ -995,7 +1013,8 @@ async fn run(
                     control_open = true;
                     send_pointer_mode(*follow.pointer_mode.borrow_and_update());
                     if user {
-                        send_microphone(*mic_wanted.borrow_and_update());
+                        send_microphone(microphone && *mic_wanted.borrow_and_update());
+                        usb.unplug_refused();
                         follow.usb.changes.borrow_and_update();
                         send_device_map(session, usb, follow.usb_slots, &mut map_sent);
                     }
@@ -1058,10 +1077,12 @@ async fn run(
                     send_all(session, Channel::Pointer, sent.update(&follow.pointer.borrow(), relative));
                 }
             }
-            Ok(()) = mic_wanted.changed(), if user && control_open => {
+            Ok(()) = mic_wanted.changed(), if microphone && control_open => {
                 send_microphone(*mic_wanted.borrow_and_update());
             }
             Ok(()) = follow.usb.changes.changed(), if user && control_open => {
+                // The user's last session may leave its cameras once this one started.
+                usb.unplug_refused();
                 follow.usb.changes.borrow_and_update();
                 send_device_map(session, usb, follow.usb_slots, &mut map_sent);
             }
