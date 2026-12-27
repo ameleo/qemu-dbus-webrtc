@@ -21,4 +21,4 @@ pub mod viewer;
 
 pub use http::{Tls, load_tls, serve};
 pub use shared::{Request, Screen, Shared};
-pub use signalling::{Admission, Socket, open};
+pub use signalling::{Admission, Rights, Socket, open};

@@ -1175,6 +1175,43 @@ mod tests {
         assert_eq!(departure_on(&anyhow::anyhow!("reset")), Departure::Lost);
     }
 
+    /// A session whose peer connection closed as the link to the broker was lost is a lost
+    /// connection; one whose client said it leaves, or whose access was withdrawn, is not.
+    #[tokio::test(start_paused = true)]
+    async fn why_the_peer_connection_closed() {
+        use qdw_protocol::broker::v1::{Close, RelayMessage, close, relay_message};
+        let ended = async |last: Vec<Result<relay_message::Message, tonic::Status>>, open: bool| {
+            let last: Vec<_> = last
+                .into_iter()
+                .map(|m| m.map(|m| RelayMessage { message: Some(m) }))
+                .collect();
+            let (to_broker, _sent) = mpsc::channel(1);
+            let (broker, more) = mpsc::channel(1);
+            let stream = tokio_stream::StreamExt::chain(
+                tokio_stream::iter(last),
+                tokio_stream::wrappers::ReceiverStream::new(more),
+            );
+            let _broker = open.then_some(broker);
+            let relayed = crate::host::broker::Relayed::new(to_broker, stream);
+            leave_after_closed(&mut Socket::Relayed(relayed)).await
+        };
+        let leave = qdw_protocol::v1::ClientMessage {
+            message: Some(client_message::Message::Leave(Default::default())),
+        };
+        let leave = relay_message::Message::Data(leave.encode_to_vec());
+        let revoke = relay_message::Message::Close(Close {
+            code: 0,
+            reason: close::Reason::Revoked.into(),
+        });
+        assert_eq!(ended(vec![Ok(leave)], true).await, Departure::Left);
+        assert_eq!(ended(vec![Ok(revoke)], true).await, Departure::Revoked);
+        let broken = Err(tonic::Status::unavailable("broken"));
+        assert_eq!(ended(vec![broken], true).await, Departure::Lost);
+        assert_eq!(ended(vec![], false).await, Departure::Lost);
+        // A link that says nothing more.
+        assert_eq!(ended(vec![], true).await, Departure::Lost);
+    }
+
     /// What may end a session, and nothing that does: a user's, without a consent to stop.
     struct Outside {
         taken_over: oneshot::Sender<()>,

@@ -411,7 +411,16 @@ async fn relay(
             return;
         }
     };
-    let (user, account) = connect
+    let socket = session::Socket::Relayed(Relayed::new(to_broker, incoming));
+    let vm = connect.vm_uuid.clone();
+    if let Err(e) = session::open(socket, &vms, admission(connect), &vm, vms.stopping()).await {
+        warn!(error = %format!("{e:#}"), "relayed session ended");
+    }
+}
+
+/// Who the user of a connection the broker asks for is, and what they may do there.
+fn admission(connect: Connect) -> session::Admission<'static> {
+    let (who, account) = connect
         .user
         .map(|u| {
             let name = if u.name.is_empty() {
@@ -422,17 +431,15 @@ async fn relay(
             (name, u.id)
         })
         .unwrap_or_default();
-    let socket = session::Socket::Relayed(Relayed::new(to_broker, incoming));
-    let admission = session::Admission::Broker {
-        user,
+    session::Admission::Broker {
         account,
         shadow: connect.shadow,
-        power: connect.power,
-        may_shadow: connect.may_shadow,
-        exchanges: Exchanges::from_broker(connect.exchanges.as_ref()),
-    };
-    if let Err(e) = session::open(socket, &vms, admission, &connect.vm_uuid, vms.stopping()).await {
-        warn!(error = %format!("{e:#}"), "relayed session ended");
+        rights: session::Rights {
+            power: connect.power,
+            may_shadow: connect.may_shadow,
+            exchanges: Exchanges::from_broker(connect.exchanges.as_ref()),
+            who,
+        },
     }
 }
 
@@ -517,7 +524,7 @@ async fn read(
 }
 
 impl Relayed {
-    fn new(
+    pub(crate) fn new(
         to_broker: mpsc::Sender<RelayMessage>,
         stream: impl tokio_stream::Stream<Item = Result<RelayMessage, tonic::Status>>
         + Send
@@ -664,11 +671,13 @@ mod tests {
         more: bool,
     }
 
-    /// A broker that takes the host's Hello and inventory, asks for one connection, and
-    /// plays its user: a hello that decodes nothing, then the host's answer.
+    /// A broker that takes the host's Hello and inventory, asks for two connections, and plays
+    /// their users: a hello that decodes nothing, then the host's answer. The first uses the VM;
+    /// the second, "watch", is view-only without the right to watch.
     struct TestBroker {
         seen: mpsc::Sender<Seen>,
-        answer: mpsc::Sender<(Vec<ServerMessage>, Option<u32>)>,
+        /// By connection.
+        answer: mpsc::Sender<(String, Vec<ServerMessage>, Option<u32>)>,
         /// The host's answer to the broker's MetricsRequest.
         metrics: mpsc::Sender<Metrics>,
     }
@@ -732,15 +741,15 @@ mod tests {
                 .await
                 .is_ok();
             self.seen.send(seen).await.unwrap();
-            let connect = BrokerMessage {
+            let connect = |connection: &str, shadow| BrokerMessage {
                 message: Some(broker_message::Message::Connect(Connect {
-                    connection: "c1".into(),
+                    connection: connection.into(),
                     vm_uuid: "b8ff54ee-77f5-43dd-aa19-de8eaed5eb75".into(),
                     user: Some(qdw_protocol::broker::v1::User {
                         id: "https://idp|alice".into(),
                         name: "Alice".into(),
                     }),
-                    shadow: false,
+                    shadow,
                     power: false,
                     may_shadow: false,
                     exchanges: None,
@@ -761,8 +770,8 @@ mod tests {
                 }
             });
             // The stream stays open after the Connect, as the host's connection does.
-            let stream =
-                tokio_stream::iter([Ok(connect), Ok(request)]).chain(tokio_stream::pending());
+            let sent = [connect("use", false), connect("watch", true), request];
+            let stream = tokio_stream::iter(sent.map(Ok)).chain(tokio_stream::pending());
             Ok(Response::new(Box::pin(stream)))
         }
 
@@ -777,7 +786,6 @@ mod tests {
             else {
                 return Err(Status::invalid_argument("the connection first"));
             };
-            assert_eq!(c, "c1");
             // The user's hello: no codec it decodes.
             let hello = ClientMessage {
                 message: Some(v1::client_message::Message::Hello(ClientHello::default())),
@@ -804,7 +812,7 @@ mod tests {
                         _ => {}
                     }
                 }
-                answer.send((messages, close)).await.unwrap();
+                answer.send((c, messages, close)).await.unwrap();
             });
             Ok(Response::new(Box::pin(ReceiverStream::new(from_broker))))
         }
@@ -848,6 +856,60 @@ mod tests {
         assert_eq!(from_broker(close).unwrap(), None);
         assert_eq!(from_broker(RelayMessage::default()).unwrap(), None);
         assert!(!revoked(&anyhow!("the broker ended the connection")));
+    }
+
+    /// Each right the broker gives reaches the session as itself, and the user under both names.
+    #[test]
+    fn the_rights_are_those_the_broker_says() {
+        let admitted = |change: fn(&mut Connect)| {
+            let mut connect = Connect {
+                user: Some(qdw_protocol::broker::v1::User {
+                    id: "https://idp|alice".into(),
+                    name: "Alice".into(),
+                }),
+                exchanges: Some(Default::default()),
+                ..Default::default()
+            };
+            change(&mut connect);
+            let session::Admission::Broker {
+                account,
+                shadow,
+                rights,
+            } = admission(connect)
+            else {
+                panic!("not the broker's");
+            };
+            assert_eq!(account, "https://idp|alice");
+            (shadow, rights)
+        };
+        let nothing = || session::Rights {
+            who: "Alice".into(),
+            ..Default::default()
+        };
+        assert_eq!(admitted(|_| {}), (false, nothing()));
+        assert_eq!(admitted(|c| c.shadow = true), (true, nothing()));
+        let power = session::Rights {
+            power: true,
+            ..nothing()
+        };
+        assert_eq!(admitted(|c| c.power = true), (false, power));
+        let may_shadow = session::Rights {
+            may_shadow: true,
+            ..nothing()
+        };
+        assert_eq!(admitted(|c| c.may_shadow = true), (false, may_shadow));
+        let camera = session::Rights {
+            exchanges: Exchanges {
+                camera: true,
+                ..Default::default()
+            },
+            ..nothing()
+        };
+        let allow_camera = |c: &mut Connect| c.exchanges.as_mut().unwrap().camera = true;
+        assert_eq!(admitted(allow_camera), (false, camera));
+        // Without a name to show, the identity.
+        let unnamed = |c: &mut Connect| c.user.as_mut().unwrap().name.clear();
+        assert_eq!(admitted(unnamed).1.who, "https://idp|alice");
     }
 
     fn relayed(
@@ -897,6 +959,16 @@ mod tests {
         assert_eq!(relayed.receive().await.unwrap(), None);
         let cut = tokio::time::timeout(Duration::from_millis(50), relayed.cut());
         assert!(cut.await.is_err());
+    }
+
+    /// The link to the broker broken: told after the messages before it, and not as a
+    /// revocation.
+    #[tokio::test]
+    async fn a_broken_link_is_no_revocation() {
+        let (mut relayed, _sent, more) = relayed(vec![data(vec![1])]);
+        more.send(Err(Status::unavailable("broken"))).await.unwrap();
+        assert_eq!(relayed.receive().await.unwrap(), Some(vec![1]));
+        assert!(!revoked(&relayed.receive().await.unwrap_err()));
     }
 
     /// A user whose messages pile up unread ends their session, and not as a revocation. The
@@ -979,18 +1051,19 @@ mod tests {
         assert!(seen.inventory);
         // No page: the broker serves its own.
         assert!(!seen.more);
-        let (messages, close) = answer.recv().await.unwrap();
-        let Some(v1::server_message::Message::Error(error)) =
-            messages.first().and_then(|m| m.message.clone())
-        else {
-            panic!("an error first: {messages:?}");
-        };
-        assert!(
-            error.message.contains("does not decode"),
-            "{}",
-            error.message
-        );
-        assert_eq!(close, Some(1000));
+        let mut refusals = std::collections::BTreeMap::new();
+        for _ in 0..2 {
+            let (connection, messages, close) = answer.recv().await.unwrap();
+            let Some(v1::server_message::Message::Error(error)) =
+                messages.first().and_then(|m| m.message.clone())
+            else {
+                panic!("an error first: {messages:?}");
+            };
+            assert_eq!(close, Some(1000));
+            refusals.insert(connection, error.message);
+        }
+        assert!(refusals["use"].contains("does not decode"), "{refusals:?}");
+        assert!(refusals["watch"].contains("not allowed"), "{refusals:?}");
         // The metrics, asked over the control stream: the text `/metrics` serves.
         let metrics = metrics.recv().await.unwrap();
         assert_eq!(metrics.id, 7);
