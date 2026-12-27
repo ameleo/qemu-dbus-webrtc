@@ -28,6 +28,7 @@ use tracing::{Instrument, debug, info, info_span, warn};
 
 use crate::host::attestation::identity::{Identity, Resolver};
 use crate::host::attestation::renewal;
+use crate::host::exchanges::Exchanges;
 use crate::session::{self, inbox};
 use crate::vms::Vms;
 
@@ -194,6 +195,7 @@ async fn connected(
     let hello = host_message::Message::Hello(Hello {
         host_id: settings.host_id.clone(),
         version: env!("CARGO_PKG_VERSION").into(),
+        enforces_exchanges: true,
     });
     let mut listed = inventory(vms).await;
     for message in [hello, host_message::Message::Inventory(listed.clone())] {
@@ -427,6 +429,7 @@ async fn relay(
         shadow: connect.shadow,
         power: connect.power,
         may_shadow: connect.may_shadow,
+        exchanges: Exchanges::from_broker(connect.exchanges.as_ref()),
     };
     if let Err(e) = session::open(socket, &vms, admission, &connect.vm_uuid, vms.stopping()).await {
         warn!(error = %format!("{e:#}"), "relayed session ended");
@@ -740,6 +743,7 @@ mod tests {
                     shadow: false,
                     power: false,
                     may_shadow: false,
+                    exchanges: None,
                 })),
             };
             let request = BrokerMessage {
@@ -969,7 +973,9 @@ mod tests {
         tokio::spawn(keep(settings, vms.clone()));
 
         let seen = seen.recv().await.unwrap();
-        assert_eq!(seen.hello.unwrap().host_id, "host-1");
+        let hello = seen.hello.unwrap();
+        assert_eq!(hello.host_id, "host-1");
+        assert!(hello.enforces_exchanges);
         assert!(seen.inventory);
         // No page: the broker serves its own.
         assert!(!seen.more);
