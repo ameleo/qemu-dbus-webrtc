@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::host::exchanges::Exchanges;
 use anyhow::{Result, bail};
 use futures_util::StreamExt;
 use qdw_protocol::v1::{
@@ -39,6 +40,19 @@ const SHARED: [(&str, &str); 3] = [
     (mime::PNG, mime::PNG),
     (mime::FILE_LIST, FILE_LIST_MIME),
 ];
+
+/// Those of `mimes`, named either way, that may pass: text and images if `data`, file lists if
+/// `files`.
+fn allowed(mut mimes: Vec<String>, data: bool, files: bool) -> Vec<String> {
+    mimes.retain(|mime| {
+        if mime == mime::FILE_LIST || mime == FILE_LIST_MIME {
+            files
+        } else {
+            data
+        }
+    });
+    mimes
+}
 
 /// The agent's types, as the viewers know them.
 fn from_agent(mimes: &[String]) -> Vec<String> {
@@ -416,11 +430,13 @@ impl Clipboard {
     }
 
     /// A viewer's side of the clipboard, with what its loop follows.
-    pub fn viewer(self: &Arc<Self>) -> (ViewerClipboard, ViewerFollow) {
+    /// `exchanges`: what may pass, each way.
+    pub fn viewer(self: &Arc<Self>, exchanges: Exchanges) -> (ViewerClipboard, ViewerFollow) {
         let (calls_tx, calls) = mpsc::unbounded_channel();
         let (outgoing_tx, outgoing) = mpsc::unbounded_channel();
         let viewer = ViewerClipboard {
             clipboard: self.clone(),
+            exchanges,
             id: self.viewers.fetch_add(1, Ordering::Relaxed),
             calls_tx,
             outgoing: outgoing_tx,
@@ -653,6 +669,7 @@ pub type Held = (Vec<u8>, Option<OwnedSemaphorePermit>);
 /// One viewer's side of the clipboard.
 pub struct ViewerClipboard {
     clipboard: Arc<Clipboard>,
+    exchanges: Exchanges,
     id: u64,
     calls_tx: mpsc::UnboundedSender<HostCall>,
     outgoing: mpsc::UnboundedSender<Held>,
@@ -707,6 +724,26 @@ impl ViewerClipboard {
         id
     }
 
+    /// Those of `mimes` the VM may get from this viewer.
+    fn may_enter(&self, mimes: Vec<String>) -> Vec<String> {
+        let Exchanges {
+            clipboard_to_vm,
+            files_to_vm,
+            ..
+        } = self.exchanges;
+        allowed(mimes, clipboard_to_vm, files_to_vm)
+    }
+
+    /// Those of `mimes` this viewer may get from the VM.
+    fn may_leave(&self, mimes: Vec<String>) -> Vec<String> {
+        let Exchanges {
+            clipboard_from_vm,
+            files_from_vm,
+            ..
+        } = self.exchanges;
+        allowed(mimes, clipboard_from_vm, files_from_vm)
+    }
+
     /// The data channel opened: tell the client what the guest holds.
     pub fn opened(&mut self, guest: Vec<String>) -> Outgoing {
         self.open = true;
@@ -718,6 +755,7 @@ impl ViewerClipboard {
         if !self.open {
             return Vec::new();
         }
+        let mimes = self.may_leave(mimes);
         vec![encode(if mimes.is_empty() {
             Message::Release(ClipboardRelease {})
         } else {
@@ -794,6 +832,12 @@ impl ViewerClipboard {
         };
         let message = match call {
             HostCall::Data { mimes, reply } => {
+                let mimes = self.may_enter(mimes);
+                if mimes.is_empty() {
+                    debug!("paste refused: not allowed to the VM");
+                    let _ = reply.send(None);
+                    return Vec::new();
+                }
                 let id = self.request_id();
                 self.data.insert(
                     id,
@@ -809,6 +853,11 @@ impl ViewerClipboard {
                     id,
                     mimes: from_agent(&mimes),
                 })
+            }
+            HostCall::File { reply, .. } if !self.exchanges.files_to_vm => {
+                debug!("file read refused: not allowed to the VM");
+                let _ = reply.send(None);
+                return Vec::new();
             }
             HostCall::File { mut request, reply } => {
                 match self.viewer_file(&request) {
@@ -882,6 +931,13 @@ impl ViewerClipboard {
                 }
                 debug!(?mimes, "viewer copied");
                 self.copies += 1;
+                let mimes = self.may_enter(mimes);
+                if mimes.is_empty() {
+                    // What it copied before is no longer there to give.
+                    debug!("not told to the guest: not allowed to the VM");
+                    self.release();
+                    return Ok(Vec::new());
+                }
                 // Queued with the owner locked: the last owner is the last one told.
                 let mut owner = self.clipboard.owner.lock().unwrap();
                 let serial = self
@@ -898,6 +954,14 @@ impl ViewerClipboard {
             }
             Message::Release(_) => self.release(),
             Message::Request(ClipboardRequest { id, mimes }) => {
+                let mimes = self.may_leave(mimes);
+                if mimes.is_empty() {
+                    debug!(
+                        id,
+                        "clipboard read refused: nothing asked that may leave the VM"
+                    );
+                    return Ok(answer(id, None));
+                }
                 let Some(reserved) = self.reserve(MAX_CLIPBOARD) else {
                     debug!(
                         id,
@@ -919,6 +983,15 @@ impl ViewerClipboard {
                         answer(id, None)
                     });
                 });
+            }
+            // Locks hold the guest's files, for reads that would be refused.
+            Message::Lock(_) | Message::Unlock(_) if !self.exchanges.files_from_vm => {}
+            Message::FileRequest(request) if !self.exchanges.files_from_vm => {
+                debug!(
+                    id = request.id,
+                    "file read refused: not allowed from the VM"
+                );
+                return Ok(file_failed(request.id));
             }
             Message::Lock(ClipboardLock { clip_data_id }) => {
                 self.clipboard.telling.tell(Told::Lock(clip_data_id));
@@ -974,6 +1047,8 @@ impl ViewerClipboard {
                     "paste",
                 );
                 if let Received::Whole(waiting) = received {
+                    // Whatever was asked: the type is the client's word.
+                    let mime = self.may_enter(vec![mime]).pop().unwrap_or_default();
                     let mut converted = client_data(&mime, waiting.received);
                     // The client gives what it holds now: a list that comes once it copied
                     // again is the new copy's, not the one the guest asked for.
@@ -1398,7 +1473,7 @@ mod tests {
     #[tokio::test]
     async fn file_reads_are_checked() {
         let clipboard = Clipboard::new();
-        let (mut viewer, _follow) = clipboard.viewer();
+        let (mut viewer, _follow) = clipboard.viewer(Exchanges::ALL);
         let read = |viewer: &mut ViewerClipboard, index, length| {
             let (reply, answer) = oneshot::channel();
             let request = FilePiece {
@@ -1532,7 +1607,7 @@ mod tests {
 
     /// A viewer whose reads answer at once: no agent.
     fn viewer() -> ViewerClipboard {
-        Clipboard::new().viewer().0
+        Clipboard::new().viewer(Exchanges::ALL).0
     }
 
     /// Where the guest gets a viewer's answer.
@@ -1842,7 +1917,7 @@ mod tests {
         )
         .unwrap();
         let clipboard = Clipboard::new();
-        let (mut viewer, mut follow) = clipboard.viewer();
+        let (mut viewer, mut follow) = clipboard.viewer(Exchanges::ALL);
         let followed = clipboard.clone();
         tokio::spawn(async move { followed.follow(&connection).await });
         while clipboard.agent().is_none() {
@@ -1889,6 +1964,147 @@ mod tests {
         // A session that ends gives the clipboard back.
         viewer.release();
         while seen.recv().await.unwrap() != "release" {}
+    }
+
+    /// Each way, text and images, and files, pass by their own right alone.
+    #[tokio::test]
+    async fn what_is_not_allowed_does_not_pass() {
+        type Set = fn(&mut Exchanges);
+        let rights: [(Set, [bool; 4]); 5] = [
+            (|_| (), [false; 4]),
+            (|e| e.clipboard_to_vm = true, [true, false, false, false]),
+            (|e| e.files_to_vm = true, [false, true, false, false]),
+            (|e| e.clipboard_from_vm = true, [false, false, true, false]),
+            (|e| e.files_from_vm = true, [false, false, false, true]),
+        ];
+        for (set, [text_in, files_in, text_out, files_out]) in rights {
+            let mut exchanges = Exchanges::default();
+            set(&mut exchanges);
+            let clipboard = Clipboard::new();
+            let (mut viewer, mut follow) = clipboard.viewer(exchanges);
+            let decode = |m: &[u8]| ClipboardMessage::decode(m).unwrap().message;
+
+            // From the VM: what the client is told of, then what it asks for all the same.
+            let told = viewer.opened(vec![mime::TEXT.into(), FILE_LIST_MIME.into()]);
+            let expected: Vec<String> = [(text_out, mime::TEXT), (files_out, FILE_LIST_MIME)]
+                .into_iter()
+                .filter(|(allowed, _)| *allowed)
+                .map(|(_, mime)| mime.to_string())
+                .collect();
+            match decode(&told[0]) {
+                Some(Message::Grab(ClipboardGrab { mimes })) => assert_eq!(mimes, expected),
+                Some(Message::Release(_)) => assert!(expected.is_empty()),
+                other => panic!("{other:?}"),
+            }
+            // A read refused is answered at once; one allowed goes to the guest (whose agent
+            // is not there), and is answered apart.
+            for (mime, allowed) in [(mime::TEXT, text_out), (FILE_LIST_MIME, files_out)] {
+                let ask = encode(Message::Request(ClipboardRequest {
+                    id: 3,
+                    mimes: vec![mime.into()],
+                }));
+                assert_eq!(viewer.message(&ask).unwrap().is_empty(), allowed, "{mime}");
+                if allowed {
+                    follow.outgoing.recv().await.unwrap();
+                }
+            }
+            let ask = encode(Message::FileRequest(ClipboardFileRequest {
+                id: 4,
+                index: 0,
+                size: false,
+                offset: 0,
+                length: 1,
+                clip_data_id: None,
+            }));
+            assert_eq!(viewer.message(&ask).unwrap().is_empty(), files_out);
+
+            // To the VM: what the guest asks for, and a client that gives another type.
+            for (asked, allowed) in [(mime::TEXT, text_in), (mime::FILE_LIST, files_in)] {
+                for (given, given_allowed) in [(mime::TEXT, text_in), (FILE_LIST_MIME, files_in)] {
+                    let (reply, mut pasted) = oneshot::channel();
+                    let sent = viewer.host_call(HostCall::Data {
+                        mimes: vec![asked.into()],
+                        reply,
+                    });
+                    assert_eq!(sent.len(), usize::from(allowed), "{asked}");
+                    let Some(Message::Request(request)) = sent.first().and_then(|m| decode(m))
+                    else {
+                        assert_eq!(pasted.try_recv().unwrap(), None);
+                        continue;
+                    };
+                    let list = ClipboardFileList {
+                        files: vec![ClipboardFile {
+                            path: "a".into(),
+                            ..Default::default()
+                        }],
+                    };
+                    let give = encode(Message::Data(ClipboardData {
+                        id: request.id,
+                        mime: given.into(),
+                        data: list.encode_to_vec(),
+                        last: true,
+                    }));
+                    viewer.message(&give).unwrap();
+                    let pasted = pasted.try_recv().unwrap();
+                    assert_eq!(pasted.is_some(), given_allowed, "{asked}, given {given}");
+                }
+            }
+            // Even with a list, which the guest gets by the same right.
+            viewer.lists.insert(viewer.copies, vec![0]);
+            viewer.listed = Some(viewer.copies);
+            let (reply, _read) = oneshot::channel();
+            let request = FilePiece {
+                index: 0,
+                size: false,
+                offset: 0,
+                length: 1,
+                clip_data_id: None,
+            };
+            let sent = viewer.host_call(HostCall::File { request, reply });
+            assert_eq!(sent.len(), usize::from(files_in));
+        }
+    }
+
+    /// A copy the guest may not get takes the viewer's last one back: the guest is told of the
+    /// types allowed alone, then of none.
+    #[tokio::test]
+    async fn a_copy_not_allowed_takes_the_last_one_back() {
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (told, mut seen) = mpsc::unbounded_channel();
+        let gate = Arc::new(Semaphore::new(Semaphore::MAX_PERMITS / 2));
+        let path = "/fr/ameleo/Agent";
+        let (_agent, connection) = tokio::try_join!(
+            zbus::connection::Builder::unix_stream(theirs)
+                .server(zbus::Guid::generate())
+                .p2p()
+                .serve_at(path, FakeAgent { told, gate })
+                .build(),
+            zbus::connection::Builder::unix_stream(ours).p2p().build(),
+        )
+        .unwrap();
+        let clipboard = Clipboard::new();
+        let (mut viewer, _follow) = clipboard.viewer(Exchanges {
+            clipboard_to_vm: true,
+            ..Default::default()
+        });
+        let followed = clipboard.clone();
+        tokio::spawn(async move { followed.follow(&connection).await });
+        while clipboard.agent().is_none() {
+            tokio::task::yield_now().await;
+        }
+        let grab = |mimes: &[&str]| {
+            encode(Message::Grab(ClipboardGrab {
+                mimes: mimes.iter().map(|m| m.to_string()).collect(),
+            }))
+        };
+        viewer.message(&grab(&[FILE_LIST_MIME])).unwrap();
+        viewer
+            .message(&grab(&[mime::TEXT, FILE_LIST_MIME]))
+            .unwrap();
+        assert_eq!(seen.recv().await.unwrap(), "grab 1");
+        viewer.message(&grab(&[FILE_LIST_MIME])).unwrap();
+        assert_eq!(seen.recv().await.unwrap(), "release");
+        assert!(clipboard.owner.lock().unwrap().is_none());
     }
 
     /// A guest that copies keeps the clipboard, whatever waited to take it; a lock given up

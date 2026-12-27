@@ -2,12 +2,13 @@ name: Fuzz
 
 on:
   pull_request:
-    # Documentation alone: nothing to build, test or fuzz.
+    # Documentation alone, or the example configuration, which only a unit test reads (ci.yml).
     paths-ignore:
       - "**.md"
       - "docs/**"
       - "mkdocs.yml"
       - ".mkdocs/**"
+      - "config.example.toml"
   # Every night, longer runs.
   schedule:
     - cron: "17 3 * * *"

@@ -8,8 +8,8 @@ overview.
 - **Hardware video encoding** with VA-API, in AV1, HEVC or VP9, without a media framework.
   - Zero-copy from the DMA-BUF QEMU exports when the VM uses GL; from shared memory otherwise
     (`gl=off`, 2D virtio-vga).
-  - One encoder per screen, shared by all viewers, up to 60 fps by default (`[video] framerate`,
-    up to 240), driven by guest updates.
+  - One encoder per screen, shared by all viewers, up to 60 fps by default (`[video] framerate`:
+    120 at most recommended, 240 supported), driven by guest updates.
   - Nothing is encoded without viewers, nor for screens the client does not display.
   - Keyframe requests and bitrate changes apply on the next frame.
   - 10-bit encoding (AV1, HEVC) for clients that support it, to avoid banding in gradients.

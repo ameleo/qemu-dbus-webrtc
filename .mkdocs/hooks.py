@@ -1,14 +1,20 @@
 # SPDX-License-Identifier: MPL-2.0
 """MkDocs hooks: links to the repository's files outside docs/ (sources, packaging, the proto)
 point to them on GitHub, so that the pages keep linking to what they name; those to README.md and
-ARCHITECTURE.md, which the site includes, point to their pages."""
+ARCHITECTURE.md, which the site includes, point to their pages. The sitemap is also published under
+a second name, for Google Search Console."""
 
 import os
 import re
+import shutil
 
 REPO = "https://github.com/ameleo/qemu-dbus-webrtc"
 # The files outside docs/ that the site has pages for.
 PAGES = {"README.md": "index.md", "ARCHITECTURE.md": "architecture.md"}
+# Search Console often reports "Couldn't fetch" for a sitemap.xml on GitHub Pages, though it is served
+# correctly; the same file under another name was read
+# (https://github.com/orgs/community/discussions/199426).
+SITEMAP_COPY = "sitemap-qdw.xml"
 LINK = re.compile(r"(\]\()([^)\s#]+)(#[^)\s]*)?(\))")
 
 
@@ -35,3 +41,8 @@ def on_page_markdown(markdown, page, config, files):
         return f"{match.group(1)}{REPO}/{kind}/main/{rel}{anchor}{match.group(4)}"
 
     return LINK.sub(fix, markdown)
+
+
+def on_post_build(config):
+    site = config["site_dir"]
+    shutil.copyfile(os.path.join(site, "sitemap.xml"), os.path.join(site, SITEMAP_COPY))
