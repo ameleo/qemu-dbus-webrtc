@@ -100,6 +100,23 @@ fn routes() -> axum::Router<AppState> {
         .route("/api/portal/vms/events", get(portal::events))
         .layer(axum::extract::DefaultBodyLimit::max(BODY_LIMIT))
         .layer(axum::middleware::map_request(host_from_authority))
+        .layer(axum::middleware::map_response(https_only))
+}
+
+/// How long a browser keeps to HTTPS after each answer: a year. Without `includeSubDomains`: the
+/// other names of the domain are not this server's to decide for.
+const HSTS: &str = "max-age=31536000";
+
+/// Tells the browser to reach this host in HTTPS only from now on (RFC 6797), so that nobody on
+/// the way can answer a plain HTTP request in the server's place. On every answer, errors and
+/// redirections included.
+async fn https_only(mut response: Response) -> Response {
+    use axum::http::{HeaderValue, header};
+    response.headers_mut().insert(
+        header::STRICT_TRANSPORT_SECURITY,
+        HeaderValue::from_static(HSTS),
+    );
+    response
 }
 
 /// The host a request names in its `Host` header: in HTTP/2, which browsers speak to the server
@@ -344,6 +361,29 @@ mod tests {
             .await
             .unwrap();
         String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    /// Every answer keeps the browser to HTTPS: a page, a redirection, an API's refusal, an
+    /// unknown address.
+    #[tokio::test]
+    async fn every_answer_asks_for_https() {
+        let app = app();
+        for (path, status) in [
+            ("/portal/", StatusCode::OK),
+            ("/", StatusCode::SEE_OTHER),
+            ("/portal", StatusCode::PERMANENT_REDIRECT),
+            ("/api/portal/vms", StatusCode::UNAUTHORIZED),
+            ("/portal/nothing", StatusCode::NOT_FOUND),
+            ("/nothing", StatusCode::NOT_FOUND),
+        ] {
+            let response = call(&app, get(path, None)).await;
+            assert_eq!(response.status(), status, "{path}");
+            assert_eq!(
+                response.headers()[header::STRICT_TRANSPORT_SECURITY],
+                "max-age=31536000",
+                "{path}"
+            );
+        }
     }
 
     /// Each page and file where the portal, its sign-in and the console look for it; the
