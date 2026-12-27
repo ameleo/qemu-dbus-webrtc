@@ -57,8 +57,8 @@ service refuses to start until each one is a real hash or removed.
    systemctl enable --now qdw-gpu-metrics.socket
    ```
 
-**Checking the packages.** The RPMs of the releases after 0.12.1 are signed. Import the key once,
-then check the packages before installing them; each line must end with `digests signatures OK`:
+**Checking the packages.** The RPMs are signed from 0.12.2 on. Import the key once, then
+check the packages before installing them; each line must end with `digests signatures OK`:
 
 ```
 rpm --import https://raw.githubusercontent.com/ameleo/qemu-dbus-webrtc/main/packaging/signing/RPM-GPG-KEY-qemu-dbus-webrtc

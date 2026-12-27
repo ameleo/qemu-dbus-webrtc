@@ -99,5 +99,5 @@ Measures that are not tied to a numbered recommendation above.
 | Input from the network and the guests is fuzzed | Met | On pull requests and every night ([fuzz.yml](../.github/workflows/fuzz.yml)) |
 | Known vulnerabilities in the dependencies are followed | Met | Dependabot's alerts and updates, on the versions of Cargo.lock |
 | Vulnerabilities can be reported privately | Met | [SECURITY.md](../SECURITY.md) |
-| The origin of a release can be checked | Met | From the release after 0.12.1: signed RPMs, and a provenance attestation that names the workflow and the commit ([deployment.md](deployment.md)) |
-| A release lists its components (SBOM) | Met | From the release after 0.12.1: a CycloneDX file for each program, with its Rust dependencies; the system libraries are the RPM's dependencies |
+| The origin of a release can be checked | Met | From 0.12.2: signed RPMs, and a provenance attestation that names the workflow and the commit ([deployment.md](deployment.md)) |
+| A release lists its components (SBOM) | Met | From 0.12.2: a CycloneDX file for each program, with its Rust dependencies; the system libraries are the RPM's dependencies |
