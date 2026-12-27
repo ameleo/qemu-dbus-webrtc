@@ -73,6 +73,31 @@ For VMs reached through their QMP socket (an adapter's `qmp` display, or
 `[[vm]] qmp`), the socket must be writable by the service user, as `connect()` requires write
 access.
 
+**The devices it may open.** The unit lets the service open the GPUs' nodes (`/dev/dri`) and the
+TPM `/dev/tpmrm0`, nothing else. A `[broker] tpm` that names another device needs a drop-in
+(`systemctl edit qemu-dbus-webrtc`) with its `DeviceAllow=`.
+
+**Behind a broker, no TCP port.** The host then connects to the broker and accepts no TCP
+connection. A drop-in can hold it to that:
+
+```
+[Service]
+SocketBindDeny=tcp
+```
+
+Leave it out if the server listens itself, for its own page or for its metrics.
+
+## The VMs' network
+
+The console does not use the VMs' network: any setup works, and the choice is yours. One thing to
+know about QEMU's user-mode network (libvirt's `<interface type='user'>`, QEMU's `-netdev user`):
+QEMU opens the guest's connections itself, as a process of the host. By default, the guest then:
+
+- reaches the services that listen on the host's loopback only, at `10.0.2.2` (a database on
+  `127.0.0.1`, for example);
+- reaches the local network from the host's address: the host's firewall sees these connections
+  as the host's own.
+
 ## SELinux
 
 Enterprise Linux's targeted policy does not cover libvirt's D-Bus display: each VM's private
