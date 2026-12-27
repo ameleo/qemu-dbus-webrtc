@@ -110,7 +110,7 @@ host, or through a TURN relay. Details in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 | | Feature | Agentless |
 |:---:|---|:---:|
-| 🎬 | **Smooth, sharp video:** AV1, HEVC or VP9 encoded on the host's GPU, up to 240 fps, 4:4:4 for crisp text | ✅ |
+| 🎬 | **Smooth, sharp video:** AV1, HEVC or VP9 encoded on the host's GPU, 120 fps recommended, up to 240 supported, 4:4:4 for crisp text | ✅ |
 | 🖥️ | **Up to four monitors,** following the client's layout; the resolution follows the window | ✅ |
 | ⌨️ | **Keyboard and mouse:** the guest's own keyboard layout; the pointer across all monitors (QEMU patch) | ✅ |
 | 🔊 | **Sound and microphone** | ✅ |

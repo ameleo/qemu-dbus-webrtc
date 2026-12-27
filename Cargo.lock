@@ -1535,9 +1535,9 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "libc"
-version = "0.2.191"
+version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "libloading"
@@ -2220,7 +2220,7 @@ dependencies = [
 
 [[package]]
 name = "qdw-adapter"
-version = "0.11.0"
+version = "0.12.2"
 dependencies = [
  "futures-util",
  "serde",
@@ -2231,7 +2231,7 @@ dependencies = [
 
 [[package]]
 name = "qdw-adapter-libvirt"
-version = "0.11.0"
+version = "0.12.2"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -2244,14 +2244,14 @@ dependencies = [
 
 [[package]]
 name = "qdw-agent-protocol"
-version = "0.11.0"
+version = "0.12.2"
 dependencies = [
  "zbus",
 ]
 
 [[package]]
 name = "qdw-audio"
-version = "0.11.0"
+version = "0.12.2"
 dependencies = [
  "anyhow",
  "bindgen",
@@ -2262,7 +2262,7 @@ dependencies = [
 
 [[package]]
 name = "qdw-gpu-metrics"
-version = "0.11.0"
+version = "0.12.2"
 dependencies = [
  "anyhow",
  "libc",
@@ -2273,7 +2273,7 @@ dependencies = [
 
 [[package]]
 name = "qdw-protocol"
-version = "0.11.0"
+version = "0.12.2"
 dependencies = [
  "prost",
  "prost-build",
@@ -2287,7 +2287,7 @@ dependencies = [
 
 [[package]]
 name = "qdw-qemu"
-version = "0.11.0"
+version = "0.12.2"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -2301,7 +2301,7 @@ dependencies = [
 
 [[package]]
 name = "qdw-screen"
-version = "0.11.0"
+version = "0.12.2"
 dependencies = [
  "anyhow",
  "qdw-video",
@@ -2313,13 +2313,13 @@ dependencies = [
 
 [[package]]
 name = "qdw-video"
-version = "0.3.1"
-source = "git+https://github.com/ameleo/qdw-video?tag=v0.3.1#846f9330a0666820ed87dff7aa0e476f4ec80f75"
+version = "0.4.1"
+source = "git+https://github.com/ameleo/qdw-video?tag=v0.4.1#9993aa4ac7f65b12a12d40bc9566c97e91fdb811"
 
 [[package]]
 name = "qdw-video-software"
-version = "0.3.1"
-source = "git+https://github.com/ameleo/qdw-video?tag=v0.3.1#846f9330a0666820ed87dff7aa0e476f4ec80f75"
+version = "0.4.1"
+source = "git+https://github.com/ameleo/qdw-video?tag=v0.4.1#9993aa4ac7f65b12a12d40bc9566c97e91fdb811"
 dependencies = [
  "bindgen",
  "pkg-config",
@@ -2328,8 +2328,8 @@ dependencies = [
 
 [[package]]
 name = "qdw-video-vaapi"
-version = "0.3.1"
-source = "git+https://github.com/ameleo/qdw-video?tag=v0.3.1#846f9330a0666820ed87dff7aa0e476f4ec80f75"
+version = "0.4.1"
+source = "git+https://github.com/ameleo/qdw-video?tag=v0.4.1#9993aa4ac7f65b12a12d40bc9566c97e91fdb811"
 dependencies = [
  "bindgen",
  "pkg-config",
@@ -2343,7 +2343,7 @@ source = "git+https://github.com/ameleo/qdw-web?tag=v0.3.0#a960e686c8f43c5da5b43
 
 [[package]]
 name = "qemu-dbus-webrtc"
-version = "0.11.0"
+version = "0.12.2"
 dependencies = [
  "anyhow",
  "argon2",
@@ -2679,9 +2679,9 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.23.48"
+version = "0.23.49"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "86c8de8f13bac4bb046743409c751e2343621c0293a805c143ede57c5c95c3f8"
+checksum = "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
 dependencies = [
  "aws-lc-rs",
  "log",
@@ -3149,7 +3149,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

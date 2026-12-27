@@ -11,8 +11,8 @@ use std::pin::Pin;
 use qdw_protocol::broker::v1::broker_client::BrokerClient;
 use qdw_protocol::broker::v1::broker_server::{Broker, BrokerServer};
 use qdw_protocol::broker::v1::{
-    BrokerMessage, Connect, Hello, HostMessage, Inventory, RelayMessage, User, Vm, VmState,
-    broker_message, host_message, relay_message,
+    BrokerMessage, Connect, Exchanges, Hello, HostMessage, Inventory, RelayMessage, User, Vm,
+    VmState, broker_message, host_message, relay_message,
 };
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
@@ -72,6 +72,10 @@ impl Broker for TestBroker {
                 shadow: false,
                 power: false,
                 may_shadow: false,
+                exchanges: Some(Exchanges {
+                    clipboard_to_vm: true,
+                    ..Default::default()
+                }),
             })),
         }))
         .await
@@ -135,6 +139,7 @@ async fn host_and_broker() {
         host_message::Message::Hello(Hello {
             host_id: "host-1".into(),
             version: "0.2.0".into(),
+            enforces_exchanges: true,
         }),
         host_message::Message::Inventory(Inventory {
             vms: vec![Vm {

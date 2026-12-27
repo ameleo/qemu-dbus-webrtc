@@ -185,6 +185,36 @@ message SessionDescription {
   // to its own machine. The VM's definition decides whether its users attach USB devices, and
   // which (its slots and their filter).
   uint32 usb_slots = 7;
+  // In the server's offer: what the session may exchange, for the client to show only that. The
+  // server enforces it, whatever the client does. Absent from an older server, which refuses
+  // nothing. A shadow client exchanges nothing.
+  Exchanges exchanges = 8;
+}
+
+// What a session may exchange, besides the screen, the VM's sound, the keyboard and the pointer.
+// What is not said is refused: a copy is not announced to the other side, a request for it gets
+// nothing; a USB device, camera or printer is refused with its error; a printer announced with
+// its scanner comes without what is refused.
+message Exchanges {
+  // Text and images.
+  bool clipboard_to_vm = 1;
+  bool clipboard_from_vm = 2;
+  // Files, by the clipboard.
+  bool files_to_vm = 3;
+  bool files_from_vm = 4;
+  bool printing = 5;
+  // Apart from printing: a scan brings content into the VM, where a print takes it out.
+  bool scanning = 6;
+  Usb usb = 7;
+  bool camera = 8;
+  bool microphone = 9;
+
+  enum Usb {
+    NONE = 0;
+    // Security keys (FIDO) and smart card readers, by the classes of the device's interfaces.
+    SECURITY_KEYS = 1;
+    ALL = 2;
+  }
 }
 
 // A TURN server, as WebRTC's RTCIceServer: the URIs it is reached at (RFC 7065:
@@ -972,7 +1002,8 @@ message UsbDetach {
 }
 
 // The device left the guest: its slot closed on QEMU's side, or the server took it out because
-// more than 4 MiB the client sent for it were waiting for QEMU.
+// more than 4 MiB the client sent for it were waiting for QEMU, or because it is no security key
+// and the session may attach these only (Exchanges.usb).
 message UsbDetached {
   uint32 device = 1;
 }

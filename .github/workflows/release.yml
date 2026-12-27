@@ -1,6 +1,7 @@
 name: Release
 
-# A tag v<version> builds the RPM for Enterprise Linux 10 and publishes it in a GitHub release.
+# A tag v<version> builds the RPMs for Enterprise Linux 10, signs them, and publishes them in a
+# GitHub release with their SBOMs, their provenance attested.
 on:
   push:
     tags: ['v*']
@@ -48,17 +49,77 @@ jobs:
           path: '*.rpm'
           if-no-files-found: error
 
-  publish:
+  # What the Rust programs are made of, in CycloneDX, one file for each program.
+  sbom:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: SBOM
+        run: |
+          cargo install cargo-cyclonedx --version 0.5.10 --locked
+          cargo cyclonedx --format json --spec-version 1.5 --target x86_64-unknown-linux-gnu
+          # The versions are those of Cargo.lock, as in the RPMs' build.
+          git diff --exit-code Cargo.lock
+          mkdir sbom
+          cp server/qemu-dbus-webrtc.cdx.json adapters/libvirt/qdw-adapter-libvirt.cdx.json \
+            gpu-metrics/qdw-gpu-metrics.cdx.json sbom/
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sbom
+          path: sbom/*.cdx.json
+          if-no-files-found: error
+
+  # Apart from the build: the dependencies' build scripts run there, without the key in reach.
+  sign:
     needs: rpm
     runs-on: ubuntu-24.04
+    container: rockylinux/rockylinux:10
     timeout-minutes: 10
-    permissions:
-      contents: write
+    # Holds the secret RPM_SIGNING_KEY (packaging/signing).
+    environment: release
     steps:
+      - name: Tools
+        run: dnf install -y git rpm-sign gnupg2
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
           name: rpm
+          path: rpms
+      - name: Signatures
+        env:
+          RPM_SIGNING_KEY: ${{ secrets.RPM_SIGNING_KEY }}
+        run: packaging/signing/sign-rpms.sh rpms/*.rpm
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rpm-signed
+          path: rpms/*.rpm
+          if-no-files-found: error
+
+  publish:
+    needs: [sign, sbom]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      # The attestations: Sigstore's short-lived certificate, and GitHub's store.
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: rpm-signed
+      - uses: actions/download-artifact@v8
+        with:
+          name: sbom
+      - name: Provenance
+        uses: actions/attest@v4
+        with:
+          subject-path: |
+            *.rpm
+            *.cdx.json
       - name: GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -67,4 +128,5 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           awk -v v="$version" '$1 == "##" && $2 == v {on = 1; next} $1 == "##" {on = 0} on' CHANGELOG.md > notes.md
           test -s notes.md || { echo "no section for $version in CHANGELOG.md"; exit 1; }
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --notes-file notes.md ./*.rpm
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --notes-file notes.md \
+            ./*.rpm ./*.cdx.json packaging/signing/RPM-GPG-KEY-qemu-dbus-webrtc
