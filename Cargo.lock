@@ -2220,7 +2220,7 @@ dependencies = [
 
 [[package]]
 name = "qdw-adapter"
-version = "0.12.2"
+version = "0.13.0"
 dependencies = [
  "futures-util",
  "serde",
@@ -2231,7 +2231,7 @@ dependencies = [
 
 [[package]]
 name = "qdw-adapter-libvirt"
-version = "0.12.2"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -2244,14 +2244,14 @@ dependencies = [
 
 [[package]]
 name = "qdw-agent-protocol"
-version = "0.12.2"
+version = "0.13.0"
 dependencies = [
  "zbus",
 ]
 
 [[package]]
 name = "qdw-audio"
-version = "0.12.2"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "bindgen",
@@ -2262,7 +2262,7 @@ dependencies = [
 
 [[package]]
 name = "qdw-gpu-metrics"
-version = "0.12.2"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "libc",
@@ -2273,7 +2273,7 @@ dependencies = [
 
 [[package]]
 name = "qdw-protocol"
-version = "0.12.2"
+version = "0.13.0"
 dependencies = [
  "prost",
  "prost-build",
@@ -2287,7 +2287,7 @@ dependencies = [
 
 [[package]]
 name = "qdw-qemu"
-version = "0.12.2"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -2301,7 +2301,7 @@ dependencies = [
 
 [[package]]
 name = "qdw-screen"
-version = "0.12.2"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "qdw-video",
@@ -2343,7 +2343,7 @@ source = "git+https://github.com/ameleo/qdw-web?tag=v0.3.0#a960e686c8f43c5da5b43
 
 [[package]]
 name = "qemu-dbus-webrtc"
-version = "0.12.2"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "argon2",
