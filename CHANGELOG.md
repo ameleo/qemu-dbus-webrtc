@@ -3,7 +3,10 @@
 What each release brings. The packages are on the
 [releases page](https://github.com/ameleo/qemu-dbus-webrtc/releases).
 
-## Unreleased
+## 0.13.0 — 2026-12-28
+
+A broker can limit what each session exchanges with its VM. Hosts that use the libvirt adapter
+should update: a local user could cut it off.
 
 ### Added
 
@@ -17,6 +20,9 @@ What each release brings. The packages are on the
 
 - **The HTTPS server chooses the cipher suite**, AES-256-GCM first, instead of following the
   client's order, and resumes no TLS session: every connection makes a new key exchange.
+- **Browsers keep to HTTPS.** Every answer of a server reached directly carries
+  `Strict-Transport-Security`, for a year. Browsers apply it to every port of the server's name,
+  and then refuse to pass a certificate error: see [deployment.md](docs/deployment.md).
 - **A local user of the host could cut the libvirt adapter off from the system bus** with a single
   message ([RUSTSEC-2026-0724](https://rustsec.org/advisories/RUSTSEC-2026-0724), in zbus).
   serde_json, url and curve25519-dalek also move to versions without known vulnerabilities.

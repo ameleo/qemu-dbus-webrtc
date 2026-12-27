@@ -4,7 +4,7 @@
 # the CI's container has the network. The tarball's top directory is %{name}-%{version}.
 
 Name:           qemu-dbus-webrtc
-Version:        0.12.2
+Version:        0.13.0
 Release:        1%{?dist}
 Summary:        WebRTC console for QEMU virtual machines
 License:        MPL-2.0
@@ -185,6 +185,11 @@ install -D -m 0644 packaging/selinux/qemu-dbus-webrtc.if %{buildroot}%{_datadir}
 %{_datadir}/selinux/devel/include/distributed/qemu-dbus-webrtc.if
 
 %changelog
+* Mon Dec 28 2026 Mickaël Bourneuf <mickael.bourneuf@ameleo.fr> - 0.13.0-1
+- A broker may limit what a session exchanges with its VM
+- A local user can no longer cut the libvirt adapter off from the system bus
+- The HTTPS server orders the cipher suites, resumes no session and sends HSTS
+
 * Sun Dec 27 2026 Mickaël Bourneuf <mickael.bourneuf@ameleo.fr> - 0.12.2-1
 - The service opens the GPUs' nodes and /dev/tpmrm0 only, and no longer sees other processes
 - No core dump of the service is kept
