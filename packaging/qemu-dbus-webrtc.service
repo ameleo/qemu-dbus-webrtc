@@ -36,12 +36,19 @@ StateDirectoryMode=0700
 ReadWritePaths=/run/qemu-dbus-webrtc
 ProtectHome=yes
 PrivateTmp=yes
+# Two kinds of device, besides /dev/null and the like: the GPUs' nodes (encoding), and the TPM
+# that holds the host's key to a broker ([broker] tpm, this one by default).
+DevicePolicy=closed
+DeviceAllow=char-drm rw
+DeviceAllow=/dev/tpmrm0 rw
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
 ProtectControlGroups=yes
 ProtectClock=yes
 ProtectHostname=yes
+# The other accounts' processes do not show in /proc.
+ProtectProc=invisible
 RestrictNamespaces=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes
