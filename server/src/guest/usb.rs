@@ -5,7 +5,8 @@
 //!
 //! The user's client offers a device on the "usb" data channel; the server opens a free slot
 //! and relays the usbredir stream between the channel and the slot as it comes, both ways,
-//! reading none of it: the client speaks usbredir with QEMU, which decides what the guest takes.
+//! reading none of it, except in a session that may attach security keys only ([`KeysOnly`]): the
+//! client speaks usbredir with QEMU, which decides what the guest takes.
 //! Closing the slot's stream takes the device out of the guest: when the client takes it back,
 //! when its session ends, or when another client takes the session over. A slot that closes on
 //! QEMU's side (the VM stopped, usb-redir dropped the device) is told to the client.
@@ -37,7 +38,9 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tracing::{debug, info, warn};
 
 use super::ippusb;
+use super::usbkeys::{KeysOnly, Stop};
 use crate::host::audit;
+use crate::host::exchanges::{Exchanges, Usb as Devices};
 
 /// The most bytes of a device QEMU wrote that wait for the client's connection to take them.
 /// Above what a fast link holds in flight (100 Mbit/s over 50 ms is 625 KB): the budget does not
@@ -211,11 +214,13 @@ impl Usb {
 
     /// The devices of a viewer. A shadow client brings none: its messages about devices never
     /// come here (`session::viewer`). Its events, its devices' bytes and closings, come in
-    /// [`UsbFollow`]. `account`: the viewer's user, whose cameras it may take back.
+    /// [`UsbFollow`]. `account`: the viewer's user, whose cameras it may take back. `exchanges`:
+    /// which devices it may bring.
     pub fn viewer(
         self: &Arc<Self>,
         account: String,
         audit: audit::Devices,
+        exchanges: Exchanges,
     ) -> (ViewerUsb, UsbFollow) {
         let (events_tx, events) = mpsc::unbounded_channel();
         let (camera_calls_tx, camera_calls) = mpsc::unbounded_channel();
@@ -224,6 +229,7 @@ impl Usb {
             usb: self.clone(),
             account,
             audit,
+            allowed: exchanges,
             devices: HashMap::new(),
             next_serial: 0,
             events: events_tx,
@@ -380,6 +386,8 @@ struct Attached {
     slot: String,
     /// The client's description, for its device map.
     attach: UsbAttach,
+    /// In a session that may attach security keys only: whether it is one.
+    keys_only: Option<KeysOnly>,
     _counted: crate::metrics::Held,
 }
 
@@ -388,6 +396,8 @@ pub struct ViewerUsb {
     usb: Arc<Usb>,
     account: String,
     audit: audit::Devices,
+    /// The devices it may bring.
+    allowed: Exchanges,
     /// By the client's id of the device.
     devices: HashMap<u32, Attached>,
     next_serial: u64,
@@ -647,10 +657,15 @@ impl ViewerUsb {
                 vec![self.attach(attach).await]
             }
             Some(usb_client_message::Message::Data(UsbData { device, bytes })) => {
-                let Some(attached) = self.devices.get(&device) else {
+                let Some(attached) = self.devices.get_mut(&device) else {
                     debug!(device, "usbredir bytes for no device");
                     return Ok(Vec::new());
                 };
+                if let Some(keys) = &mut attached.keys_only
+                    && let Err(stop) = keys.client_sent(&bytes)
+                {
+                    return Ok(vec![self.not_a_key(device, stop)]);
+                }
                 match attached.to_qemu.send(bytes) {
                     Ok(()) => Vec::new(),
                     Err(Overloaded) => {
@@ -680,6 +695,15 @@ impl ViewerUsb {
         if self.devices.contains_key(&device) {
             return refused(device, "a device of this id is attached already");
         }
+        let keys_only = match self.allowed.usb {
+            Devices::All => None,
+            Devices::SecurityKeys => Some(KeysOnly::default()),
+            Devices::None => {
+                info!(device = described, "USB device refused: not allowed");
+                self.audit.usb(true, &described, None, false);
+                return refused(device, "USB devices are not allowed in this session");
+            }
+        };
         let (taken, stream) = match self.usb.plug().await {
             Ok(Some(plugged)) => plugged,
             Ok(None) => {
@@ -717,12 +741,56 @@ impl ViewerUsb {
                 described,
                 slot,
                 attach,
+                keys_only,
                 _counted: crate::metrics::usb_device(),
             },
         );
         encode(usb_server_message::Message::Attached(UsbAttached {
             device,
         }))
+    }
+
+    /// The device is not a security key, all the session may attach, or does not say what it is:
+    /// it leaves before the guest sees it. The message that tells the client.
+    fn not_a_key(&mut self, device: u32, stop: Stop) -> Vec<u8> {
+        if let Some(described) = self.devices.get(&device).map(|a| a.described.clone()) {
+            warn!(
+                device = described,
+                ?stop,
+                "USB device refused: only security keys are allowed"
+            );
+            self.audit.usb(true, &described, None, false);
+        }
+        self.detach(device);
+        encode(usb_server_message::Message::Detached(UsbDetached {
+            device,
+        }))
+    }
+
+    /// Unplug the cameras this account's last session left in the guest, if this one may bring
+    /// none.
+    pub fn unplug_refused(&self) {
+        if self.allowed.camera {
+            return;
+        }
+        let mut gone = false;
+        self.usb
+            .parked
+            .lock()
+            .unwrap()
+            .retain(|(account, name), parked| {
+                let keep = *account != self.account;
+                if !keep {
+                    info!(camera = name, "UVC camera unplugged: not allowed any more");
+                    parked.expiry.abort();
+                    parked.camera.task.abort();
+                    gone = true;
+                }
+                keep
+            });
+        if gone {
+            self.usb.changed();
+        }
     }
 
     /// Take the device out of the guest: its slot's stream closes.
@@ -752,6 +820,14 @@ impl ViewerUsb {
                 bytes,
                 held,
             } if current(&self.devices, device, serial) => {
+                if let Some(keys) = self
+                    .devices
+                    .get_mut(&device)
+                    .and_then(|a| a.keys_only.as_mut())
+                    && let Err(stop) = keys.qemu_sent(&bytes)
+                {
+                    return vec![(self.not_a_key(device, stop), None)];
+                }
                 vec![(
                     encode(usb_server_message::Message::Data(UsbData { device, bytes })),
                     Some(held),
@@ -797,6 +873,12 @@ impl ViewerUsb {
         }
         if announced(&mut self.cameras, id) {
             return Err("this camera id is announced already".into());
+        }
+        if !self.allowed.camera {
+            info!(camera = name, "UVC camera refused: not allowed");
+            let described = format!("{name} (UVC camera)");
+            self.audit.usb(true, &described, None, false);
+            return Err("cameras are not allowed in this session".into());
         }
         let key = (self.account.clone(), name.clone());
         let parked = self.usb.parked.lock().unwrap().remove(&key);
@@ -1071,8 +1153,15 @@ impl ViewerUsb {
     }
 
     /// Show the client's printer in the guest as an IPP-over-USB printer, in a free slot.
-    async fn ipp_printer(&mut self, announce: IppPrinterAnnounce) -> Result<(), String> {
+    /// Without the right to scan, it comes without its scanner; without the right to print, the
+    /// scanner alone works.
+    async fn ipp_printer(&mut self, mut announce: IppPrinterAnnounce) -> Result<(), String> {
         let id = announce.id;
+        let printing = self.allowed.printing;
+        if !self.allowed.scanning && !announce.escl.is_empty() {
+            info!(printer = announce.name, "its scanner left out: not allowed");
+            announce.escl.clear();
+        }
         let kind = if announce.escl.is_empty() {
             "IPP printer"
         } else {
@@ -1090,6 +1179,11 @@ impl ViewerUsb {
             .is_some_and(|p| !p.task.is_finished())
         {
             return Err("a printer of this id is announced already".into());
+        }
+        if !printing && announce.escl.is_empty() {
+            info!(printer = described, "IPP printer refused: not allowed");
+            self.audit.usb(true, &described, None, false);
+            return Err("printing is not allowed in this session".into());
         }
         let real = super::ipp::Uri::parse(&announce.uri)
             .ok_or("the printer's URI is no ipp:// or ipps:// URI")?;
@@ -1138,8 +1232,17 @@ impl ViewerUsb {
                     event: Some(event),
                 });
             };
-            if let Err(e) =
-                ippusb::run(stream, identity, real, escl, exchanges, commands_rx, emit).await
+            if let Err(e) = ippusb::run(
+                stream,
+                identity,
+                real,
+                escl,
+                printing,
+                exchanges,
+                commands_rx,
+                emit,
+            )
+            .await
             {
                 warn!(printer = id, error = %format!("{e:#}"), "IPP printer stopped");
             }
@@ -1500,6 +1603,162 @@ mod tests {
         assert_eq!(expire(&mut parked, &key, 2, |&g| g), Some(2));
         assert!(parked.is_empty());
         assert_eq!(expire(&mut parked, &key, 2, |&g| g), None);
+    }
+
+    /// The devices of a viewer allowed `exchanges`, and the VM's end of its bus.
+    async fn viewer(exchanges: Exchanges) -> (Arc<Usb>, ViewerUsb, zbus::Connection) {
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (vm, connection) = tokio::try_join!(
+            zbus::connection::Builder::unix_stream(theirs)
+                .server(zbus::Guid::generate())
+                .p2p()
+                .build(),
+            zbus::connection::Builder::unix_stream(ours).p2p().build(),
+        )
+        .unwrap();
+        let usb = Usb::new(connection);
+        let audit = audit::Client::new("alice", "vm", None).session(false);
+        let (viewer, _) = usb.viewer("alice".into(), audit.devices(), exchanges);
+        (usb, viewer, vm)
+    }
+
+    /// What the client is answered to a USB device, a camera, a printer, and a printer with its
+    /// scanner: whether each is refused as not allowed. The VM's bus is closed: what is allowed
+    /// fails there, with another reason.
+    async fn refusals(exchanges: Exchanges) -> [bool; 4] {
+        let (_usb, mut viewer, vm) = viewer(exchanges).await;
+        vm.close().await.unwrap();
+        let attach = UsbClientMessage {
+            message: Some(usb_client_message::Message::Attach(UsbAttach::default())),
+        };
+        let answer = viewer.message(&attach.encode_to_vec()).await.unwrap();
+        let answer = UsbServerMessage::decode(&answer[0][..]).unwrap().message;
+        let Some(usb_server_message::Message::Refused(usb)) = answer else {
+            panic!("{answer:?}");
+        };
+        let size = super::super::uvc::FrameSize::new(0, 640, 480, 30, 1).unwrap();
+        let camera = viewer.camera(1, "Camera".into(), vec![size], Vec::new());
+        let camera = camera.await.unwrap_err();
+        let mut printer = async |id, escl: &str| {
+            let announce = IppPrinterAnnounce {
+                id,
+                uri: "ipp://10.0.0.5/ipp/print".into(),
+                device_id: "MFG:HP;MDL:X;".into(),
+                name: "Printer".into(),
+                escl: escl.into(),
+                ..Default::default()
+            };
+            viewer.ipp_printer(announce).await.unwrap_err()
+        };
+        let alone = printer(1, "").await;
+        let scanner = printer(2, "http://10.0.0.5/eSCL").await;
+        [usb.reason, camera, alone, scanner].map(|e| e.contains("not allowed"))
+    }
+
+    /// Each device is refused without its own right, and by that right alone.
+    #[tokio::test]
+    async fn devices_not_allowed_are_refused() {
+        assert_eq!(refusals(Exchanges::ALL).await, [false; 4]);
+        assert_eq!(refusals(Exchanges::default()).await, [true; 4]);
+        let with = |change: fn(&mut Exchanges)| {
+            let mut exchanges = Exchanges::default();
+            change(&mut exchanges);
+            refusals(exchanges)
+        };
+        let usb = with(|e| e.usb = Devices::All).await;
+        assert_eq!(usb, [false, true, true, true]);
+        let keys = with(|e| e.usb = Devices::SecurityKeys).await;
+        assert_eq!(keys, [false, true, true, true]);
+        let camera = with(|e| e.camera = true).await;
+        assert_eq!(camera, [true, false, true, true]);
+        let printing = with(|e| e.printing = true).await;
+        assert_eq!(printing, [true, true, false, false]);
+        // A printer's scanner alone.
+        let scanning = with(|e| e.scanning = true).await;
+        assert_eq!(scanning, [true, true, true, false]);
+    }
+
+    /// A device attached in a session for security keys only: one that is not leaves before
+    /// QEMU gets what it is.
+    #[tokio::test]
+    async fn a_device_that_is_no_key_leaves() {
+        use super::super::usbredir::{encode as packet, hello, packet as kind};
+        let keys = Exchanges {
+            usb: Devices::SecurityKeys,
+            ..Default::default()
+        };
+        let (_usb, mut viewer, _vm) = viewer(keys).await;
+        let (to_qemu, mut from_client) = ToQemu::new();
+        viewer.devices.insert(
+            1,
+            Attached {
+                serial: 0,
+                to_qemu,
+                relay: tokio::spawn(std::future::pending::<()>()).abort_handle(),
+                described: "0781:5567 Stick".into(),
+                slot: "charredir0".into(),
+                attach: UsbAttach::default(),
+                keys_only: Some(KeysOnly::default()),
+                _counted: crate::metrics::usb_device(),
+            },
+        );
+        let held = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+        let from_qemu = viewer.event(Event::Data {
+            device: 1,
+            serial: 0,
+            bytes: hello(),
+            held,
+        });
+        assert_eq!(from_qemu.len(), 1);
+        let data = |bytes| {
+            UsbClientMessage {
+                message: Some(usb_client_message::Message::Data(UsbData {
+                    device: 1,
+                    bytes,
+                })),
+            }
+            .encode_to_vec()
+        };
+        assert!(viewer.message(&data(hello())).await.unwrap().is_empty());
+        assert_eq!(from_client.recv().await.unwrap(), hello());
+        // One interface, of mass storage.
+        let mut info = vec![0; 132];
+        info[0] = 1;
+        info[4 + 32] = 0x08;
+        let stick = data(packet(kind::INTERFACE_INFO, 0, true, &info));
+        let told = viewer.message(&stick).await.unwrap();
+        let told = UsbServerMessage::decode(&told[0][..]).unwrap().message;
+        assert!(matches!(
+            told,
+            Some(usb_server_message::Message::Detached(UsbDetached {
+                device: 1
+            }))
+        ));
+        assert!(viewer.devices.is_empty());
+        assert_eq!(from_client.recv().await, None, "QEMU got the interfaces");
+    }
+
+    /// A camera the account's last session left in the guest goes when this one may bring none;
+    /// another account's stays.
+    #[tokio::test]
+    async fn a_camera_not_allowed_any_more_is_unplugged() {
+        let (usb, allowed, _vm) = viewer(Exchanges::ALL).await;
+        for account in ["alice", "bob"] {
+            usb.park(account, uvc_camera(tokio::spawn(std::future::pending())));
+        }
+        allowed.unplug_refused();
+        assert_eq!(usb.parked.lock().unwrap().len(), 2);
+        let audit = audit::Client::new("alice", "vm", None).session(false);
+        let (refused, _) = usb.viewer("alice".into(), audit.devices(), Exchanges::default());
+        refused.unplug_refused();
+        let left: Vec<String> = usb
+            .parked
+            .lock()
+            .unwrap()
+            .keys()
+            .map(|(account, _)| account.clone())
+            .collect();
+        assert_eq!(left, ["bob"]);
     }
 
     #[test]

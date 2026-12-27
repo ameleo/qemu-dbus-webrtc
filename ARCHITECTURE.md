@@ -338,7 +338,7 @@ sequenceDiagram
     end
     U->>B: Sign in, open a VM
     Note over B: Authenticate the user, check access
-    B->>H: Connect (VM, view-only, rights)
+    B->>H: Connect (VM, view-only, rights, exchanges)
     H->>B: Relay stream
     H->>Q: Attach, if first client
     U-)H: Signaling, relayed by the broker over Relay
@@ -351,6 +351,29 @@ For each `Connect`, the host calls `Relay`. The broker carries the user's signal
 it, as a WebSocket would. The host serves the user as one of its own clients and trusts the
 broker's authorization (`session::Admission::Broker`): the user may open only the VM that `Connect`
 names, view-only when it says so.
+
+`Connect` may also say what the session exchanges between the client and the VM: the clipboard's
+text and images, and its files, each way; printing; scanning; USB devices (none, security keys
+only, all); cameras; the microphone. What it leaves out is refused, and without `exchanges` the
+VM's definition alone decides. The host enforces it and the offer tells the client, which shows
+only what is allowed:
+
+- **Clipboard:** what is refused is neither announced to the other side nor read from it. A copy
+  the guest may not get also takes back the client's previous one.
+- **Printing and scanning:** without scanning, a printer comes without its scanner. Without
+  printing, a printer with its scanner still shows in the guest, but the server refuses its jobs
+  (`client-error-not-authorized`); one without a scanner is refused.
+- **USB devices, cameras:** refused when the client announces them, and recorded as refused in the
+  audit trail. A camera kept from the user's previous session is unplugged.
+- **Microphone:** the client is never asked for it, and what it sends is dropped.
+
+The VM's definition stays the limit: these rights only take away from it. A VM without `usb-redir`
+slots takes no USB device, camera, printer nor scanner, and one without the guest agent's channel
+copies nothing, whatever the broker allows. To shut an exchange for good, leave its device out of
+the definition: neither the broker nor the server can then open it.
+
+The host says in its `Hello` that it enforces them (`enforces_exchanges`), as an older host would
+ignore them.
 
 The host ends a relayed session with a `Close` that carries the WebSocket status. It then waits
 for the broker to end the call: dropping the call would cancel the stream and lose the last
@@ -780,7 +803,7 @@ stream.
 USB devices do not go through the guest agent. QEMU's `usb-redir` device puts the client's device
 itself on the guest's USB bus, so the guest uses its own drivers, from the logon screen on. The
 server relays the usbredir protocol between a data channel and a QEMU character device, and reads
-none of it.
+none of it, except in a session limited to security keys (below).
 
 Browsers cannot do it: WebUSB blocks most device classes, security keys included. USB
 redirection therefore needs the native client.
@@ -796,8 +819,9 @@ A VM has a fixed number of USB slots: `usb-redir` devices whose character device
 D-Bus display, named `org.qemu.usbredir` (see [USB devices](docs/guests.md#usb-devices)). A slot
 stays out of the guest's sight until it opens. Whether a VM's users attach USB devices, and which,
 is for the VM's definition to say (its slots, and a `<redirfilter>`), not for the server's
-configuration nor the broker. Inside the guest, its own policies apply to these devices as to any
-USB device: device installation restrictions, removable storage access, BitLocker To Go.
+configuration. A broker can allow less for a session, never more: no device, or security keys only.
+Inside the guest, its own policies apply to these devices as to any USB device: device
+installation restrictions, removable storage access, BitLocker To Go.
 
 The offer tells the client how many devices it may attach (`usb_slots`): none for a shadow client
 or a VM without slots. The client offers a device (`UsbAttach`), the server opens a free slot (D-Bus `Register` with one end of a socket
@@ -816,6 +840,13 @@ device out and tells the client (`UsbDetached`).
 The vendor and product ids in `UsbAttach` are the client's word, kept in the audit trail
 (`USER_DEVICE`, `op=usb-attach` and `op=usb-detach`) and the logs. What the guest may take is
 decided by QEMU's usb-redir filter, which reads the device's own descriptors.
+
+In a session limited to security keys, the server follows the client's usbredir packets and
+checks the interfaces the device declares, before QEMU gets them and each time they change: HID
+and smart card only, with at least one smart card interface or one HID interface without subclass
+nor protocol, as FIDO's is. Any other device is taken out (`UsbDetached`). It relies on what the
+client says of the device: it stops a USB stick shared from an ordinary client, not a modified
+client that disguises one. A few keyboards and mice have such a HID interface too, and pass.
 
 ### Printers and scanners
 

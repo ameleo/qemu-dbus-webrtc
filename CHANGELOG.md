@@ -3,6 +3,21 @@
 What each release brings. The packages are on the
 [releases page](https://github.com/ameleo/qemu-dbus-webrtc/releases).
 
+## Unreleased
+
+### Added
+
+- **A broker can limit what a session exchanges** between the client and the VM: the clipboard and
+  its files, each way, printing, scanning, USB devices (none, security keys only, all), cameras
+  and the microphone. The host enforces it and tells the client. Nothing changes with a broker
+  that does not send these rights, nor without a broker. See
+  [ARCHITECTURE.md](ARCHITECTURE.md#connection-broker).
+
+### Security
+
+- **The HTTPS server chooses the cipher suite**, AES-256-GCM first, instead of following the
+  client's order, and resumes no TLS session: every connection makes a new key exchange.
+
 ## 0.12.2 — 2026-12-27
 
 The packaged service is more confined, and what a release holds can be checked. The server itself

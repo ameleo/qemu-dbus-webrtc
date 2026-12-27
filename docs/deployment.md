@@ -58,11 +58,12 @@ service refuses to start until each one is a real hash or removed.
    ```
 
 **Checking the packages.** The RPMs are signed from 0.12.2 on. Import the key once, then
-check the packages before installing them; each line must end with `digests signatures OK`:
+check the packages before installing them; each line must end with `digests signatures OK`
+(`LC_ALL=C` keeps the messages in English, whatever the system's language):
 
 ```
 rpm --import https://raw.githubusercontent.com/ameleo/qemu-dbus-webrtc/main/packaging/signing/RPM-GPG-KEY-qemu-dbus-webrtc
-rpmkeys --checksig qemu-dbus-webrtc*.rpm
+LC_ALL=C rpmkeys --checksig qemu-dbus-webrtc*.rpm
 ```
 
 The key's fingerprint is `9C7A 62A1 4505 EC7F F818 ADA3 7B84 EE4C 0C30 F9FF`. `digests OK` alone means that the package is not signed.
@@ -197,6 +198,12 @@ journal, `dbus-daemon`).
 them, the service's group reads them. A host behind a broker has none (the broker refuses them).
 The service picks up a renewed certificate on `systemctl restart qemu-dbus-webrtc`. Connected clients reconnect by themselves after the
 restart, to a guest session locked as on any departure.
+
+**HTTPS only (HSTS).** The server tells browsers to reach its host name in HTTPS only, for a year
+after each visit. Browsers apply this to every port of that name, and no longer let users pass a
+certificate error on it. So give the server a name of its own if the same name also serves plain
+HTTP pages, and renew the certificate before it expires. Subdomains are not affected, and browsers
+ignore it for an IP address or a certificate they do not trust.
 
 **Sealing the key to the TPM.** With a TPM 2.0, the key can be sealed to the machine, so that a
 copy of the disk or a backup does not expose it:

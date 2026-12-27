@@ -10,5 +10,6 @@ pub mod consent;
 pub mod ipp;
 pub mod ippusb;
 pub mod usb;
+pub mod usbkeys;
 pub mod usbredir;
 pub mod uvc;

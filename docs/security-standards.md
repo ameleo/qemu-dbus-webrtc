@@ -16,6 +16,7 @@ The table follows the code: a change that affects a row updates it in the same p
 | Short name | Document |
 |---|---|
 | ANSSI TLS | *Recommandations de sécurité relatives à TLS*, v1.2, 26 March 2020 |
+| ANSSI Crypto | *Règles et recommandations concernant le choix et le dimensionnement des mécanismes cryptographiques*, ANSSI-PG-083, v3.00, 20 March 2026 |
 | ANSSI Auth | *Recommandations relatives à l'authentification multifacteur et aux mots de passe*, v2.0, 8 October 2021 |
 | ANSSI Linux | *Recommandations de sécurité relatives à un système GNU/Linux*, v2.0, 3 October 2022 |
 | ANSSI Admin | *Recommandations relatives à l'administration sécurisée des systèmes d'information*, ANSSI-PA-022, v3.0, 11 May 2021 |
@@ -25,8 +26,8 @@ The table follows the code: a change that affects a row updates it in the same p
 
 ## TLS (the viewer's page and signaling, the connection to a broker)
 
-rustls on aws-lc-rs, with its default protocol versions and cipher suites
-([server/src/tls.rs](../server/src/tls.rs)).
+rustls on aws-lc-rs, with its default protocol versions and cipher suites; the server chooses the
+suite and resumes no session ([server/src/tls.rs](../server/src/tls.rs)).
 
 | Recommendation | Status | How |
 |---|---|---|
@@ -34,12 +35,20 @@ rustls on aws-lc-rs, with its default protocol versions and cipher suites
 | ANSSI TLS R3, R4: prefer TLS 1.3, accept TLS 1.2, nothing older | Met | rustls implements TLS 1.3 and 1.2 only |
 | ANSSI TLS R6, R7: forward secrecy, ECDHE | Met | Every key exchange is ephemeral: X25519MLKEM768, then ECDHE (P-384, X25519, P-256) |
 | ANSSI TLS R9, R10, R11: AES or ChaCha20, AEAD, SHA-2 | Met | rustls's suites are AES-GCM and ChaCha20-Poly1305 with SHA-256/384, no CBC |
+| ANSSI TLS R12: several cipher suites | Met | AES-256-GCM, AES-128-GCM and ChaCha20-Poly1305, in TLS 1.3 and 1.2 |
+| ANSSI TLS R13: the server's order of suites prevails | Met | AES-256-GCM first, whatever the client's order |
+| ANSSI TLS R14: the recommended extensions | Met | rustls supports them, `extended_master_secret` included. Not `encrypt_then_mac`, which concerns CBC suites only |
+| ANSSI TLS R16: none of the discouraged extensions | Met | The server answers none of them (`max_fragment_length`, `truncated_hmac`, `heartbeat`, `early_data`...) |
+| ANSSI TLS R17, R18: robust randoms, the server's with the downgrade marker | Met | aws-lc-rs's generator; rustls marks the random of a TLS 1.2 answer |
 | ANSSI TLS R19: no TLS compression | Met | rustls does not implement it |
 | ANSSI TLS R23: no 0-RTT data | Met | The server accepts no early data (rustls default) |
-| ANSSI TLS R20, R21: ticket lifetime, resumption with key exchange | Not checked | rustls defaults, not yet compared with the text of these two. TLS 1.3: a resumed session always makes a new key exchange, and its ticket is announced for 24 h; TLS 1.2: a resumed session makes none. The sessions are kept in the server's memory only, 256 at most |
+| ANSSI TLS R20, R21: tickets of 24 h at most, resumption with a key exchange | Met | The server issues no ticket and keeps no session: every connection makes a new key exchange |
+| ANSSI TLS R22: secure renegotiation | Met | rustls does not renegotiate, and answers `renegotiation_info` in TLS 1.2 |
 | ANSSI TLS R24 to R39: the certificate (signature, validity, key size, usages, revocation, CT) | Deployment | The certificate is the administrator's; one from a public CA meets most of them |
 | ANSSI PQC §1.1, ANSSI TLS PQ §3.2.1: hybrid key exchange during the transition | Met | X25519MLKEM768 comes first; P-384, X25519 and P-256 for clients without it |
 | ANSSI PQC (ML-KEM parameters): security level 3 or, preferably, 5 | Met | ML-KEM-768 is level 3 |
+| ANSSI Crypto RègleTailleCléSym, RecoPQTailleCléSym: symmetric keys of 128 bits at least, 192 against a quantum computer | Met | AES-256 with every client that supports it, 128 bits at least otherwise |
+| ANSSI Crypto RègleMAC: integrity tags of 96 bits at least (media) | Partial | SRTP with AES-GCM comes first (128-bit tags); a client without it gets `AES128_CM_SHA1_80`, whose tag is 80 bits |
 | Media (WebRTC DTLS-SRTP) key exchange | Gap | Not post-quantum: DTLS 1.2 as WebRTC uses it, ECDHE only |
 
 ## Authentication (direct mode)
@@ -85,7 +94,7 @@ authenticated connection to the broker.
 
 | Recommendation | Status | How |
 |---|---|---|
-| ANSSI Admin R9--: an administration workstation reaching the office environment (for example a VDI) by remote connection only, with the functions exchanging information between the two disabled | Partial | Exchanges (clipboard, USB, printing, cameras) exist only when the VM's definition has their device (the guest agent's `fr.ameleo.agent.0` channel, `usb-redir`): a VM without them exchanges nothing. No per-account switch in the server yet |
+| ANSSI Admin R9--: an administration workstation reaching the office environment (for example a VDI) by remote connection only, with the functions exchanging information between the two disabled | Partial | Exchanges (clipboard, USB, printing, cameras) exist only when the VM's definition has their device (the guest agent's `fr.ameleo.agent.0` channel, `usb-redir`): a VM without them exchanges nothing, whatever a connection broker allows. A broker can allow less for a session ([ARCHITECTURE.md](../ARCHITECTURE.md#connection-broker)). No such setting in the server's own configuration yet |
 
 ## Other measures
 
@@ -95,7 +104,7 @@ Measures that are not tied to a numbered recommendation above.
 |---|---|---|
 | The page runs its own code only, and no other site can frame it | Met | Content Security Policy without inline script or style, `X-Frame-Options: DENY`, `nosniff`, `no-referrer` ([server/src/session/http.rs](../server/src/session/http.rs)) |
 | Another site's page cannot open a session from the user's browser | Met | The signaling refuses a WebSocket whose `Origin` is not the server's |
-| The browser keeps to HTTPS (HSTS) | Gap | The server does not send `Strict-Transport-Security` |
+| The browser keeps to HTTPS (HSTS) | Met | `Strict-Transport-Security` for a year on every answer of the server, without its subdomains ([deployment.md](deployment.md#certificate)) |
 | Input from the network and the guests is fuzzed | Met | On pull requests and every night ([fuzz.yml](../.github/workflows/fuzz.yml)) |
 | Known vulnerabilities in the dependencies are followed | Met | Dependabot's alerts and updates, on the versions of Cargo.lock |
 | Vulnerabilities can be reported privately | Met | [SECURITY.md](../SECURITY.md) |
