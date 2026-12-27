@@ -57,6 +57,26 @@ service refuses to start until each one is a real hash or removed.
    systemctl enable --now qdw-gpu-metrics.socket
    ```
 
+**Checking the packages.** The RPMs of the releases after 0.12.1 are signed. Import the key once,
+then check the packages before installing them; each line must end with `digests signatures OK`:
+
+```
+rpm --import https://raw.githubusercontent.com/ameleo/qemu-dbus-webrtc/main/packaging/signing/RPM-GPG-KEY-qemu-dbus-webrtc
+rpmkeys --checksig qemu-dbus-webrtc*.rpm
+```
+
+The key's fingerprint is `9C7A 62A1 4505 EC7F F818 ADA3 7B84 EE4C 0C30 F9FF`. `digests OK` alone means that the package is not signed.
+
+With the GitHub CLI, a package can also be traced to the workflow and the commit that built it:
+
+```
+gh attestation verify qemu-dbus-webrtc-<version>-1.el10.x86_64.rpm --repo ameleo/qemu-dbus-webrtc
+```
+
+Each release also lists what its programs are made of (SBOM, CycloneDX): one `.cdx.json` file for
+each, with its Rust dependencies. The system libraries they load are the RPM's own dependencies
+(`rpm -qp --requires`).
+
 For libvirt VMs, libvirt must let the service's account onto each VM's private display bus,
 which stock libvirt keeps to the QEMU user and root. Rebuild libvirt with the patch in
 [packaging/libvirt](../packaging/libvirt), then add to `/etc/libvirt/qemu.conf`:
