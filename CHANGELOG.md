@@ -17,6 +17,9 @@ What each release brings. The packages are on the
 
 - **The HTTPS server chooses the cipher suite**, AES-256-GCM first, instead of following the
   client's order, and resumes no TLS session: every connection makes a new key exchange.
+- **A local user of the host could cut the libvirt adapter off from the system bus** with a single
+  message ([RUSTSEC-2026-0724](https://rustsec.org/advisories/RUSTSEC-2026-0724), in zbus).
+  serde_json, url and curve25519-dalek also move to versions without known vulnerabilities.
 
 ## 0.12.2 — 2026-12-27
 
