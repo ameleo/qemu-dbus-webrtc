@@ -3,7 +3,7 @@
 What each release brings. The packages are on the
 [releases page](https://github.com/ameleo/qemu-dbus-webrtc/releases).
 
-## 0.13.0 — 2026-12-28
+## 0.13.0 — 2026-12-27
 
 A broker can limit what each session exchanges with its VM. Hosts that use the libvirt adapter
 should update: a local user could cut it off.

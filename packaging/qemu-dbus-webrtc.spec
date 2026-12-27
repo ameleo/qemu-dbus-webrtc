@@ -185,7 +185,7 @@ install -D -m 0644 packaging/selinux/qemu-dbus-webrtc.if %{buildroot}%{_datadir}
 %{_datadir}/selinux/devel/include/distributed/qemu-dbus-webrtc.if
 
 %changelog
-* Mon Dec 28 2026 Mickaël Bourneuf <mickael.bourneuf@ameleo.fr> - 0.13.0-1
+* Sun Dec 27 2026 Mickaël Bourneuf <mickael.bourneuf@ameleo.fr> - 0.13.0-1
 - A broker may limit what a session exchanges with its VM
 - A local user can no longer cut the libvirt adapter off from the system bus
 - The HTTPS server orders the cipher suites, resumes no session and sends HSTS
