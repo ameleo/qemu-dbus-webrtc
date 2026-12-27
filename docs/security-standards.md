@@ -106,7 +106,7 @@ Measures that are not tied to a numbered recommendation above.
 | Another site's page cannot open a session from the user's browser | Met | The signaling refuses a WebSocket whose `Origin` is not the server's |
 | The browser keeps to HTTPS (HSTS) | Met | `Strict-Transport-Security` for a year on every answer of the server, without its subdomains ([deployment.md](deployment.md#certificate)) |
 | Input from the network and the guests is fuzzed | Met | On pull requests and every night ([fuzz.yml](../.github/workflows/fuzz.yml)) |
-| Known vulnerabilities in the dependencies are followed | Met | Dependabot's alerts and updates, on the versions of Cargo.lock |
+| Known vulnerabilities in the dependencies are followed | Met | RustSec's advisories checked every day and when Cargo.lock changes ([audit.yml](../.github/workflows/audit.yml)); Dependabot's alerts and updates |
 | Vulnerabilities can be reported privately | Met | [SECURITY.md](../SECURITY.md) |
 | The origin of a release can be checked | Met | From 0.12.2: signed RPMs, and a provenance attestation that names the workflow and the commit ([deployment.md](deployment.md)) |
 | A release lists its components (SBOM) | Met | From 0.12.2: a CycloneDX file for each program, with its Rust dependencies; the system libraries are the RPM's dependencies |

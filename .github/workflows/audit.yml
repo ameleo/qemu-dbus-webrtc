@@ -1,0 +1,40 @@
+name: Audit
+
+on:
+  pull_request:
+    paths:
+      - "**/Cargo.lock"
+      - ".github/workflows/audit.yml"
+  # Every day: an advisory comes out without any change here. Not a required check, for the same
+  # reason: it would hold pull requests that have nothing to do with the advisory.
+  schedule:
+    - cron: "41 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      VERSION: 0.23.0
+      SHA256: 4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: cargo-audit
+        run: |
+          name=cargo-audit-x86_64-unknown-linux-musl-v$VERSION
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/audit.tgz" \
+            "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v$VERSION/$name.tgz"
+          echo "$SHA256  $RUNNER_TEMP/audit.tgz" | sha256sum -c
+          tar xzf "$RUNNER_TEMP/audit.tgz" -C "$RUNNER_TEMP" --strip-components 1 "$name/cargo-audit"
+      # RustSec's advisories; Dependabot's alerts only know those that GitHub has taken up.
+      - name: The server and the libraries
+        run: |
+          "$RUNNER_TEMP/cargo-audit" audit
+      - name: The fuzz targets
+        if: success() || failure()
+        run: |
+          "$RUNNER_TEMP/cargo-audit" audit --file fuzz/Cargo.lock
