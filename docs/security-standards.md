@@ -36,7 +36,7 @@ rustls on aws-lc-rs, with its default protocol versions and cipher suites
 | ANSSI TLS R9, R10, R11: AES or ChaCha20, AEAD, SHA-2 | Met | rustls's suites are AES-GCM and ChaCha20-Poly1305 with SHA-256/384, no CBC |
 | ANSSI TLS R19: no TLS compression | Met | rustls does not implement it |
 | ANSSI TLS R23: no 0-RTT data | Met | The server accepts no early data (rustls default) |
-| ANSSI TLS R20, R21: ticket lifetime, resumption with key exchange | Not checked | rustls defaults, not yet checked against these two |
+| ANSSI TLS R20, R21: ticket lifetime, resumption with key exchange | Not checked | rustls defaults, not yet compared with the text of these two. TLS 1.3: a resumed session always makes a new key exchange, and its ticket is announced for 24 h; TLS 1.2: a resumed session makes none. The sessions are kept in the server's memory only, 256 at most |
 | ANSSI TLS R24 to R39: the certificate (signature, validity, key size, usages, revocation, CT) | Deployment | The certificate is the administrator's; one from a public CA meets most of them |
 | ANSSI PQC §1.1, ANSSI TLS PQ §3.2.1: hybrid key exchange during the transition | Met | X25519MLKEM768 comes first; P-384, X25519 and P-256 for clients without it |
 | ANSSI PQC (ML-KEM parameters): security level 3 or, preferably, 5 | Met | ML-KEM-768 is level 3 |
@@ -76,7 +76,7 @@ authenticated connection to the broker.
 | ANSSI Linux R64: run services with the least privileges | Met | One capability (`CAP_AUDIT_WRITE`), `NoNewPrivileges`; reading the GPUs' counters takes another (`CAP_PERFMON`), held by an optional service of its own, without network |
 | ANSSI Linux R65: isolate services with the kernel's confinement and filtering | Met | Own SELinux domain (`qemu_dbus_webrtc_t`); systemd sandbox: read-only system, private `/tmp`, system call filter, restricted address families, namespaces, devices (the GPUs and the TPM only) |
 | ANSSI Linux R78: network services in separate environments | Met | Own account and SELinux domain |
-| ANSSI Linux R50, R51: restrict access to sensitive files | Met | Configuration 0640 and `tls/` 0750, root and the service's group; state 0700; the key can be sealed to the TPM |
+| ANSSI Linux R50, R51: restrict access to sensitive files | Met | Configuration 0640 and `tls/` 0750, root and the service's group; state 0700; the key can be sealed to the TPM; no core dump of the service is kept |
 | ANSSI Linux R52: restrict access to sockets | Partial | Each VM's display bus admits the service by name (libvirt patch); the adapters' socket admits the group `qemu-dbus-webrtc-adapters` only; the `qemu` group still opens every VM's QMP socket and bus |
 | ANSSI Linux R72, R73: dedicated service logs, auditd | Met | The service's journal; sign-ins and sessions in auditd |
 | ANSSI Linux R80: reduce network services' attack surface | Met | Broker mode opens no inbound port; metrics off by default |
@@ -86,3 +86,18 @@ authenticated connection to the broker.
 | Recommendation | Status | How |
 |---|---|---|
 | ANSSI Admin R9--: an administration workstation reaching the office environment (for example a VDI) by remote connection only, with the functions exchanging information between the two disabled | Partial | Exchanges (clipboard, USB, printing, cameras) exist only when the VM's definition has their device (the guest agent's `fr.ameleo.agent.0` channel, `usb-redir`): a VM without them exchanges nothing. No per-account switch in the server yet |
+
+## Other measures
+
+Measures that are not tied to a numbered recommendation above.
+
+| Measure | Status | How |
+|---|---|---|
+| The page runs its own code only, and no other site can frame it | Met | Content Security Policy without inline script or style, `X-Frame-Options: DENY`, `nosniff`, `no-referrer` ([server/src/session/http.rs](../server/src/session/http.rs)) |
+| Another site's page cannot open a session from the user's browser | Met | The signaling refuses a WebSocket whose `Origin` is not the server's |
+| The browser keeps to HTTPS (HSTS) | Gap | The server does not send `Strict-Transport-Security` |
+| Input from the network and the guests is fuzzed | Met | On pull requests and every night ([fuzz.yml](../.github/workflows/fuzz.yml)) |
+| Known vulnerabilities in the dependencies are followed | Met | Dependabot's alerts and updates, on the versions of Cargo.lock |
+| Vulnerabilities can be reported privately | Met | [SECURITY.md](../SECURITY.md) |
+| The origin of a release can be checked | Gap | The RPMs are not signed and carry no provenance attestation |
+| A release lists its components (SBOM) | Gap | Cargo.lock gives the Rust ones; none is published with the packages |
