@@ -2,13 +2,6 @@ name: Fuzz
 
 on:
   pull_request:
-    # Documentation alone, or the example configuration, which only a unit test reads (ci.yml).
-    paths-ignore:
-      - "**.md"
-      - "docs/**"
-      - "mkdocs.yml"
-      - ".mkdocs/**"
-      - "config.example.toml"
   # Every night, longer runs.
   schedule:
     - cron: "17 3 * * *"
@@ -28,18 +21,43 @@ jobs:
       # Seconds each target runs: a smoke test on pull requests, longer at night.
       SECONDS_EACH: ${{ github.event_name == 'pull_request' && 30 || 300 }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+      - name: Is there anything to fuzz?
+        id: changes
+        # The check is required: it runs on every pull request, and passes at once on those that
+        # change none of this (only a unit test reads the example configuration). HEAD is the merge
+        # into the base, its first parent.
+        run: |
+          code=true
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            changed=0
+            git diff --quiet HEAD^1 HEAD -- ':(top)' ':(top,exclude)*.md' ':(top,exclude)docs' \
+              ':(top,exclude)mkdocs.yml' ':(top,exclude).mkdocs' \
+              ':(top,exclude)config.example.toml' || changed=$?
+            case $changed in
+              0) code=false ;;
+              1) ;;
+              *) exit $changed ;;
+            esac
+          fi
+          echo "code=$code" >> "$GITHUB_OUTPUT"
       - name: Development files the targets link with
+        if: steps.changes.outputs.code == 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libva-dev libvpx-dev libopus-dev libclang-dev libtss2-dev
       - name: Nightly toolchain and cargo-fuzz
+        if: steps.changes.outputs.code == 'true'
         run: |
           rustup toolchain install nightly --profile minimal
           cargo install cargo-fuzz --locked
       - name: Build every target
+        if: steps.changes.outputs.code == 'true'
         run: cargo +nightly fuzz build
       - name: Run every target
+        if: steps.changes.outputs.code == 'true'
         run: |
           for target in $(cargo +nightly fuzz list); do
             echo "::group::$target"
@@ -48,7 +66,7 @@ jobs:
           done
       - name: The inputs that failed
         if: failure()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fuzz-artifacts
           path: fuzz/artifacts

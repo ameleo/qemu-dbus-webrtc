@@ -10,11 +10,6 @@ on:
       - "mkdocs.yml"
       - ".mkdocs/**"
   pull_request:
-    paths-ignore:
-      - "**.md"
-      - "docs/**"
-      - "mkdocs.yml"
-      - ".mkdocs/**"
 
 permissions:
   contents: read
@@ -25,20 +20,39 @@ jobs:
     # A run takes about two minutes; a mirror or network failure must not hold it for long.
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+      - name: Is there anything to build or test?
+        id: changes
+        # The check is required: it runs on every pull request, and passes at once on those that
+        # change none of this. HEAD is the merge into the base, its first parent.
+        run: |
+          code=true
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            changed=0
+            git diff --quiet HEAD^1 HEAD -- ':(top)' ':(top,exclude)*.md' ':(top,exclude)docs' \
+              ':(top,exclude)mkdocs.yml' ':(top,exclude).mkdocs' || changed=$?
+            case $changed in
+              0) code=false ;;
+              1) ;;
+              *) exit $changed ;;
+            esac
+          fi
+          echo "code=$code" >> "$GITHUB_OUTPUT"
       - name: Development files of libva, libvpx and libopus
-        if: hashFiles('Cargo.toml') != ''
+        if: steps.changes.outputs.code == 'true'
         # bindgen generates the bindings to them, with libclang.
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libva-dev libvpx-dev libopus-dev libclang-dev libtss2-dev
       - name: Format
-        if: hashFiles('Cargo.toml') != ''
+        if: steps.changes.outputs.code == 'true'
         run: cargo fmt --all -- --check
       - name: Clippy
-        if: hashFiles('Cargo.toml') != ''
+        if: steps.changes.outputs.code == 'true'
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - name: Tests
-        if: hashFiles('Cargo.toml') != ''
+        if: steps.changes.outputs.code == 'true'
         # Every crate's tests, even after one fails; the features too (the broker service).
         run: cargo test --workspace --all-features --no-fail-fast
