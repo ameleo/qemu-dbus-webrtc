@@ -796,6 +796,8 @@ struct Cx<'a> {
     files: &'a Files,
     /// The printer's scanner, if it has one.
     escl: Option<&'a EsclRoot>,
+    /// The guest may print: otherwise it only reads what the printer is, for its scanner.
+    printing: bool,
     exchanges: &'a AtomicU32,
     events: &'a mut Vec<Event>,
     /// The printer's bytes waiting for the client's connection take this budget.
@@ -1353,9 +1355,23 @@ fn feed(request: &mut Request, bytes: &[u8], cx: &mut Cx) -> usize {
     taken
 }
 
+/// The operations that only read, all that is left without the right to print:
+/// Get-Job-Attributes, Get-Jobs and Get-Printer-Attributes (RFC 8011, 5.4.15).
+const READS: [u16; 3] = [0x0009, 0x000A, 0x000B];
+
+/// client-error-not-authorized (RFC 8011, B.1.4.4).
+const NOT_AUTHORIZED: u16 = 0x0403;
+
 /// The operation is whole: rewritten for the printer, or answered here if it is no IPP.
 fn operation_read(request: &mut Request, cx: &mut Cx) {
     match ipp::parse(&request.operation) {
+        Ok(message) if !cx.printing && !READS.contains(&message.code) => {
+            info!(
+                operation = format!("{:#06x}", message.code),
+                "IPP request refused: printing is not allowed"
+            );
+            request.answer_ipp(NOT_AUTHORIZED);
+        }
         Ok(mut message) => {
             Names {
                 real: cx.real,
@@ -1437,6 +1453,7 @@ struct Device {
     real: Uri,
     /// The printer's scanner, if it has one.
     escl: Option<EsclRoot>,
+    printing: bool,
     /// The printer's files its responses named.
     files: Files,
     exchanges: Arc<AtomicU32>,
@@ -1458,6 +1475,7 @@ impl Device {
         identity: Identity,
         real: Uri,
         escl: Option<EsclRoot>,
+        printing: bool,
         exchanges: Arc<AtomicU32>,
     ) -> Self {
         let pipes = interfaces(escl.is_some())
@@ -1468,6 +1486,7 @@ impl Device {
             identity,
             real,
             escl,
+            printing,
             files: Files::default(),
             exchanges,
             budget: Arc::new(Semaphore::new(BUDGET)),
@@ -1536,6 +1555,7 @@ impl Device {
             real: &self.real,
             files: &self.files,
             escl: self.escl.as_ref(),
+            printing: self.printing,
             exchanges: &self.exchanges,
             events: &mut self.events,
             budget: &self.budget,
@@ -1968,17 +1988,20 @@ impl Device {
 
 /// Play the printer on a usb-redir slot's `stream` until the slot closes: what it asks of the
 /// client goes to `events`, the client's answers come in `commands`. `exchanges` numbers the
-/// exchanges of all the viewer's printers.
+/// exchanges of all the viewer's printers. Without `printing`, the guest gets the scanner alone:
+/// the printer still shows, and refuses its jobs.
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     mut stream: UnixStream,
     identity: Identity,
     real: Uri,
     escl: Option<EsclRoot>,
+    printing: bool,
     exchanges: Arc<AtomicU32>,
     mut commands: mpsc::UnboundedReceiver<Command>,
     events: impl Fn(Event),
 ) -> Result<()> {
-    let mut device = Device::new(identity, real, escl, exchanges);
+    let mut device = Device::new(identity, real, escl, printing, exchanges);
     let budget = device.budget.clone();
     stream.write_all(&hello()).await?;
     let mut buffer = Vec::new();
@@ -2056,6 +2079,7 @@ mod tests {
         real: Uri,
         files: Files,
         escl: Option<EsclRoot>,
+        printing: bool,
         exchanges: AtomicU32,
         events: Vec<Event>,
         completed: Vec<(u64, usize)>,
@@ -2070,6 +2094,7 @@ mod tests {
                 real: Uri::parse("ipps://printer.local:443/ipp/print").unwrap(),
                 files: Files::default(),
                 escl: None,
+                printing: true,
                 exchanges: AtomicU32::new(1),
                 events: Vec::new(),
                 completed: Vec::new(),
@@ -2089,6 +2114,7 @@ mod tests {
                 real: &self.real,
                 files: &self.files,
                 escl: self.escl.as_ref(),
+                printing: self.printing,
                 exchanges: &self.exchanges,
                 events: &mut self.events,
                 budget: &self.budget,
@@ -2433,7 +2459,7 @@ mod tests {
     fn the_printer_s_files_are_fetched() {
         let identity = Identity::new("MFG:Brother;MDL:DCP;", "").unwrap();
         let real = Uri::parse("ipps://10.0.0.5:443/ipp/print").unwrap();
-        let mut device = Device::new(identity, real, None, Arc::new(AtomicU32::new(1)));
+        let mut device = Device::new(identity, real, None, true, Arc::new(AtomicU32::new(1)));
         device.configuration = 1;
         let send = |device: &mut Device, wire: &[u8]| {
             device.pipes[0].pending.push_back((0, wire.to_vec()));
@@ -2522,7 +2548,7 @@ mod tests {
     fn a_slow_client_holds_the_guest_back() {
         let identity = Identity::new("MFG:HP;MDL:X;", "").unwrap();
         let real = Uri::parse("ipp://printer.local/ipp/print").unwrap();
-        let mut device = Device::new(identity, real, None, Arc::new(AtomicU32::new(1)));
+        let mut device = Device::new(identity, real, None, true, Arc::new(AtomicU32::new(1)));
         device.configuration = 1;
         let document = 40usize << 20;
         let ipp = request(0x0002, b"");
@@ -2563,7 +2589,7 @@ mod tests {
     fn a_slow_connection_holds_the_guest_back() {
         let identity = Identity::new("MFG:HP;MDL:X;", "").unwrap();
         let real = Uri::parse("ipp://printer.local/ipp/print").unwrap();
-        let mut device = Device::new(identity, real, None, Arc::new(AtomicU32::new(1)));
+        let mut device = Device::new(identity, real, None, true, Arc::new(AtomicU32::new(1)));
         device.configuration = 1;
         let sent = |device: &Device| -> usize {
             device
@@ -2643,6 +2669,7 @@ mod tests {
             Identity::new("MFG:HP;MDL:X;", "").unwrap(),
             Uri::parse("ipp://printer.local/ipp/print").unwrap(),
             None,
+            true,
             Arc::new(AtomicU32::new(1)),
             commands_rx,
             move |event| {
@@ -2798,6 +2825,36 @@ mod tests {
         assert_eq!(qdw_protocol::fragment::encode(&message).len(), 1);
     }
 
+    /// Without the right to print, the guest reads what the printer is, and every other
+    /// operation is refused here: the client gets none of it.
+    #[test]
+    fn no_job_goes_without_the_right_to_print() {
+        for code in (0..=0x0040).chain([0x4001, 0x4002, 0x401B]) {
+            let mut test = Test::new();
+            test.printing = false;
+            let body = request(code, b"%PDF");
+            let mut wire = format!(
+                "POST /ipp/print HTTP/1.1\r\nHost: localhost:60000\r\n\
+                 Content-Type: application/ipp\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            wire.extend(body);
+            test.write(1, &wire);
+            if [0x0009, 0x000A, 0x000B].contains(&code) {
+                assert!(
+                    matches!(test.events[0], Event::Request { .. }),
+                    "{code:#06x}"
+                );
+            } else {
+                assert!(test.events.is_empty(), "{code:#06x}: {:?}", test.events);
+                let out: Vec<u8> = test.pipe.output.drain(..).collect();
+                let at = find(&out, b"\r\n\r\n").unwrap() + 4;
+                assert_eq!(ipp::parse(&out[at..]).unwrap().code, NOT_AUTHORIZED);
+            }
+        }
+    }
+
     /// An operation the client could not take is answered here, too large.
     #[test]
     fn a_too_large_operation_is_answered_here() {
@@ -2886,7 +2943,7 @@ mod tests {
     fn a_response_grown_too_long_is_not_given() {
         let identity = Identity::new("MFG:HP;MDL:X;", "").unwrap();
         let real = Uri::parse("ipp://p/ipp/print").unwrap();
-        let mut device = Device::new(identity, real, None, Arc::new(AtomicU32::new(1)));
+        let mut device = Device::new(identity, real, None, true, Arc::new(AtomicU32::new(1)));
         device.configuration = 1;
         let ipp = request(0x000B, b"");
         let mut wire = format!(
@@ -2966,7 +3023,13 @@ mod tests {
         let identity = Identity::new("MFG:HP;MDL:OfficeJet Pro 9010;", "").unwrap();
         let real = Uri::parse("ipp://10.0.0.5/ipp/print").unwrap();
         let escl = EsclRoot::parse("http://10.0.0.5:80/eSCL").unwrap();
-        let mut device = Device::new(identity, real, Some(escl), Arc::new(AtomicU32::new(1)));
+        let mut device = Device::new(
+            identity,
+            real,
+            Some(escl),
+            true,
+            Arc::new(AtomicU32::new(1)),
+        );
         device.configuration = 1;
         device
     }
@@ -3274,7 +3337,7 @@ mod tests {
     fn escl_requests_without_scanner_or_method() {
         let identity = Identity::new("MFG:HP;MDL:X;", "").unwrap();
         let real = Uri::parse("ipp://10.0.0.5/ipp/print").unwrap();
-        let mut device = Device::new(identity, real, None, Arc::new(AtomicU32::new(1)));
+        let mut device = Device::new(identity, real, None, true, Arc::new(AtomicU32::new(1)));
         device.configuration = 1;
         send(
             &mut device,
