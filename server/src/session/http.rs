@@ -139,11 +139,11 @@ async fn host_from_authority(mut request: axum::extract::Request) -> axum::extra
 const BODY_LIMIT: usize = 4096;
 
 /// The pages' TLS, from `tls`'s files, read once: a renewed certificate is taken at the
-/// next start.
+/// next start. With the server's policy (`tls::server`).
 pub async fn load_tls(tls: &Tls) -> Result<axum_server::tls_rustls::RustlsConfig> {
     // One crypto provider for the process (aws-lc-rs, post-quantum key exchange first).
     crate::tls::provider();
-    axum_server::tls_rustls::RustlsConfig::from_pem_file(&tls.certificate, &tls.key)
+    let loaded = axum_server::tls_rustls::RustlsConfig::from_pem_file(&tls.certificate, &tls.key)
         .await
         .with_context(|| {
             format!(
@@ -151,7 +151,11 @@ pub async fn load_tls(tls: &Tls) -> Result<axum_server::tls_rustls::RustlsConfig
                 tls.certificate.display(),
                 tls.key.display()
             )
-        })
+        })?;
+    let config = crate::tls::server((*loaded.get_inner()).clone());
+    Ok(axum_server::tls_rustls::RustlsConfig::from_config(
+        Arc::new(config),
+    ))
 }
 
 /// A file of qdw-web's pages. The console is the same whatever the VM, whether it exists or
