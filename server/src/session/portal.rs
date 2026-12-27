@@ -66,7 +66,7 @@ impl Sessions {
     /// A new session for `user`, for `lifetime`: its cookie's value, 256 random bits. It takes
     /// the place of the one of the cookie `last`, which the browser replaces: signing out ends
     /// the consoles of both. Those of another user, whom nobody could sign out any more, end now.
-    fn open(
+    pub(super) fn open(
         &self,
         user: &str,
         lifetime: Duration,
@@ -126,7 +126,7 @@ impl Sessions {
     }
 
     /// The user signs out of the session of the cookie `token`: its consoles end.
-    fn close(&self, token: &str) {
+    pub(super) fn close(&self, token: &str) {
         if let Some((_, sign_out)) = self.lock().remove(&key(token)) {
             sign_out.send_replace(true);
         }

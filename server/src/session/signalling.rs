@@ -24,8 +24,8 @@ use crate::vms::Vms;
 use str0m::CandidateKind;
 
 /// What a client may do beyond using or watching the VM, and who it is, for the guest's user.
-#[derive(Default)]
-pub(crate) struct Rights {
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Rights {
     /// Ask the VM's power actions.
     pub(crate) power: bool,
     /// Watch the VM's session, with its guest user's consent.
@@ -68,17 +68,12 @@ pub enum Admission<'a> {
     /// The broker that relays the connection, which checked the user's sign-in and their
     /// access to the VM it names.
     Broker {
-        user: String,
         /// The user's stable identity, as the broker gives it, for the audit trail.
         account: String,
         /// View-only, as the broker says; the client may ask it too.
         shadow: bool,
-        /// The user may ask the VM's power actions, as the broker says.
-        power: bool,
-        /// The user may watch the VM's session, with its guest user's consent.
-        may_shadow: bool,
-        /// What the session may exchange, as the broker says.
-        exchanges: Exchanges,
+        /// What else the user may do, as the broker says.
+        rights: Rights,
     },
 }
 
@@ -113,29 +108,20 @@ pub async fn open(
     let mut signed_out = tokio::sync::watch::channel(false).1;
     let (grant, rights, account, addr, expires) = match admission {
         Admission::Broker {
-            user,
             account,
             shadow: view_only,
-            power,
-            may_shadow,
-            exchanges,
+            rights,
         } => {
             shadow |= view_only;
             info!(
                 id,
-                user,
+                user = rights.who,
                 shadow,
-                power,
-                may_shadow,
-                ?exchanges,
+                power = rights.power,
+                may_shadow = rights.may_shadow,
+                exchanges = ?rights.exchanges,
                 "relayed by the broker"
             );
-            let rights = Rights {
-                power,
-                may_shadow,
-                exchanges,
-                who: user,
-            };
             (
                 crate::host::access::Grant::Only(vec![id.to_owned()]),
                 rights,
@@ -300,7 +286,7 @@ pub async fn open(
     };
     let span = client.span().clone();
     let codecs = hello.codecs;
-    let mut server_stopping = stopping.clone();
+    let server_stopping = stopping.clone();
     // The user's session, then the guest told the user left: the server waits for both, should
     // it stop meanwhile.
     let departing = (!shadow).then(|| vms.departing());
@@ -336,13 +322,8 @@ pub async fn open(
         return Ok(());
     };
     let tell = async move {
-        if !delay.is_zero() {
-            // At once if the server stops meanwhile. The VM stays attached until then.
-            tokio::select! {
-                () = tokio::time::sleep(delay) => {}
-                _ = server_stopping.wait_for(|stopping| *stopping) => {}
-            }
-        }
+        // The VM stays attached until then.
+        wait_to_tell(delay, server_stopping).await;
         let shared = client.shared();
         if !*shared.vm_stopped.borrow() {
             let told = shared
@@ -378,6 +359,17 @@ fn tell_after(departure: Departure) -> Option<Duration> {
         | Departure::Revoked => Some(Duration::ZERO),
         Departure::Lost => Some(TELL_AFTER_LOST),
         Departure::TakenOver | Departure::VmStopped | Departure::ConsentStopped => None,
+    }
+}
+
+/// Wait `delay` before the guest is told its user left; no longer once the server stops.
+async fn wait_to_tell(delay: Duration, mut server_stopping: watch::Receiver<bool>) {
+    if delay.is_zero() {
+        return;
+    }
+    tokio::select! {
+        () = tokio::time::sleep(delay) => {}
+        _ = server_stopping.wait_for(|stopping| *stopping) => {}
     }
 }
 
@@ -809,5 +801,280 @@ mod tests {
             "let go after {:?}",
             start.elapsed()
         );
+    }
+
+    /// The guest is told a user whose connection was lost left after a while only, or once the
+    /// server stops.
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_user_is_waited_for() {
+        let (stop, stopping) = watch::channel(false);
+        let start = tokio::time::Instant::now();
+        wait_to_tell(Duration::ZERO, stopping.clone()).await;
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        wait_to_tell(TELL_AFTER_LOST, stopping.clone()).await;
+        assert!(start.elapsed() >= TELL_AFTER_LOST);
+        let start = tokio::time::Instant::now();
+        stop.send(true).unwrap();
+        wait_to_tell(TELL_AFTER_LOST, stopping).await;
+        assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+
+    const DESK: &str = "11111111-2222-3333-4444-aaaaaaaaaaaa";
+    const LAB: &str = "11111111-2222-3333-4444-bbbbbbbbbbbb";
+    const TWIN: &str = "11111111-2222-3333-4444-cccccccccccc";
+    const OTHER_TWIN: &str = "11111111-2222-3333-4444-dddddddddddd";
+    const UNKNOWN: &str = "11111111-2222-3333-4444-eeeeeeeeeeee";
+
+    const NO_VM: &str = "no such VM on this host";
+    const NO_WATCHING: &str = "watching this VM's session is not allowed";
+    /// Why the test's VMs do not start: a client told so passed every check.
+    const NO_START: &str = "this VM never starts";
+
+    /// VMs that are off, two of them of one name, and those asked to start: none does.
+    struct Off(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl qdw_adapter::Adapter for Off {
+        fn name(&self) -> &str {
+            "off"
+        }
+
+        async fn list(&self) -> Result<Vec<qdw_adapter::Vm>, qdw_adapter::Error> {
+            let vms = [
+                (DESK, "desk"),
+                (LAB, "lab"),
+                (TWIN, "twin"),
+                (OTHER_TWIN, "twin"),
+            ];
+            Ok(vms
+                .map(|(uuid, name)| qdw_adapter::Vm {
+                    uuid: uuid.into(),
+                    names: vec![name.into()],
+                    label: None,
+                    state: qdw_adapter::State::Off,
+                    actions: vec![qdw_adapter::Action::Start],
+                    display: None,
+                })
+                .into())
+        }
+
+        async fn start(&self, uuid: &str) -> Result<(), qdw_adapter::Error> {
+            self.0.lock().unwrap().push(uuid.into());
+            Err(qdw_adapter::Error::Failed(NO_START.into()))
+        }
+    }
+
+    /// A host with the VMs of `Off`.
+    struct Host {
+        vms: std::sync::Arc<Vms>,
+        started: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        dir: std::path::PathBuf,
+    }
+
+    impl Drop for Host {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    impl Host {
+        /// In a directory of its own, for the test `name`.
+        async fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("qdw-open-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("adapters.socket");
+            let providers = crate::vms::providers::Providers::default();
+            let listener = crate::vms::adapters::listen(&path).unwrap();
+            tokio::spawn(providers.adapters.clone().accept(listener));
+            let started = std::sync::Arc::default();
+            let adapter = Off(std::sync::Arc::clone(&started));
+            tokio::spawn(async move { qdw_adapter::run_at(adapter, &path).await });
+            let config = crate::config::parse(Vec::new()).unwrap();
+            let vms = Vms::new(providers, config.vm);
+            let listed = async {
+                while vms.inventory().await.len() < 4 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), listed)
+                .await
+                .expect("the VMs are not listed");
+            Self { vms, started, dir }
+        }
+
+        /// What a client that asks for `id` is told, and the VMs started for it.
+        async fn told(&self, admission: Admission<'_>, id: &str, watch: bool) -> (String, usize) {
+            use qdw_protocol::broker::v1::{RelayMessage, relay_message::Message as Relay};
+            self.started.lock().unwrap().clear();
+            let hello = client_message::Message::Hello(qdw_protocol::v1::Hello {
+                codecs: vec![self.vms.config().settings.codec.mime_type().into()],
+                shadow: watch,
+                ..Default::default()
+            });
+            let hello = super::ClientMessage {
+                message: Some(hello),
+            };
+            let (to_client, mut from_server) = tokio::sync::mpsc::channel(8);
+            let (to_server, from_client) = tokio::sync::mpsc::channel(8);
+            let hello = Relay::Data(hello.encode_to_vec());
+            let hello = RelayMessage {
+                message: Some(hello),
+            };
+            to_server.send(Ok(hello)).await.unwrap();
+            let from_client = tokio_stream::wrappers::ReceiverStream::new(from_client);
+            let socket = Socket::Relayed(crate::host::broker::Relayed::new(to_client, from_client));
+            let client = async {
+                let mut told = None;
+                while let Some(message) = from_server.recv().await {
+                    match message.message {
+                        Some(Relay::Data(bytes)) => {
+                            let message = ServerMessage::decode(bytes.as_slice()).unwrap();
+                            let Some(server_message::Message::Error(e)) = message.message else {
+                                panic!("not an error: {message:?}");
+                            };
+                            assert!(told.replace(e.message).is_none(), "told twice");
+                        }
+                        Some(Relay::Close(close)) => assert_eq!(close.code, 1000),
+                        other => panic!("unexpected: {other:?}"),
+                    }
+                }
+                drop(to_server);
+                told.expect("told nothing")
+            };
+            let opened = open(socket, &self.vms, admission, id, self.vms.stopping());
+            let both = async { tokio::join!(opened, client) };
+            let (opened, told) = tokio::time::timeout(Duration::from_secs(20), both)
+                .await
+                .expect("neither refused nor started");
+            opened.unwrap();
+            (told, self.started.lock().unwrap().len())
+        }
+    }
+
+    /// The account "alice", with `vms`, and a portal session of hers.
+    struct Alice {
+        auth: Auth,
+        checks: std::sync::Arc<Checks>,
+        sessions: crate::session::portal::Sessions,
+        cookie: String,
+    }
+
+    impl Alice {
+        fn new(vms: &[&str], shadow: bool) -> Self {
+            use crate::host::access::{Account, Accounts, Grant, hash};
+            let grant = Grant::new(vms.iter().map(|vm| vm.to_string()).collect()).unwrap();
+            let hash = hash("correct horse battery staple, twice").unwrap();
+            let mut account = Account::new("alice".into(), hash, grant).unwrap();
+            account.shadow = shadow;
+            let sessions = crate::session::portal::Sessions::default();
+            let hour = Duration::from_secs(3600);
+            let cookie = sessions
+                .open("alice", hour, std::time::Instant::now(), None)
+                .unwrap();
+            Self {
+                auth: Auth::Password(Accounts::new(vec![account]).unwrap()),
+                checks: Default::default(),
+                sessions,
+                cookie,
+            }
+        }
+
+        fn with(&self, cookie: Option<&str>) -> Admission<'_> {
+            Admission::Local {
+                auth: &self.auth,
+                checks: &self.checks,
+                peer: std::net::Ipv4Addr::LOCALHOST.into(),
+                session: cookie.map(|cookie| (&self.sessions, cookie.to_owned())),
+            }
+        }
+
+        fn signed_in(&self) -> Admission<'_> {
+            self.with(Some(&self.cookie))
+        }
+    }
+
+    fn from_broker(shadow: bool, may_shadow: bool) -> Admission<'static> {
+        Admission::Broker {
+            account: "https://idp|alice".into(),
+            shadow,
+            rights: Rights {
+                may_shadow,
+                ..Default::default()
+            },
+        }
+    }
+
+    /// An account opens the VMs it is granted. Any other is one it does not hear of: the same
+    /// answer as for a VM the host does not have, and the VM is not started.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_the_vms_granted_open() {
+        let host = Host::new("granted").await;
+        let refused = (NO_VM.to_owned(), 0);
+        // By UUID, in any case, or by name, however the client names the VM.
+        for granted in [DESK, &DESK.to_ascii_uppercase(), "desk"] {
+            let alice = Alice::new(&[granted], false);
+            for id in [DESK, "desk"] {
+                let (told, started) = host.told(alice.signed_in(), id, false).await;
+                assert!(told.contains(NO_START), "{granted}, {id}: {told}");
+                assert_eq!(started, 1);
+            }
+            for id in [LAB, "lab", UNKNOWN, "unknown", "twin"] {
+                let told = host.told(alice.signed_in(), id, false).await;
+                assert_eq!(told, refused, "{granted}, {id}");
+            }
+        }
+        // A name of two VMs grants neither.
+        let alice = Alice::new(&["twin"], false);
+        for id in [TWIN, OTHER_TWIN, "twin"] {
+            assert_eq!(host.told(alice.signed_in(), id, false).await, refused);
+        }
+        // One who may open them all is told why the name does not do.
+        let alice = Alice::new(&["*"], false);
+        let (told, started) = host.told(alice.signed_in(), "twin", false).await;
+        assert!(told.contains("several VMs"), "{told}");
+        assert_eq!(started, 0);
+        let (told, _) = host.told(alice.signed_in(), LAB, false).await;
+        assert!(told.contains(NO_START), "{told}");
+    }
+
+    /// A server with accounts opens nothing without one, whatever the VM.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_vm_without_an_account() {
+        let host = Host::new("account").await;
+        let alice = Alice::new(&["*"], true);
+        let refused = (ACCOUNT_REQUIRED.to_owned(), 0);
+        for id in [DESK, UNKNOWN] {
+            assert_eq!(host.told(alice.with(None), id, false).await, refused);
+            let made_up = alice.with(Some("made up"));
+            assert_eq!(host.told(made_up, id, false).await, refused);
+        }
+        alice.sessions.close(&alice.cookie);
+        assert_eq!(host.told(alice.signed_in(), DESK, false).await, refused);
+    }
+
+    /// Watching takes the right to, whether the client or the broker asks for it: without it,
+    /// the VM is not started.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn watching_takes_the_right_to() {
+        let host = Host::new("watching").await;
+        let refused = (NO_WATCHING.to_owned(), 0);
+        let alice = Alice::new(&["*"], false);
+        assert_eq!(host.told(alice.signed_in(), DESK, true).await, refused);
+        for (asked, view_only) in [(true, false), (false, true), (true, true)] {
+            let told = host.told(from_broker(view_only, false), DESK, asked).await;
+            assert_eq!(told, refused);
+            let (told, _) = host.told(from_broker(view_only, true), DESK, asked).await;
+            assert!(told.contains(NO_START), "{told}");
+        }
+        let nobody = Admission::Local {
+            auth: &Auth::None,
+            checks: &alice.checks,
+            peer: std::net::Ipv4Addr::LOCALHOST.into(),
+            session: None,
+        };
+        assert_eq!(host.told(nobody, DESK, true).await, refused);
+        let alice = Alice::new(&["*"], true);
+        let (told, _) = host.told(alice.signed_in(), DESK, true).await;
+        assert!(told.contains(NO_START), "{told}");
     }
 }

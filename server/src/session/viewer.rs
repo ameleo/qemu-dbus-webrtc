@@ -2,6 +2,8 @@
 
 //! One viewer's session: its WebRTC peer connection, and what goes between it and the guest.
 
+use std::sync::Arc;
+
 use anyhow::Result;
 use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot, watch};
 use tracing::{Instrument, debug, info, warn};
@@ -28,7 +30,7 @@ use crate::session::input::ViewerInput;
 use crate::session::layout::Size;
 use crate::session::pointer::{self, Pointer};
 use crate::session::transport::{Channel, Session, Signal, Start};
-use crate::vms::Client;
+use crate::vms::{Client, power};
 
 /// The addresses of the host's public name or address, for a session's candidates: none when
 /// it does not resolve, the session then reachable on the host's own addresses only.
@@ -107,12 +109,7 @@ pub(crate) async fn viewer(
 ) -> (Result<Departure>, Option<u64>) {
     let stopping = server_stopping.clone();
     let shared = client.shared().clone();
-    // A shadow client exchanges nothing, whatever its rights.
-    let exchanges = if shadow {
-        Exchanges::default()
-    } else {
-        rights.exchanges
-    };
+    let exchanges = exchanges_of(&rights, shadow);
 
     // A shadow client watches only once the user signed in to the guest agreed, before anything
     // of the guest reaches it.
@@ -289,11 +286,7 @@ pub(crate) async fn viewer(
                 usb_slots,
                 exchanges,
                 user: !shadow,
-                // The VM's power actions, for a user who may ask them.
-                power_actions: match &shared.power {
-                    Some(control) if rights.power && !shadow => control.actions().to_vec(),
-                    _ => Vec::new(),
-                },
+                power_actions: power_actions(&rights, shadow, shared.power.as_deref()),
                 consent,
                 who: rights.who,
             },
@@ -633,6 +626,48 @@ fn video_bitrate(estimate: u32) -> u32 {
     ((f64::from(estimate.saturating_sub(AUDIO_BITRATE)) * VIDEO_SHARE) as u32).max(1)
 }
 
+/// What a session exchanges with the VM, by its client's `rights`: nothing for a shadow client.
+fn exchanges_of(rights: &Rights, shadow: bool) -> Exchanges {
+    if shadow {
+        Exchanges::default()
+    } else {
+        rights.exchanges
+    }
+}
+
+/// The power actions a client may ask, of those `control` takes: its user's, if they may ask
+/// them; none for a shadow client.
+fn power_actions(
+    rights: &Rights,
+    shadow: bool,
+    control: Option<&power::Control>,
+) -> Vec<PowerAction> {
+    match control {
+        Some(control) if rights.power && !shadow => control.actions().to_vec(),
+        _ => Vec::new(),
+    }
+}
+
+/// What to ask `action` of: nothing unless it is among those `offered` to the client.
+fn asked_of<'a>(
+    control: Option<&'a Arc<power::Control>>,
+    offered: &[PowerAction],
+    action: PowerAction,
+) -> Option<&'a Arc<power::Control>> {
+    control.filter(|_| offered.contains(&action))
+}
+
+/// Whether what a client sends on `channel` counts: all of its `user`'s. A shadow client's
+/// keyboard and pointer act only while the guest's user lets them (`controls`); its clipboard,
+/// printers, cameras and USB devices never do.
+fn heard(channel: Channel, user: bool, controls: bool) -> bool {
+    match channel {
+        Channel::Input => user || controls,
+        Channel::Clipboard | Channel::Ipp | Channel::Camera | Channel::Usb => user,
+        Channel::Pointer | Channel::Control => true,
+    }
+}
+
 /// What a viewer has of the guest: its keyboard and pointer, the clipboard, its cameras, USB
 /// devices and IPP printers.
 struct ViewerState {
@@ -873,8 +908,8 @@ async fn run(
                 }
                 Some(client_message::Message::Power(Power { action })) => {
                     let action = PowerAction::try_from(action).unwrap_or_default();
-                    match &shared.power {
-                        Some(control) if follow.power_actions.contains(&action) => {
+                    match asked_of(shared.power.as_ref(), &follow.power_actions, action) {
+                        Some(control) => {
                             info!(action = action.as_str_name(), "power action asked");
                             let control = control.clone();
                             let done = power_done_tx.clone();
@@ -885,7 +920,7 @@ async fn run(
                                 .in_current_span(),
                             );
                         }
-                        _ => {
+                        None => {
                             warn!(action = action.as_str_name(), "power action refused: not offered");
                             let error = "this power action is not allowed".to_owned();
                             send(socket, server_message::Message::PowerDone(PowerDone { action: action.into(), error })).await?;
@@ -910,14 +945,8 @@ async fn run(
                         exchanges: Some(follow.exchanges.for_client()),
                     })).await?
                 }
-                // A shadow client's keyboard and pointer act only while the guest's user lets
-                // them; its clipboard, printers, cameras and USB devices never do.
-                Some(Signal::Message(Channel::Input, _))
-                    if !user && !controlling.as_ref().is_some_and(|control| !control.is_over()) => {}
-                Some(Signal::Message(
-                    Channel::Clipboard | Channel::Ipp | Channel::Camera | Channel::Usb,
-                    _,
-                )) if !user => {}
+                Some(Signal::Message(channel, _))
+                    if !heard(channel, user, controlling.as_ref().is_some_and(|control| !control.is_over())) => {}
                 // The client's cameras, shown in the guest as UVC devices in usb-redir slots.
                 Some(Signal::Message(Channel::Camera, bytes)) => {
                     match CameraMessage::decode(&bytes[..]).map(|m| m.message) {
@@ -1173,6 +1202,106 @@ mod tests {
         let revoked = anyhow::Error::new(crate::host::broker::Revoked).context("receiving");
         assert_eq!(departure_on(&revoked), Departure::Revoked);
         assert_eq!(departure_on(&anyhow::anyhow!("reset")), Departure::Lost);
+    }
+
+    /// A user exchanges what their rights say, and a shadow client nothing, whatever its own.
+    #[test]
+    fn a_shadow_client_exchanges_nothing() {
+        let camera = Exchanges {
+            camera: true,
+            ..Default::default()
+        };
+        for exchanges in [Exchanges::ALL, camera, Exchanges::default()] {
+            let rights = Rights {
+                exchanges,
+                may_shadow: true,
+                ..Default::default()
+            };
+            assert_eq!(exchanges_of(&rights, false), exchanges);
+            assert_eq!(exchanges_of(&rights, true), Exchanges::default());
+        }
+    }
+
+    /// Power actions take the right to, on a VM that has some, and are never a shadow client's.
+    #[test]
+    fn who_may_ask_power_actions() {
+        let control = Arc::new(power::Control::Qmp("/nonexistent".into()));
+        let rights = |power| Rights {
+            power,
+            may_shadow: true,
+            exchanges: Exchanges::ALL,
+            who: "Alice".into(),
+        };
+        let offered = power_actions(&rights(true), false, Some(&control));
+        assert_eq!(offered, [PowerAction::Reset]);
+        assert!(power_actions(&rights(false), false, Some(&control)).is_empty());
+        assert!(power_actions(&rights(true), true, Some(&control)).is_empty());
+        assert!(power_actions(&rights(true), false, None).is_empty());
+
+        // An action asked all the same is not taken.
+        let taken =
+            |offered: &[PowerAction], action| asked_of(Some(&control), offered, action).is_some();
+        assert!(taken(&offered, PowerAction::Reset));
+        assert!(!taken(&offered, PowerAction::Unspecified));
+        assert!(!taken(&[], PowerAction::Reset));
+    }
+
+    /// A shadow client has the keyboard and pointer while the guest's user lets it, and nothing
+    /// else even then. What it says of its own session (its video paused) counts.
+    #[test]
+    fn what_a_shadow_client_sends() {
+        let devices = [
+            Channel::Clipboard,
+            Channel::Ipp,
+            Channel::Camera,
+            Channel::Usb,
+        ];
+        for controls in [false, true] {
+            assert_eq!(heard(Channel::Input, false, controls), controls);
+            assert!(heard(Channel::Input, true, controls));
+            for channel in devices {
+                assert!(!heard(channel, false, controls), "{channel:?}");
+                assert!(heard(channel, true, controls), "{channel:?}");
+            }
+            assert!(heard(Channel::Control, false, controls));
+        }
+    }
+
+    /// A session whose peer connection closed as the link to the broker was lost is a lost
+    /// connection; one whose client said it leaves, or whose access was withdrawn, is not.
+    #[tokio::test(start_paused = true)]
+    async fn why_the_peer_connection_closed() {
+        use qdw_protocol::broker::v1::{Close, RelayMessage, close, relay_message};
+        let ended = async |last: Vec<Result<relay_message::Message, tonic::Status>>, open: bool| {
+            let last: Vec<_> = last
+                .into_iter()
+                .map(|m| m.map(|m| RelayMessage { message: Some(m) }))
+                .collect();
+            let (to_broker, _sent) = mpsc::channel(1);
+            let (broker, more) = mpsc::channel(1);
+            let stream = tokio_stream::StreamExt::chain(
+                tokio_stream::iter(last),
+                tokio_stream::wrappers::ReceiverStream::new(more),
+            );
+            let _broker = open.then_some(broker);
+            let relayed = crate::host::broker::Relayed::new(to_broker, stream);
+            leave_after_closed(&mut Socket::Relayed(relayed)).await
+        };
+        let leave = qdw_protocol::v1::ClientMessage {
+            message: Some(client_message::Message::Leave(Default::default())),
+        };
+        let leave = relay_message::Message::Data(leave.encode_to_vec());
+        let revoke = relay_message::Message::Close(Close {
+            code: 0,
+            reason: close::Reason::Revoked.into(),
+        });
+        assert_eq!(ended(vec![Ok(leave)], true).await, Departure::Left);
+        assert_eq!(ended(vec![Ok(revoke)], true).await, Departure::Revoked);
+        let broken = Err(tonic::Status::unavailable("broken"));
+        assert_eq!(ended(vec![broken], true).await, Departure::Lost);
+        assert_eq!(ended(vec![], false).await, Departure::Lost);
+        // A link that says nothing more.
+        assert_eq!(ended(vec![], true).await, Departure::Lost);
     }
 
     /// What may end a session, and nothing that does: a user's, without a consent to stop.
