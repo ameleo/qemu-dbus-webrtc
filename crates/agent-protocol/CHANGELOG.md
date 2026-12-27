@@ -37,9 +37,8 @@ server's version, and its changes are in the [server's changelog](../../CHANGELO
 
 ## 0.4.1 — 2026-12-07
 
-- The crate and its repository are renamed `qdw-agent-protocol`
-  (<https://github.com/ameleo/qdw-agent-protocol>), as the agents are `qdw-agent-win` and
-  `qdw-agent-linux`. The old URLs redirect. Nothing else changes: the D-Bus interfaces, the
+- The crate and its repository are renamed `qdw-agent-protocol`, as the agents are
+  `qdw-agent-win` and `qdw-agent-linux`. Nothing else changes: the D-Bus interfaces, the
   guest's port, the print pipe and the printer URI scheme keep their names.
 
 ## 0.4.0 — 2026-11-28

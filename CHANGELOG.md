@@ -769,10 +769,8 @@ A clipboard fix, and the guest agents published.
 ### Changed
 
 - The README says why the project exists, and links to the guest agents,
-  [ameleo-display-agent-linux](https://github.com/ameleo/ameleo-display-agent-linux) and
-  [ameleo-display-agent-win](https://github.com/ameleo/ameleo-display-agent-win), and to the
-  D-Bus contract they implement,
-  [ameleo-display-protocol](https://github.com/ameleo/ameleo-display-protocol).
+  `ameleo-display-agent-linux` and `ameleo-display-agent-win`, and to the D-Bus contract they
+  implement, `ameleo-display-protocol`.
 
 ## 0.1.2 — 2026-11-14
 
@@ -791,8 +789,7 @@ most visible with Linux guests.
 
 ### Changed
 
-- The guest agent's D-Bus contract now comes from
-  [ameleo-display-protocol](https://github.com/ameleo/ameleo-display-protocol), shared with the
+- The guest agent's D-Bus contract now comes from `ameleo-display-protocol`, shared with the
   agent, instead of a copy in the server. Nothing changes on the wire.
 - Identical scanouts (sent by virgl with every frame) are logged at debug level; only changes
   are logged at info level.
@@ -843,7 +840,7 @@ for Enterprise Linux 10 as an RPM and a systemd service.
   four; idle screens and screens the client does not show cost little or nothing.
 - **Keyboard and mouse** by scancode, the guest's pointer drawn by the client; **pause** of a
   hidden window; one user at a time, with **shadow** clients that only watch.
-- With a guest agent (see [ameleo-display-protocol](https://github.com/ameleo/ameleo-display-protocol)) in a Windows guest: **clipboard** (text, images, files),
+- With a guest agent (see `ameleo-display-protocol`) in a Windows guest: **clipboard** (text, images, files),
   **drives**, **printers** and **cameras** of the client.
 - **Security:** HTTPS only, a user and an Argon2id password hash, ACME certificates. As a
   service, it runs under an account of its own, confined by systemd, its certificate's key
