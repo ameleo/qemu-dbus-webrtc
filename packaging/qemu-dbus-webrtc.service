@@ -21,6 +21,9 @@ RestartSec=2s
 
 # Hardening: the server reads its configuration, talks to the VMs, the GPU and the network.
 NoNewPrivileges=yes
+# No core dump: the memory holds the users' passwords as they sign in, keys and pictures of their
+# screens. docs/deployment.md says how to take one.
+LimitCORE=0
 # One capability: writing the users' sign-ins and sessions to the audit trail (CAP_AUDIT_WRITE,
 # as sshd and login), nothing else. Without it, the server runs without its audit events.
 CapabilityBoundingSet=CAP_AUDIT_WRITE

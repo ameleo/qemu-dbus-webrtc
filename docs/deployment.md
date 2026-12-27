@@ -87,6 +87,18 @@ SocketBindDeny=tcp
 
 Leave it out if the server listens itself, for its own page or for its metrics.
 
+**No core dump.** If the service crashes, systemd logs the crash but keeps no copy of its memory,
+which can hold passwords, keys and pictures of the users' screens. To analyse a crash that comes
+back, allow core dumps for a while with a drop-in, on a host without real users if possible:
+
+```
+[Service]
+LimitCORE=infinity
+```
+
+`coredumpctl info qemu-dbus-webrtc` then shows the crash. Once done, remove the drop-in, restart
+the service and delete its files from `/var/lib/systemd/coredump`.
+
 ## The VMs' network
 
 The console does not use the VMs' network: any setup works, and the choice is yours. One thing to
