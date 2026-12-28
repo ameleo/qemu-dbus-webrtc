@@ -242,6 +242,7 @@ pub(crate) async fn viewer(
             shared.screens.iter().map(|s| s.head).collect(),
             shared.pointer.clone(),
             shared.layout.shown_sizes(),
+            shared.layout.wanted(),
             shared.placement.clone(),
         ),
         clipboard,

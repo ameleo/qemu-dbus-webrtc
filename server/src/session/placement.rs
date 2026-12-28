@@ -4,14 +4,18 @@
 //! device's whole range (`SetAbsPositionIn`).
 //!
 //! A guest spreads an absolute pointing device over its desktop as it lays its screens out,
-//! which the host does not see. So the server starts from the layout guests make on their own,
-//! and corrects it from where the guest then draws its pointer.
+//! which the host does not see. So the server starts from a likely layout, and corrects it from
+//! where the guest then draws its pointer.
 //!
-//! The layout guests make: the screens side by side in the order of their heads, tops aligned,
-//! at their size in pixels. KWin does so for screens it never saw (`generateConfig`), at scale 1
-//! for the 96 dpi the server gives the screens; Mutter as well (its linear configuration). The
-//! guest's position of a device value `v` from 0 to [`ABS_MAX`] is then `v * size / (ABS_MAX +
-//! 1)` across the whole desktop, as libinput scales it.
+//! The layout the user's client asked for comes first: the guest was given it, and Windows
+//! keeps the one the user made for these monitors. It only counts for the screens the guest
+//! shows, at the sizes asked, that touch each other without overlapping, as a guest has them.
+//! Otherwise, the layout guests make on their own: the screens side by side in the order of
+//! their heads, tops aligned, at their size in pixels. KWin does so for screens it never saw
+//! (`generateConfig`), at scale 1 for the 96 dpi the server gives the screens; Mutter as well
+//! (its linear configuration). The guest's position of a device value `v` from 0 to
+//! [`ABS_MAX`] is then `v * size / (ABS_MAX + 1)` across the whole desktop, as libinput scales
+//! it.
 //!
 //! The correction: virtio-gpu tells where the guest draws its pointer, on which screen
 //! (`MouseSet`). A while after a move, with no other since, where the guest last set it after
@@ -157,12 +161,17 @@ struct Sent {
     target: (usize, (u32, u32)),
 }
 
+/// A screen as the user's client asked for it: its place and its size, in pixels.
+pub type Asked = ((i32, i32), (u32, u32));
+
 /// The tablet's placement on the guest's screens.
 #[derive(Debug, Default)]
 pub struct Placement {
     /// Each screen's head and size, by screen; a size of 0 for a screen off.
     screens: Vec<(u32, (u32, u32))>,
-    /// Each screen's map as guests lay screens out.
+    /// The layout the user's client asked for, by screen: empty if it did not.
+    asked: Vec<Asked>,
+    /// Each screen's map as the client asked for it, or as guests lay screens out.
     guessed: Vec<Option<Map>>,
     /// Each screen's map from its samples, once it has some.
     learned: Vec<Option<Map>>,
@@ -175,12 +184,17 @@ pub struct Placement {
 
 impl Placement {
     /// The screens are these now, by screen: each one's head and size. Their maps start over
-    /// when they change.
-    pub fn screens(&mut self, screens: Vec<(u32, (u32, u32))>) {
+    /// when they change. The user's client asked for the layout `asked`: another one with the
+    /// same screens leaves what the samples gave, until a move lands off.
+    pub fn screens(&mut self, screens: Vec<(u32, (u32, u32))>, asked: Vec<Asked>) {
+        if screens == self.screens && asked == self.asked {
+            return;
+        }
+        self.guessed = arrange(&screens, &asked).unwrap_or_else(|| guess(&screens));
+        self.asked = asked;
         if screens == self.screens {
             return;
         }
-        self.guessed = guess(&screens);
         self.learned = vec![None; screens.len()];
         self.samples = vec![VecDeque::new(); screens.len()];
         self.sent = None;
@@ -202,10 +216,11 @@ impl Placement {
         Some((map.x.value(x)?, map.y.value(y)?))
     }
 
-    /// The maps of the screens without samples. With none learned, the layout of guests.
-    /// Otherwise in the room the learned ones leave in the guest's desktop, side by side in the
-    /// order of their heads, tops aligned; failing that, below or above them, left aligned: a
-    /// screen it has no room for is out of the device's reach.
+    /// The maps of the screens without samples. With none learned, or those learned where they
+    /// were guessed, the layout guessed. Otherwise in the room the learned ones leave in the
+    /// guest's desktop, side by side in the order of their heads, tops aligned; failing that,
+    /// below or above them, left aligned: a screen it has no room for is out of the device's
+    /// reach.
     fn unlearned(&self) -> Vec<Option<Map>> {
         // The desktop's scale, from the learned screen with the most samples.
         let Some(known) = (0..self.screens.len())
@@ -215,6 +230,9 @@ impl Placement {
         else {
             return self.guessed.clone();
         };
+        if self.guess_holds() {
+            return self.guessed.clone();
+        }
         // The desktop's pixel of value `v` is `scale * v`; a learned screen's pixel is that
         // plus its offset: it starts at `-offset` in the desktop.
         let (width, height) = (known.x.scale * RANGE, known.y.scale * RANGE);
@@ -277,6 +295,23 @@ impl Placement {
             });
         }
         maps
+    }
+
+    /// Whether every learned screen is where it was guessed, at its scale.
+    fn guess_holds(&self) -> bool {
+        let near = |learned: Axis, guessed: Axis, size: u32| {
+            (learned.scale / guessed.scale - 1.0).abs() <= RESCALE
+                && (learned.offset - guessed.offset).abs()
+                    <= f64::max(EDGE, SLACK * f64::from(size))
+        };
+        self.screens
+            .iter()
+            .zip(self.learned.iter().zip(&self.guessed))
+            .all(|((_, (width, height)), maps)| match maps {
+                (Some(l), Some(g)) => near(l.x, g.x, *width) && near(l.y, g.y, *height),
+                (Some(_), None) => false,
+                (None, _) => true,
+            })
     }
 
     /// A move of these values, for pixel `pixel` of `screen`, went to the guest at `at`.
@@ -410,6 +445,65 @@ impl Placement {
     }
 }
 
+/// Each screen's map in the layout `asked` for: none if it is not of the screens on, at their
+/// sizes, each touching the others without overlapping.
+fn arrange(screens: &[(u32, (u32, u32))], asked: &[Asked]) -> Option<Vec<Option<Map>>> {
+    if asked.len() > screens.len() {
+        return None;
+    }
+    // The screens on, as (left, top, right, bottom).
+    let mut on = Vec::new();
+    for (s, &(_, size)) in screens.iter().enumerate() {
+        let wanted = asked.get(s);
+        if size.0 == 0 || size.1 == 0 {
+            if wanted.is_some() {
+                return None;
+            }
+            continue;
+        }
+        let &((x, y), _) = wanted.filter(|(_, wanted)| *wanted == size)?;
+        let (x, y) = (i64::from(x), i64::from(y));
+        on.push((s, (x, y, x + i64::from(size.0), y + i64::from(size.1))));
+    }
+    type Rect = (i64, i64, i64, i64);
+    let overlap = |a: Rect, b: Rect| a.0 < b.2 && b.0 < a.2 && a.1 < b.3 && b.1 < a.3;
+    // A side in common, not a corner alone.
+    let touch = |a: Rect, b: Rect| {
+        ((a.0 == b.2 || b.0 == a.2) && a.1 < b.3 && b.1 < a.3)
+            || ((a.1 == b.3 || b.1 == a.3) && a.0 < b.2 && b.0 < a.2)
+    };
+    for (i, &(_, a)) in on.iter().enumerate() {
+        if on[..i].iter().any(|&(_, b)| overlap(a, b)) {
+            return None;
+        }
+    }
+    // Every screen is reached from the first.
+    let mut reached = vec![on.first()?.1];
+    let mut left: Vec<Rect> = on[1..].iter().map(|&(_, r)| r).collect();
+    while !left.is_empty() {
+        let i = left
+            .iter()
+            .position(|&a| reached.iter().any(|&b| touch(a, b)))?;
+        reached.push(left.swap_remove(i));
+    }
+    let x0 = reached.iter().map(|r| r.0).min()?;
+    let y0 = reached.iter().map(|r| r.1).min()?;
+    let width = reached.iter().map(|r| r.2).max()? - x0;
+    let height = reached.iter().map(|r| r.3).max()? - y0;
+    let mut maps = vec![None; screens.len()];
+    for (s, (x, y, ..)) in on {
+        let axis = |length: i64, start: i64| Axis {
+            scale: length as f64 / RANGE,
+            offset: -(start as f64),
+        };
+        maps[s] = Some(Map {
+            x: axis(width, x - x0),
+            y: axis(height, y - y0),
+        });
+    }
+    Some(maps)
+}
+
 /// Each screen's map as guests lay screens out: side by side in the order of their heads,
 /// tops aligned.
 fn guess(screens: &[(u32, (u32, u32))]) -> Vec<Option<Map>> {
@@ -453,7 +547,7 @@ mod tests {
     #[test]
     fn the_guessed_layout_lands_on_each_pixel() {
         let mut placement = Placement::default();
-        placement.screens(SCREENS.to_vec());
+        placement.screens(SCREENS.to_vec(), Vec::new());
         for (screen, x, y) in [
             (0, 0, 0),
             (0, 3439, 1439),
@@ -499,7 +593,7 @@ mod tests {
     #[test]
     fn samples_find_the_users_layout() {
         let mut placement = Placement::default();
-        placement.screens(SCREENS.to_vec());
+        placement.screens(SCREENS.to_vec(), Vec::new());
         // Screen 1 at 0, screen 0 at 1920: a desktop of 5360 x 1440.
         let guest = |vx: u16, vy: u16| {
             let (x, y) = (libinput(vx, 5360), libinput(vy, 1440));
@@ -523,12 +617,123 @@ mod tests {
         }
     }
 
+    /// The user's second monitor is at the left of the first, as the client asked for it: each
+    /// pixel is right from the first move.
+    #[test]
+    fn the_layout_asked_for_lands_on_each_pixel() {
+        let asked = vec![((0, 0), (3440, 1440)), ((-1920, 100), (1920, 1200))];
+        let mut placement = Placement::default();
+        placement.screens(SCREENS.to_vec(), asked);
+        for (screen, x, y) in [
+            (0, 0, 0),
+            (0, 3439, 1439),
+            (0, 1720, 700),
+            (1, 0, 0),
+            (1, 1919, 1199),
+        ] {
+            let (vx, vy) = placement.place(screen, x, y).unwrap();
+            let (left, top) = if screen == 0 { (1920, 0) } else { (0, 100) };
+            assert_eq!(libinput(vx, 5360) - left, x as i32, "screen {screen} x {x}");
+            assert_eq!(libinput(vy, 1440) - top, y as i32, "screen {screen} y {y}");
+        }
+    }
+
+    /// A screen learned where it was asked leaves the others where they were asked: here one
+    /// below the first, that the room beside it would have taken.
+    #[test]
+    fn a_learned_screen_keeps_the_others_asked_for() {
+        let screens = vec![(0, (3440, 1440)), (1, (1920, 1200)), (2, (1920, 1200))];
+        let asked = vec![
+            ((0, 0), (3440, 1440)),
+            ((0, 1440), (1920, 1200)),
+            ((3440, 0), (1920, 1200)),
+        ];
+        let mut placement = Placement::default();
+        placement.screens(screens, asked);
+        let first = |vx: u16, vy: u16| Some((0, (libinput(vx, 5360), libinput(vy, 2640))));
+        let mut at = Instant::now();
+        settle(&mut placement, &mut at, 0, (1000, 700), first);
+        assert!(placement.learned[0].is_some());
+        let (vx, vy) = placement.place(1, 500, 300).unwrap();
+        assert_eq!((libinput(vx, 5360), libinput(vy, 2640)), (500, 1740));
+        let (vx, vy) = placement.place(2, 500, 300).unwrap();
+        assert_eq!((libinput(vx, 5360), libinput(vy, 2640)), (3940, 300));
+    }
+
+    /// The guest does not follow the layout asked for: the samples find its own.
+    #[test]
+    fn a_guest_that_does_not_follow_is_learned() {
+        let asked = vec![((0, 0), (3440, 1440)), ((-1920, 0), (1920, 1200))];
+        let mut placement = Placement::default();
+        placement.screens(SCREENS.to_vec(), asked);
+        let side_by_side = |vx: u16, vy: u16| {
+            let (x, y) = (libinput(vx, 5360), libinput(vy, 1440));
+            Some(if x >= 3440 {
+                (1, (x - 3440, y))
+            } else {
+                (0, (x, y))
+            })
+        };
+        let mut at = Instant::now();
+        settle(&mut placement, &mut at, 0, (1000, 700), side_by_side);
+        settle(&mut placement, &mut at, 1, (300, 600), side_by_side);
+        for (screen, x, y) in [(0, 10, 10), (0, 3000, 1400), (1, 1900, 20), (1, 5, 1100)] {
+            let seen = settle(&mut placement, &mut at, screen, (x, y), side_by_side).unwrap();
+            assert_eq!(seen.0, screen);
+            let (dx, dy) = ((seen.1.0 - x as i32).abs(), (seen.1.1 - y as i32).abs());
+            assert!(dx <= 1 && dy <= 1, "screen {screen} ({x}, {y}) at {seen:?}");
+        }
+    }
+
+    /// A layout asked for that no guest has, or that is not of the screens shown, is left aside.
+    #[test]
+    fn a_layout_that_is_not_the_guests_is_left_aside() {
+        let guests = guess(&SCREENS);
+        for asked in [
+            // None, or fewer or more screens than are on.
+            vec![],
+            vec![((0, 0), (3440, 1440))],
+            vec![
+                ((0, 0), (3440, 1440)),
+                ((-1920, 0), (1920, 1200)),
+                ((3440, 0), (1920, 1200)),
+            ],
+            // Another size, a gap, an overlap, a corner in common.
+            vec![((0, 0), (3440, 1440)), ((-1920, 0), (1920, 1080))],
+            vec![((0, 0), (3440, 1440)), ((-1930, 0), (1920, 1200))],
+            vec![((0, 0), (3440, 1440)), ((-1900, 0), (1920, 1200))],
+            vec![((0, 0), (3440, 1440)), ((-1920, 1440), (1920, 1200))],
+        ] {
+            let mut placement = Placement::default();
+            placement.screens(SCREENS.to_vec(), asked.clone());
+            assert_eq!(placement.guessed, guests, "{asked:?}");
+        }
+        // Screens off are none of the layout.
+        let one = [(0, (3440, 1440)), (1, (0, 0))];
+        assert!(arrange(&one, &[((0, 0), (3440, 1440))]).is_some());
+        assert!(arrange(&one, &[((0, 0), (3440, 1440)), ((-1920, 0), (1920, 1200))]).is_none());
+    }
+
+    /// The user moves the second monitor before the pointer went there: the new place counts,
+    /// and what was learned of the first screen stays.
+    #[test]
+    fn a_layout_asked_for_again_is_taken() {
+        let right = vec![((0, 0), (3440, 1440)), ((3440, 0), (1920, 1200))];
+        let left = vec![((0, 0), (3440, 1440)), ((-1920, 0), (1920, 1200))];
+        let mut placement = Placement::default();
+        placement.screens(SCREENS.to_vec(), right);
+        let x = |placement: &Placement| libinput(placement.place(1, 0, 0).unwrap().0, 5360);
+        assert_eq!(x(&placement), 3440);
+        placement.screens(SCREENS.to_vec(), left);
+        assert_eq!(x(&placement), 0);
+    }
+
     /// The user moves the second screen to the left after the pointer learned the layout of
     /// guests: the pointer follows within a few moves.
     #[test]
     fn a_changed_layout_is_learned_again() {
         let mut placement = Placement::default();
-        placement.screens(SCREENS.to_vec());
+        placement.screens(SCREENS.to_vec(), Vec::new());
         let side_by_side = |vx: u16, vy: u16| {
             let (x, y) = (libinput(vx, 5360), libinput(vy, 1440));
             Some(if x >= 3440 {
@@ -581,7 +786,7 @@ mod tests {
     #[test]
     fn the_first_landing_leaves_the_other_screen_in_reach() {
         let mut placement = Placement::default();
-        placement.screens(SCREENS.to_vec());
+        placement.screens(SCREENS.to_vec(), Vec::new());
         let left = |vx: u16, vy: u16| {
             let (x, y) = (libinput(vx, 5360), libinput(vy, 1440));
             Some(if x >= 1920 {
@@ -602,7 +807,7 @@ mod tests {
     #[test]
     fn an_old_sample_does_not_lock_a_screen_out() {
         let mut placement = Placement::default();
-        placement.screens(SCREENS.to_vec());
+        placement.screens(SCREENS.to_vec(), Vec::new());
         let side_by_side = |vx: u16, vy: u16| {
             let (x, y) = (libinput(vx, 5360), libinput(vy, 1440));
             Some(if x >= 3440 {
@@ -660,7 +865,7 @@ mod tests {
     #[test]
     fn a_device_on_one_screen_leaves_the_others_out() {
         let mut placement = Placement::default();
-        placement.screens(SCREENS.to_vec());
+        placement.screens(SCREENS.to_vec(), Vec::new());
         let guest = |vx: u16, vy: u16| Some((0, (libinput(vx, 3440), libinput(vy, 1440))));
         let mut at = Instant::now();
         for (x, y) in [(100, 100), (3000, 1300), (1500, 300)] {
@@ -679,7 +884,7 @@ mod tests {
     #[test]
     fn unsettled_or_stale_pointers_give_no_sample() {
         let mut placement = Placement::default();
-        placement.screens(SCREENS.to_vec());
+        placement.screens(SCREENS.to_vec(), Vec::new());
         let at = Instant::now();
         let seen = |at| Seen {
             screen: 0,
@@ -708,7 +913,7 @@ mod tests {
     #[test]
     fn a_pointer_left_on_another_screen_is_no_sample() {
         let mut placement = Placement::default();
-        placement.screens(SCREENS.to_vec());
+        placement.screens(SCREENS.to_vec(), Vec::new());
         let side_by_side = |vx: u16, vy: u16| {
             let (x, y) = (libinput(vx, 5360), libinput(vy, 1440));
             Some(if x >= 3440 {
@@ -743,7 +948,7 @@ mod tests {
     #[test]
     fn a_sample_putting_its_screen_out_of_reach_gives_no_map() {
         let mut placement = Placement::default();
-        placement.screens(SCREENS.to_vec());
+        placement.screens(SCREENS.to_vec(), Vec::new());
         let at = Instant::now();
         // The values of pixel (1407, 448) of screen 1 side by side, seen at (205, 137).
         let value = placement.place(1, 1407, 448).unwrap();
@@ -766,7 +971,7 @@ mod tests {
     #[test]
     fn stacked_screens_are_learned() {
         let mut placement = Placement::default();
-        placement.screens(SCREENS.to_vec());
+        placement.screens(SCREENS.to_vec(), Vec::new());
         // Screen 0 at the top, screen 1 below: a desktop of 3440 x 2640.
         let stacked = |vx: u16, vy: u16| {
             let (x, y) = (libinput(vx, 3440), libinput(vy, 2640));
@@ -810,7 +1015,7 @@ mod tests {
     #[test]
     fn one_move_of_the_guests_own_keeps_the_maps() {
         let mut placement = Placement::default();
-        placement.screens(SCREENS.to_vec());
+        placement.screens(SCREENS.to_vec(), Vec::new());
         let side_by_side = |vx: u16, vy: u16| {
             let (x, y) = (libinput(vx, 5360), libinput(vy, 1440));
             Some(if x >= 3440 {

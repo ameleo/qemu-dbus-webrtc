@@ -10,6 +10,9 @@ What each release brings. The packages are on the
 - **No picture from a VM whose screen is tiled.** With Venus (`venus=true` on the virtio GPU), a
   Linux guest's framebuffer can come in one of the GPU's tiled layouts: the server refused it, and
   the client's screen stayed black. The GPU encoder now reads it where it is.
+- **The pointer was off at first with a second monitor at the left.** The server took the guest's
+  screens to be side by side in order, and corrected it after a few moves. It now starts from the
+  places of the user's monitors.
 
 ## 0.13.0 — 2026-12-27
 
