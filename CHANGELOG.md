@@ -7,9 +7,9 @@ What each release brings. The packages are on the
 
 ### Fixed
 
-- **No picture from a VM whose screen is tiled.** A Linux guest's framebuffer can come in one of
-  the GPU's tiled layouts, with blob resources (`blob=true` on the virtio GPU): the server refused
-  it, and the client's screen stayed black. The GPU encoder now reads it where it is.
+- **No picture from a VM whose screen is tiled.** With Venus (`venus=true` on the virtio GPU), a
+  Linux guest's framebuffer can come in one of the GPU's tiled layouts: the server refused it, and
+  the client's screen stayed black. The GPU encoder now reads it where it is.
 
 ## 0.13.0 — 2026-12-27
 
