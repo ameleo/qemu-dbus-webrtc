@@ -18,6 +18,7 @@ use qdw_qemu::input::{self as qemu, CAPS_LOCK, NUM_LOCK, SCROLL_LOCK};
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
+use crate::session::layout::Size;
 use crate::session::placement::{ABS_MAX, Placement, Seen};
 use crate::session::pointer::Pointer;
 
@@ -75,6 +76,8 @@ pub struct ViewerInput {
     /// Where the guest draws its pointer, by screen; the size of each screen.
     pointers: watch::Receiver<Vec<Pointer>>,
     sizes: watch::Receiver<Vec<(u32, u32)>>,
+    /// The layout the user's client wants.
+    wanted: watch::Receiver<Option<Vec<Size>>>,
     placement: Arc<Mutex<Placement>>,
 }
 
@@ -84,6 +87,7 @@ impl ViewerInput {
         heads: Vec<u32>,
         pointers: watch::Receiver<Vec<Pointer>>,
         sizes: watch::Receiver<Vec<(u32, u32)>>,
+        wanted: watch::Receiver<Option<Vec<Size>>>,
         placement: Arc<Mutex<Placement>>,
     ) -> Self {
         Self {
@@ -95,6 +99,7 @@ impl ViewerInput {
             out_of_reach: false,
             pointers,
             sizes,
+            wanted,
             placement,
         }
     }
@@ -107,8 +112,15 @@ impl ViewerInput {
             .copied()
             .zip(self.sizes.borrow().iter().copied())
             .collect();
+        let asked = self
+            .wanted
+            .borrow()
+            .iter()
+            .flatten()
+            .map(|s| ((s.x, s.y), (s.width, s.height)))
+            .collect();
         let mut placement = self.placement.lock().unwrap();
-        placement.screens(screens);
+        placement.screens(screens, asked);
         // The pointer the guest set last: another screen's may still show, where the guest left
         // it.
         let pointer = self
@@ -496,7 +508,14 @@ mod tests {
         assert!(!qemu.places_anywhere);
         let (_, pointers) = watch::channel(Vec::new());
         let (_, sizes) = watch::channel(Vec::new());
-        let mut input = ViewerInput::new(qemu, vec![0, 1], pointers, sizes, Arc::default());
+        let mut input = ViewerInput::new(
+            qemu,
+            vec![0, 1],
+            pointers,
+            sizes,
+            watch::channel(None).1,
+            Arc::default(),
+        );
         input
             .apply(
                 Input {
