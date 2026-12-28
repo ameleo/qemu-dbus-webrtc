@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{Instrument, debug, info, info_span, warn};
 
@@ -969,13 +969,17 @@ enum Source<'a> {
 /// `DRM_FORMAT_MOD_INVALID` (drm_fourcc.h): no modifier given, the buffer's layout implicit.
 const MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
 
-/// Whether a single-plane DMA-BUF of `width` 32-bit pixels, rows of `stride` bytes, with
-/// `modifier`, is linear. QEMU names the layout of what it exports from OpenGL (0 when linear),
-/// but gives no modifier for a blob scanout's udmabuf (`virtio_gpu_create_dmabuf`, in
-/// hw/display/virtio-gpu-udmabuf.c, sets `DRM_FORMAT_MOD_INVALID`): a udmabuf is the guest's
-/// memory, which knows no tiling, so it is linear, its rows at least as long as their pixels.
-fn linear(modifier: u64, stride: u32, width: u32) -> bool {
-    modifier == 0 || (modifier == MOD_INVALID && u64::from(stride) >= u64::from(width) * 4)
+/// The layout of a single-plane DMA-BUF of `width` 32-bit pixels, rows of `stride` bytes, that
+/// QEMU gave with `modifier`: the DRM format modifier, 0 when linear; none when it is unknown.
+/// QEMU names the layout of what it exports from OpenGL, but gives no modifier for a blob
+/// scanout's udmabuf (`virtio_gpu_create_dmabuf`, in hw/display/virtio-gpu-udmabuf.c, sets
+/// `DRM_FORMAT_MOD_INVALID`): a udmabuf is the guest's memory, which knows no tiling, so it is
+/// linear, its rows at least as long as their pixels.
+fn buffer_layout(modifier: u64, stride: u32, width: u32) -> Option<u64> {
+    match modifier {
+        MOD_INVALID => (u64::from(stride) >= u64::from(width) * 4).then_some(0),
+        modifier => Some(modifier),
+    }
 }
 
 /// A console has a new framebuffer: encode it from now on, with a new encoder if it has none.
@@ -996,8 +1000,8 @@ fn scanout(
             if planes.len() != 1 {
                 bail!("{} planes, one expected", planes.len())
             }
-            if !linear(*modifier, planes[0].stride, width) {
-                bail!("modifier {modifier:#x}, only linear buffers are handled");
+            if buffer_layout(*modifier, planes[0].stride, width).is_none() {
+                bail!("no modifier, and rows shorter than their pixels");
             }
         }
         Source::Shared { pixman_format, .. } => {
@@ -1016,15 +1020,18 @@ fn scanout(
         Source::Dmabuf {
             planes,
             fourcc,
+            modifier,
             y0_top,
-            ..
         } => {
             let plane = &planes[0];
+            let modifier =
+                buffer_layout(modifier, plane.stride, width).context("framebuffer layout")?;
             encoder.set_framebuffer(
                 &plane.fd,
                 width,
                 height,
                 fourcc,
+                modifier,
                 plane.offset,
                 plane.stride,
                 y0_top,
@@ -1106,18 +1113,21 @@ fn report_rates(
 #[cfg(test)]
 mod tests {
 
-    /// Linear buffers: explicit, or a blob's udmabuf without a modifier; a tiled one is not.
+    /// Linear buffers: explicit, or a blob's udmabuf without a modifier; a tiled one keeps its
+    /// modifier.
     #[test]
-    fn linear_buffers() {
+    fn framebuffer_layouts() {
         // The Windows guest's blob at 1716x1304: XR24, no modifier, rows of 1716 * 4 bytes.
-        assert!(linear(MOD_INVALID, 6864, 1716));
+        assert_eq!(buffer_layout(MOD_INVALID, 6864, 1716), Some(0));
         // QEMU's OpenGL export, linear and aligned.
-        assert!(linear(0, 6912, 1716));
+        assert_eq!(buffer_layout(0, 6912, 1716), Some(0));
         // No modifier, rows shorter than their pixels: not a linear frame of that width.
-        assert!(!linear(MOD_INVALID, 6860, 1716));
-        // I915_FORMAT_MOD_Y_TILED, and Intel's 4-tiled (I915_FORMAT_MOD_4_TILED).
-        assert!(!linear(0x0100_0000_0000_0002, 6912, 1716));
-        assert!(!linear(0x0100_0000_0000_0009, 6912, 1716));
+        assert_eq!(buffer_layout(MOD_INVALID, 6860, 1716), None);
+        // I915_FORMAT_MOD_X_TILED (a Linux guest's blob at 3308x1302), and Intel's 4-tiled
+        // (I915_FORMAT_MOD_4_TILED).
+        for tiled in [0x0100_0000_0000_0001, 0x0100_0000_0000_0009] {
+            assert_eq!(buffer_layout(tiled, 13312, 3308), Some(tiled));
+        }
     }
     use super::*;
 

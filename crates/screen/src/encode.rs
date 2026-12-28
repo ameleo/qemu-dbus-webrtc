@@ -433,7 +433,8 @@ impl Encoder {
     }
 
     /// A new framebuffer: `fd` is a single-plane DMA-BUF of `width`x`height` pixels in DRM
-    /// format `fourcc`, linear, encoded the right way up. `y0_top` is QEMU's flag, which,
+    /// format `fourcc`, laid out as the DRM format `modifier` says (0 when linear; tiled, only a
+    /// GPU encoder reads it), encoded the right way up. `y0_top` is QEMU's flag, which,
     /// despite its name, says the rows go from the bottom: the texture is in OpenGL's
     /// coordinates with the picture's top at its top (`VIRTIO_GPU_RESOURCE_FLAG_Y_0_TOP`, which
     /// QEMU's virgl sets on every 2D resource, and virglrenderer then stores bottom up). QEMU's
@@ -447,6 +448,7 @@ impl Encoder {
         width: u32,
         height: u32,
         fourcc: u32,
+        modifier: u64,
         offset: u32,
         stride: u32,
         y0_top: bool,
@@ -460,6 +462,7 @@ impl Encoder {
             fd,
             size: u32::try_from(size).context("framebuffer size")?,
             fourcc,
+            modifier,
             buffer: (stat.st_dev as u64, stat.st_ino as u64),
         };
         self.install(source, format, width, height, offset, stride, y0_top);

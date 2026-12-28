@@ -3,6 +3,14 @@
 What each release brings. The packages are on the
 [releases page](https://github.com/ameleo/qemu-dbus-webrtc/releases).
 
+## Unreleased
+
+### Fixed
+
+- **No picture from a VM whose screen is tiled.** A Linux guest's framebuffer can come in one of
+  the GPU's tiled layouts, with blob resources (`blob=true` on the virtio GPU): the server refused
+  it, and the client's screen stayed black. The GPU encoder now reads it where it is.
+
 ## 0.13.0 — 2026-12-27
 
 A broker can limit what each session exchanges with its VM. Hosts that use the libvirt adapter

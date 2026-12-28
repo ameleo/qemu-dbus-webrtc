@@ -389,10 +389,10 @@ without a media framework, one crate per backend:
 - **GPU:** VA-API, in AV1, HEVC or VP9 (`qdw-video-vaapi`).
 - **CPU:** libvpx, in VP9, for hosts without a GPU encoder (`qdw-video-software`).
 
-On the GPU, the guest framebuffer is a linear DMA-BUF. The encoder imports it as a VA surface and
-converts it to YUV in place. With virgl, the framebuffer lives in GPU memory, which the CPU could
-only read at one or two frames per second. A framebuffer in memory shared with QEMU is uploaded to
-the GPU first.
+On the GPU, the guest framebuffer is a DMA-BUF, linear or tiled. The encoder imports it as a VA
+surface and converts it to YUV in place. With virgl, the framebuffer lives in GPU memory, which the
+CPU could only read at one or two frames per second. A framebuffer in memory shared with QEMU is
+uploaded to the GPU first.
 
 `qdw-video` writes the AV1 and HEVC headers itself (the VP9 driver writes its own). As a result,
 keyframe requests and bitrate changes apply on the next frame, and the streams signal their color

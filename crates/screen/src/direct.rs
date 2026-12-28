@@ -14,7 +14,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use qdw_video::VideoEncoder;
 use qdw_video_software::CpuEncoder;
 use qdw_video_vaapi as hw;
@@ -105,14 +105,25 @@ impl Drop for Mapping {
 pub(crate) enum Source {
     /// In memory shared with QEMU.
     Mapped(Mapping),
-    /// In a DMA-BUF of one linear plane, of `size` bytes, in the DRM format `fourcc`.
+    /// In a DMA-BUF of one plane, of `size` bytes, in the DRM format `fourcc`, laid out as the
+    /// DRM format `modifier` says: 0 when linear.
     /// `buffer` is the DMA-BUF's device and inode: the same for every descriptor of it.
     DmaBuf {
         fd: OwnedFd,
         size: u32,
         fourcc: u32,
+        modifier: u64,
         buffer: (u64, u64),
     },
+}
+
+/// Map a DMA-BUF framebuffer for the CPU to read it, which only reads rows one after the other:
+/// an error when `modifier` says it is tiled.
+fn map_linear(fd: &OwnedFd, size: u32, modifier: u64) -> Result<Mapping> {
+    if modifier != 0 {
+        bail!("modifier {modifier:#x}: the CPU reads linear framebuffers only");
+    }
+    Mapping::new(fd, size as usize, true)
 }
 
 /// A framebuffer to encode.
@@ -151,6 +162,7 @@ const IMPORTS: usize = 4;
 struct Import {
     buffer: (u64, u64),
     fourcc: u32,
+    modifier: u64,
     offset: usize,
     stride: usize,
     width: u32,
@@ -272,12 +284,14 @@ impl Engine {
                     fd,
                     size,
                     fourcc,
+                    modifier,
                     buffer,
                 },
             ) => {
                 let key = Import {
                     buffer: *buffer,
                     fourcc: *fourcc,
+                    modifier: *modifier,
                     offset: picture.offset,
                     stride: picture.stride,
                     width: picture.width,
@@ -292,7 +306,7 @@ impl Engine {
                             fd: fd.as_fd(),
                             size: *size,
                             fourcc: *fourcc,
-                            modifier: 0,
+                            modifier: *modifier,
                             offset: u32::try_from(picture.offset)?,
                             stride: u32::try_from(picture.stride)?,
                             width: picture.width,
@@ -310,7 +324,7 @@ impl Engine {
                                     warn!(%error, "framebuffer not imported: read by the CPU");
                                     *not_imported = Some(why);
                                 }
-                                Read::Mapped(Mapping::new(fd, *size as usize, true)?)
+                                Read::Mapped(map_linear(fd, *size, *modifier)?)
                             }
                         };
                         // The oldest goes first.
@@ -335,19 +349,24 @@ impl Engine {
                             .read(|bytes| Ok(encoder.encode(&frame(picture, bytes), keyframe)?));
                     }
                 }
-                let mapping = Mapping::new(fd, *size as usize, true)?;
+                let mapping = map_linear(fd, *size, *modifier)?;
                 let packet =
                     mapping.read(|bytes| Ok(encoder.encode(&frame(picture, bytes), keyframe)?));
                 imported[0].1 = Read::Mapped(mapping);
                 packet
             }
-            (Self::Cpu { encoder, mapped }, Source::DmaBuf { fd, size, .. }) => {
+            (
+                Self::Cpu { encoder, mapped },
+                Source::DmaBuf {
+                    fd, size, modifier, ..
+                },
+            ) => {
                 if !mapped
                     .as_ref()
                     .is_some_and(|(source, _)| Arc::ptr_eq(source, &picture.source))
                 {
                     *mapped = None;
-                    let mapping = Mapping::new(fd, *size as usize, true)?;
+                    let mapping = map_linear(fd, *size, *modifier)?;
                     *mapped = Some((picture.source.clone(), mapping));
                 }
                 let (_, mapping) = mapped.as_ref().expect("mapped just above");
