@@ -55,7 +55,7 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 tower = { version = "0.5", features = ["util"] }
 # TLS with aws-lc-rs: the hybrid post-quantum key exchange (X25519MLKEM768) first, ring has none.
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12", "logging"] }
-rpassword = "7"
+rpassword = "8"
 rustix = "1"
 subtle = "2"
 zxcvbn = { version = "3", default-features = false }
