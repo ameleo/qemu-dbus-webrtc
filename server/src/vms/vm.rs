@@ -456,15 +456,16 @@ async fn start_in(
             }
             () = tokio::time::sleep(next_black.unwrap_or_default()), if next_black.is_some() => {
                 for (console, (width, height)) in off.take_due(Instant::now()) {
-                    let Some(encoder) = encoders.get_mut(&console) else {
-                        continue;
-                    };
                     info!(console, "off: shown black");
-                    // Kept as any framebuffer: a viewer that comes or resumes gets it too.
-                    if let Err(e) = encoder.set_black(width, height) {
+                    // Kept as any framebuffer: a viewer that comes or resumes gets it too. The
+                    // encoder is gone if the last scanout could not be encoded.
+                    let shown = encoder_of(&mut encoders, console, &settings, viewers.get(&console).cloned())
+                        .and_then(|encoder| {
+                            encoder.set_black(width, height)?;
+                            if watched(console) { encoder.frame() } else { Ok(()) }
+                        });
+                    if let Err(e) = shown {
                         warn!(console, error = %format!("{e:#}"), "not shown black");
-                    } else if watched(console) && let Err(e) = encoder.frame() {
-                        warn!(console, error = %e, "frame not encoded");
                     }
                 }
                 continue;
@@ -1005,6 +1006,21 @@ fn buffer_layout(modifier: u64, stride: u32, width: u32) -> Option<u64> {
     }
 }
 
+/// The encoder of `console`: a new one if it has none.
+fn encoder_of<'a>(
+    encoders: &'a mut HashMap<u32, Encoder>,
+    console: u32,
+    settings: &Settings,
+    viewers: Option<VideoViewers>,
+) -> Result<&'a mut Encoder> {
+    Ok(match encoders.entry(console) {
+        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            entry.insert(Encoder::new(settings, stream_sink(console, viewers))?)
+        }
+    })
+}
+
 /// A console has a new framebuffer: encode it from now on, with a new encoder if it has none.
 fn scanout(
     viewers: Option<VideoViewers>,
@@ -1033,12 +1049,7 @@ fn scanout(
             }
         }
     }
-    let encoder = match encoders.entry(console) {
-        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-        std::collections::hash_map::Entry::Vacant(entry) => {
-            entry.insert(Encoder::new(settings, stream_sink(console, viewers))?)
-        }
-    };
+    let encoder = encoder_of(encoders, console, settings, viewers)?;
     match source {
         Source::Dmabuf {
             planes,
