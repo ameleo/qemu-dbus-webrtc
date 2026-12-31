@@ -13,6 +13,8 @@ What each release brings. The packages are on the
 - **The pointer was off at first with a second monitor at the left.** The server took the guest's
   screens to be side by side in order, and corrected it after a few moves. It now starts from the
   places of the user's monitors.
+- **The desktop stayed visible once the guest had turned its screen off.** The client kept the last
+  picture it got. The server now sends a black one when a screen has been off for half a second.
 
 ## 0.13.0 — 2026-12-27
 

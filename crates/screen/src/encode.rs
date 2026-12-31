@@ -486,6 +486,17 @@ impl Encoder {
         Ok(())
     }
 
+    /// A black framebuffer of `width`x`height` pixels: the head is off, and its viewers are not
+    /// to keep the last picture.
+    pub fn set_black(&mut self, width: u32, height: u32) -> Result<()> {
+        // Zeros are black in every format taken.
+        let stride = width.checked_mul(4).context("framebuffer width")?;
+        let size = usize::try_from(u64::from(stride) * u64::from(height))?;
+        let source = Source::Mapped(Mapping::zeros(size)?);
+        self.install(source, PixelFormat::Bgrx, width, height, 0, stride, false);
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn install(
         &mut self,
@@ -885,6 +896,50 @@ mod tests {
     #[test]
     fn vp9_is_encoded_on_the_cpu() {
         check_vp9(&encoded(Codec::Vp9, true, true).unwrap());
+    }
+
+    /// A head that is off is encoded as a black framebuffer is, whatever it showed before.
+    #[test]
+    fn a_head_off_is_black() {
+        let (width, height) = (320, 240);
+        let file = rustix::fs::memfd_create("fb", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
+        let white = vec![255; (width * height * 4) as usize];
+        rustix::io::write(&file, &white).unwrap();
+        let settings = Settings {
+            codec: Codec::Vp9,
+            full_chroma: true,
+            bitrate: 1000,
+            ten_bits: false,
+            software: true,
+            max_bitrate: 4000,
+            framerate: 60,
+        };
+        // The keyframe of what `show` gives a new encoder.
+        let keyframe = |show: &dyn Fn(&mut Encoder)| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut encoder = Encoder::new(&settings, move |frame: &EncodedFrame| {
+                let _ = tx.send(frame.data.to_vec());
+            })
+            .unwrap();
+            show(&mut encoder);
+            encoder.keyframe().unwrap();
+            rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap()
+        };
+        let shared = |encoder: &mut Encoder| {
+            encoder
+                .set_shared_framebuffer(&file, width, height, PixelFormat::Bgrx, 0, width * 4)
+                .unwrap();
+        };
+        let was_white = keyframe(&shared);
+        let off = keyframe(&|encoder| {
+            shared(encoder);
+            encoder.set_black(width, height).unwrap();
+        });
+        rustix::fs::ftruncate(&file, 0).unwrap();
+        rustix::fs::ftruncate(&file, u64::from(width * height * 4)).unwrap();
+        let black = keyframe(&shared);
+        assert_eq!(off, black);
+        assert_ne!(off, was_white);
     }
 
     #[test]
