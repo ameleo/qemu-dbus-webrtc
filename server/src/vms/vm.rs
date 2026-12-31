@@ -23,7 +23,7 @@ use crate::session::layout;
 use crate::session::pointer;
 use crate::session::transport::{self, SoundViewers, VideoViewers};
 use crate::session::{self, Request};
-use crate::vms::copied;
+use crate::vms::{copied, off};
 
 /// On a still screen, a console with viewers still gets a frame this often. Each one is nearly
 /// empty since nothing changed, but it shows the stream is alive: a WebRTC receiver that gets
@@ -402,6 +402,8 @@ async fn start_in(
     // registers, QEMU sends the console's 2D surface, possibly stale, right before the real
     // scanout.
     let mut fresh: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    // The screens the guest turned off, until they are shown black.
+    let mut off = off::Off::default();
     // Guest updates per console since the last report.
     let mut updates: HashMap<u32, u32> = HashMap::new();
     let mut since = Instant::now();
@@ -421,6 +423,7 @@ async fn start_in(
                     .map_or(Duration::ZERO, Encoder::until_next_frame)
             })
             .min();
+        let next_black = off.wait(Instant::now());
         let event = tokio::select! {
             event = events.recv() => event,
             Ok(()) = layout_wanted.changed() => {
@@ -446,6 +449,21 @@ async fn start_in(
                         && let Some(encoder) = encoders.get(&console)
                         && let Err(e) = encoder.frame()
                     {
+                        warn!(console, error = %e, "frame not encoded");
+                    }
+                }
+                continue;
+            }
+            () = tokio::time::sleep(next_black.unwrap_or_default()), if next_black.is_some() => {
+                for (console, (width, height)) in off.take_due(Instant::now()) {
+                    let Some(encoder) = encoders.get_mut(&console) else {
+                        continue;
+                    };
+                    info!(console, "off: shown black");
+                    // Kept as any framebuffer: a viewer that comes or resumes gets it too.
+                    if let Err(e) = encoder.set_black(width, height) {
+                        warn!(console, error = %format!("{e:#}"), "not shown black");
+                    } else if watched(console) && let Err(e) = encoder.frame() {
                         warn!(console, error = %e, "frame not encoded");
                     }
                 }
@@ -571,6 +589,7 @@ async fn start_in(
                     format!("copied, {width}x{height}, stride {stride}, pixman {pixman_format:#x}"),
                 );
                 fresh.insert(console);
+                off.turned_on(console);
                 if let Some(&screen) = screen_of.get(&console) {
                     layout.shown(screen, width, height);
                 }
@@ -618,6 +637,7 @@ async fn start_in(
                     format!("shared memory, {width}x{height}, stride {stride}, pixman {pixman_format:#x}"),
                 );
                 fresh.insert(console);
+                off.turned_on(console);
                 copies.remove(&console);
                 if let Some(&screen) = screen_of.get(&console) {
                     layout.shown(screen, width, height);
@@ -664,6 +684,7 @@ async fn start_in(
                     ),
                 );
                 fresh.insert(console);
+                off.turned_on(console);
                 copies.remove(&console);
                 if let Some(&screen) = screen_of.get(&console) {
                     layout.shown(screen, width, height);
@@ -729,11 +750,13 @@ async fn start_in(
             DisplayEvent::Disable { console } => {
                 info!(console, "disabled");
                 // A mode change disables the head for a moment: keep the encoder for when it
-                // comes back.
+                // comes back. One that stays off is shown black (see `off`).
                 if let Some(encoder) = encoders.get_mut(&console) {
                     encoder.clear_framebuffer();
                 }
-                sizes.remove(&console);
+                if let Some(size) = sizes.remove(&console) {
+                    off.turned_off(console, size, Instant::now());
+                }
                 // The head shows nothing now: a layout that wants it on is not met.
                 if let Some(&screen) = screen_of.get(&console) {
                     layout.shown(screen, 0, 0);

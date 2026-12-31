@@ -69,6 +69,26 @@ impl Mapping {
         })
     }
 
+    /// `length` bytes of zeros. They take no memory: the kernel maps its page of zeros for
+    /// those that are only read.
+    pub(crate) fn zeros(length: usize) -> Result<Self> {
+        // SAFETY: a new private mapping of no file, at an address the kernel picks.
+        let pointer = unsafe {
+            rustix::mm::mmap_anonymous(
+                std::ptr::null_mut(),
+                length,
+                rustix::mm::ProtFlags::READ,
+                rustix::mm::MapFlags::PRIVATE,
+            )
+        }
+        .context("mapping a black framebuffer")?;
+        Ok(Self {
+            pointer,
+            length,
+            dma_buf: None,
+        })
+    }
+
     fn sync(&self, flags: u64) {
         let Some(fd) = &self.dma_buf else {
             return;
@@ -96,7 +116,7 @@ impl Mapping {
 
 impl Drop for Mapping {
     fn drop(&mut self) {
-        // SAFETY: mapped in `new`, and no slice of it outlives `read`.
+        // SAFETY: mapped in `new` or `zeros`, and no slice of it outlives `read`.
         let _ = unsafe { rustix::mm::munmap(self.pointer, self.length) };
     }
 }

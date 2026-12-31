@@ -6,6 +6,7 @@
 
 pub mod adapters;
 pub mod copied;
+pub mod off;
 pub mod power;
 pub mod providers;
 pub mod vm;
